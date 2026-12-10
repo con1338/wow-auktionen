@@ -8,7 +8,8 @@
 //   GET  /api/names?missing=1 die IDs ohne Namen {"ids": [...]} (für den Namensabruf von Blizzard)
 //   POST /api/names           Namen von Blizzards API {"items": [[ID, Name, Qualität], ...]}, nur mit AH_TOKEN;
 //                             füllt nur Lücken, Namen aus Spiel-Scans gehen vor
-//   GET  /api/addon-data      die fertige Data.lua fürs Addon EldoUI_MarketData (ETag, 304; src/addon.js)
+//   GET  /api/addon-data      die fertige Data.lua fürs Addon EldoUI_MarketData, Format 1 nach dem Vertrag von conUI
+//                             (ETag, 304; src/addon.js)
 //   GET  /api/item/2589
 //   GET  /api/scan?house=1[&before=<Unix-Zeit>]   der ganze Scan als JSON, wie conUI ihn schrieb
 // Die Seiten selbst (public/) liefert Cloudflare ohne diesen Worker aus; sie enthalten keine Daten.
@@ -30,7 +31,7 @@
 //                    ganze Tabelle daily (kein Index auf day, der jede Schreibzeile verteuern würde): einmal am
 //                    Tag so viele Lesezeilen, wie daily Zeilen hat (Free-Plan: 5 Mio. am Tag).
 
-import { addonStamp, buildAddonData, renderAddonLua, ADDON_DAYS, ADDON_FORMAT } from "./addon.js";
+import { addonStamp, addonEtag, buildAddonData, renderAddonLua } from "./addon.js";
 
 export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS houses (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL)`,
@@ -373,16 +374,17 @@ async function namesUpload(request, env) {
   return json({ ok: true, items: body.items.length, written: done.meta.changes });
 }
 
-// Die Data.lua fürs Addon. Gebaut wird nur, wenn sich der Datenstand (neuester Scan, Zahl der Namen) geändert
-// hat; sonst kommt sie aus dem Speicher, und ein passendes If-None-Match bekommt 304 ohne Körper.
+// Die Data.lua fürs Addon. Gebaut wird nur, wenn ein neuer Scan da ist; sonst kommt sie aus dem Speicher, und ein
+// passendes If-None-Match bekommt 304 ohne Körper. Derselbe ETag steht in der ersten Zeile der Datei.
 const addonCache = new WeakMap();
 async function addonData(request, env) {
-  const etag = `"addon-${ADDON_FORMAT}-${ADDON_DAYS}-${await addonStamp(env.DB)}"`;
+  const tag = addonEtag(await addonStamp(env.DB));
+  const etag = `"${tag}"`;
   const headers = { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, no-cache", ETag: etag };
   if (request.headers.get("If-None-Match") === etag) return new Response(null, { status: 304, headers });
   let cached = addonCache.get(env.DB);
   if (!cached || cached.etag !== etag) {
-    cached = { etag, body: renderAddonLua(await buildAddonData(env.DB)) };
+    cached = { etag, body: renderAddonLua(await buildAddonData(env.DB), tag) };
     addonCache.set(env.DB, cached);
   }
   return new Response(cached.body, { headers });

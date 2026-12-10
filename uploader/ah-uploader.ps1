@@ -101,23 +101,16 @@ function Read-Datei([string]$path) {
   }
 }
 
-# state.json: die geschickten Scans und der ETag der zuletzt geschriebenen Marktdaten.
-$script:MarktEtag = $null
-
 function Read-Zustand {
   if (Test-Path $Zustand) {
-    try {
-      $data = Get-Content $Zustand -Raw -Encoding UTF8 | ConvertFrom-Json
-      if ($data.marktEtag) { $script:MarktEtag = [string]$data.marktEtag }
-      return @($data.sent)
-    } catch { }
+    try { return @((Get-Content $Zustand -Raw -Encoding UTF8 | ConvertFrom-Json).sent) } catch { }
   }
   return @()
 }
 
 function Save-Zustand([string[]]$sent) {
   $keep = @($sent | Select-Object -Last 500)
-  Set-Content $Zustand (@{ sent = $keep; marktEtag = $script:MarktEtag } | ConvertTo-Json) -Encoding UTF8
+  Set-Content $Zustand (@{ sent = $keep } | ConvertTo-Json) -Encoding UTF8
 }
 
 function Send-Scan($config, $scan) {
@@ -197,10 +190,12 @@ function Get-Dateien($config) {
 # ---------------------------------------------------------------------------
 # Marktdaten fürs Addon (EldoUI_MarketData\Data.lua)
 # ---------------------------------------------------------------------------
-# VORLÄUFIG, bis der Vertrag aus conUI da ist: Kopfzeile, Version und Mindestgröße einer guten Datei.
-$MarktKopf = '-- EldoUI_MarketData: erzeugt von wow-auktionen'
-$MarktVersionMuster = '(?m)^EldoUI_MarketData = \{ format = 1,'
-$MarktMinZeichen = 200
+# Format 1 nach dem Vertrag von conUI (docs/wiki/auction-market-data.md im conUI-Repo): erste Zeile
+# „-- EldoUI_MarketData 1 <etag>“, letzte Zeile „-- end“. Der Platzhalter, den conUI mitliefert, hat als erste Zeile
+# „-- EldoUI_MarketData 1 placeholder“ und keine Häuser; liegt er da, wird die Datei neu geschrieben.
+$MarktKopfMuster = '^-- EldoUI_MarketData 1 (\S+)\r?$'
+$MarktPlatzhalter = 'placeholder'
+$MarktMinZeichen = 100
 $MarktTakt = 10   # Minuten zwischen zwei Abfragen (mit ETag; ändert sich nichts, kommt nur „unverändert“)
 
 function Test-MarktdatenAn($config) {
@@ -210,26 +205,35 @@ function Test-MarktdatenAn($config) {
 
 function Get-MarktOrdner($config) { return Join-Path $config.wow "Interface\AddOns\EldoUI_MarketData" }
 
+# Der ETag aus der ersten Zeile eines Data.lua-Textes; $null, wenn die Zeile nicht passt oder es der Platzhalter ist.
+function Get-MarktEtag([string]$text) {
+  $first = ($text -split "`n", 2)[0]
+  $m = [regex]::Match($first, $MarktKopfMuster)
+  if (-not $m.Success -or $m.Groups[1].Value -eq $MarktPlatzhalter) { return $null }
+  return $m.Groups[1].Value
+}
+
 # Prüft eine heruntergeladene Data.lua. Gibt den Grund zurück, warum sie nicht taugt, sonst $null.
 function Test-Marktdaten([string]$text) {
   if ($text.Length -lt $MarktMinZeichen) { return ("zu kurz ({0} Zeichen)" -f $text.Length) }
-  if (-not $text.StartsWith($MarktKopf)) { return "unbekannte Kopfzeile" }
-  if ($text -notmatch $MarktVersionMuster) { return "unbekannte Version" }
-  if (-not $text.EndsWith("`n")) { return "unvollständig" }
+  if (-not (Get-MarktEtag $text)) { return "unbekannte erste Zeile" }
+  if ($text -notmatch '(?m)^\tversion = 1,\r?$') { return "unbekannte Version" }
+  if (-not ($text.EndsWith("`n-- end`n") -or $text.EndsWith("`n-- end"))) { return "unvollständig (letzte Zeile ist nicht -- end)" }
   return $null
 }
 
-# Ist die Data.lua auf der Platte von uns? Fehlt sie oder hat ein conUI-Update den Platzhalter hingelegt: $false.
-function Test-MarktdateiVonUns([string]$path) {
-  if (-not (Test-Path $path)) { return $false }
+# Der ETag der Data.lua auf der Platte, wenn sie von uns ist. Fehlt sie oder liegt der Platzhalter von conUI da
+# (nach einem conUI-Update): $null, dann wird sie ohne If-None-Match neu geholt.
+function Get-MarktdateiEtag([string]$path) {
+  if (-not (Test-Path $path)) { return $null }
   try {
     $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
     try {
       $buf = New-Object byte[] 256
       $n = $fs.Read($buf, 0, $buf.Length)
     } finally { $fs.Dispose() }
-    return [System.Text.Encoding]::UTF8.GetString($buf, 0, $n).StartsWith($MarktKopf)
-  } catch { return $false }
+    return Get-MarktEtag ([System.Text.Encoding]::UTF8.GetString($buf, 0, $n))
+  } catch { return $null }
 }
 
 # Schreibt erst eine Datei daneben und ersetzt dann: Ein Abbruch hinterlässt nie eine halbe Data.lua.
@@ -283,10 +287,10 @@ function Update-Marktdaten($config, [ref]$sent) {
   }
   $script:MarktOrdnerGemeldet = $false
   $file = Join-Path $dir "Data.lua"
-  # Ist die Datei nicht von uns (Platzhalter nach einem conUI-Update, gelöscht), zählt der alte ETag nicht.
-  $etag = if (Test-MarktdateiVonUns $file) { $script:MarktEtag } else { $null }
+  # Der ETag steht in der ersten Zeile der Datei. Platzhalter oder keine Datei: ohne If-None-Match holen.
+  $etag = Get-MarktdateiEtag $file
   try {
-    $r = Get-Marktdaten $config $etag
+    $r = Get-Marktdaten $config $(if ($etag) { '"' + $etag + '"' } else { $null })
   } catch {
     $msg = "Marktdaten: Abruf fehlgeschlagen ({0}); Data.lua bleibt, neuer Versuch später." -f $_
     if ($msg -ne $script:MarktLetzterFehler) { Write-Protokoll $msg; $script:MarktLetzterFehler = $msg }
@@ -306,8 +310,6 @@ function Update-Marktdaten($config, [ref]$sent) {
     Write-Protokoll ("Marktdaten: Kann Data.lua nicht schreiben: {0}" -f $_.Exception.Message)
     return $false
   }
-  $script:MarktEtag = $r.Etag
-  Save-Zustand $sent.Value
   Write-Protokoll ("Marktdaten: Data.lua geschrieben ({0:N0} KB). In WoW mit /reload laden." -f ($r.Bytes.Length / 1KB))
   return $true
 }
@@ -353,7 +355,7 @@ while ($true) {
     if ($jetzt -ge $nextMarktBlick -and $jetzt -ge $marktSperre) {
       $nextMarktBlick = $jetzt.AddMinutes(1)
       $dir = Get-MarktOrdner $config
-      $fremd = (Test-Path $dir) -and -not (Test-MarktdateiVonUns (Join-Path $dir "Data.lua"))
+      $fremd = (Test-Path $dir) -and -not (Get-MarktdateiEtag (Join-Path $dir "Data.lua"))
     }
     if ($jetzt -ge $nextMarkt -or $fremd) {
       if (Update-Marktdaten $config ([ref]$sent)) {

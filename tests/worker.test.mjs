@@ -453,8 +453,9 @@ test("dev: the addon data (Data.lua) for full and read access, 304 with the ETag
   const res = await fetch(BASE + "/api/addon-data", { headers: auth });
   assert.equal(res.status, 200);
   const text = await res.text();
-  assert.match(text, /^-- EldoUI_MarketData/);
-  assert.match(text, /D\.houses\["Region-PvE - Neutral"\]/);
+  assert.match(text, /^-- EldoUI_MarketData 1 md1-14-\d+\n/);
+  assert.match(text, /\{ key = "Region-PvE - Neutral", at = \d+, day = \d+, items = \d+, data = \[\[\n/);
+  assert.match(text, /\n-- end\n$/);
   const etag = res.headers.get("etag");
   assert.equal((await fetch(BASE + "/api/addon-data", { headers: { ...auth, "If-None-Match": etag } })).status, 304);
   assert.equal((await fetch(BASE + "/api/addon-data", { headers: { Authorization: `Bearer ${SECOND}` } })).status, 200);

@@ -214,6 +214,16 @@ Was der Worker-PR dann braucht:
 5. Größe: 3 Häuser × 24 × ~200 KB ≈ 14 MB pro Tag in `scans`, bei 2 Tagen ≈ 30 MB (statt etwa 300 MB bei 21 Tagen). Schreibzeilen: höchstens 4 Schreibvorgänge am Tag, der erste etwa 19.300 `daily`-Zeilen für die drei Häuser, die weiteren je etwa 15.000.
 6. Namen: API-Scans bringen keine Namen; neue Item-IDs landen mit `null` in `items`. *(Erledigt:* der Abruf holt sie aus dem static-Namespace, siehe F.)
 
+## Daten fürs Addon (GET /api/addon-data)
+
+Der Server rendert `EldoUI_MarketData/Data.lua` nach dem Vertrag von conUI (Format 1, `docs/wiki/auction-market-data.md` im conUI-Repo; Code: `src/addon.js`). Der Uploader auf dem PC lädt sie mit ETag und schreibt sie (siehe README).
+
+- Je Haus mit einem Scan: `key`, `at` (letzter Scan), `day = floor(at / 86400)`, `items`, und `data` mit einer Zeile pro Gegenstand: `id,preis,stück,angebote,d0,…,d13`. preis/stück/angebote aus dem letzten Scan (leer, wenn der Gegenstand dort fehlt), `dK` der Tagestiefstwert des UTC-Tags `day − K`. Keine Namen, keine Haustiere (82800). Häuser ohne Scan fehlen (conUI verlangt `at` und `day`).
+- **Tage:** `daily` speichert Berliner Kalendertage als Tage seit 1970; dieselbe Zahl ist der UTC-Tag desselben Datums, so wird abgebildet (1–2 Stunden Verschiebung). Zwischen 22 und 24 Uhr UTC hat Berlin schon den nächsten Tag; diese Zeile (`day + 1`) stammt aus Scans im UTC-Tag `day` und geht in `d0` ein (das Kleinere). Kein `dK` zeigt nach `day`. Aus den rohen Scans neu zu rechnen wäre genauer, hieße aber bis zu 1.000 Scans à 200 KB je Aufbau (bei Cloudflare unmöglich).
+- **ETag** `md1-14-<neuester Scan>`, auch in der ersten Zeile der Datei. Namen ändern die Datei nicht. Der Server hält die fertige Datei im Speicher, bis ein neuer Scan kommt; `If-None-Match` gibt 304.
+- **Gemessen** mit echten Daten (frische Datenbank, 3 Häuser, ein Tag `daily`): siehe Bericht zum Commit; die Datei für 3 Häuser mit 14 vollen Tagen schätzt conUI auf etwa 1,6 MB.
+- Rechte: voller Zugang und Lesezugang (Bearer und Cookie), ohne Anmeldung 401. Bei Cloudflare liest ein Aufbau einmal `daily` (Lesezeilen) und braucht mehr als die 10 ms CPU des Free-Plans; gedacht ist der Endpunkt für den eigenen Server.
+
 ## Offen
 
 - **Welche Häuser sind PvE?** Die API sagt es nicht. Die Vorgabe 111/114/117 folgt den Community-Angaben und passt zu den Mengen in den Spiel-Scans; der Nutzer spielt Horde-PvE und hat 114 gewählt. Prüfen: kurz nach einem Spiel-Scan `node scripts/blizzard-abruf.mjs --out a --regelsatz PvE` und `--out b --regelsatz PvP` laufen lassen und bei einigen Gegenständen Tiefstpreis und Stück mit dem Spiel-Scan auf der Seite vergleichen.
