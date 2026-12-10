@@ -528,13 +528,16 @@ test("server: the uploader against a stand-in (firewall 403, redirect, oversized
     }
     if (req.url === "/api/addon-data") {
       hits.addon++;
-      if (addon === "redirect") return res.writeHead(302, { Location: "https://example.org/login" }).end();
+      if (addon === "redirect") return res.writeHead(302, { Location: `http://127.0.0.1:${fake.address().port}/login` }).end();
       res.writeHead(200, { "Content-Type": "text/plain" });
       const chunk = Buffer.alloc(1024 * 1024, "1");
       for (let i = 0; i < 9; i++) res.write(chunk);
       return res.end();
     }
-    if (req.url.startsWith("/login")) hits.login++;
+    if (req.url.startsWith("/login")) {
+      hits.login++;
+      return res.writeHead(200, { "Content-Type": "text/plain" }).end("Anmeldeseite");
+    }
     res.writeHead(404).end();
   });
   await new Promise((r) => fake.listen(0, "127.0.0.1", r));
