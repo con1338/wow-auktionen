@@ -1,6 +1,7 @@
 // Tests für die Addon-Daten (src/addon.js, GET /api/addon-data) nach dem Vertrag von conUI (Format 1,
 // docs/wiki/auction-market-data.md im conUI-Repo): ein Prüfer für die Datei (Kopf- und Endzeile, Häuser, Zeilen,
-// Zeichensatz, Hausschlüssel), angewendet auf die Beispieldatei des Vertrags, eine Renderer-Ausgabe mit Randfällen
+// Zeichensatz, Hausschlüssel), angewendet auf die Beispieldatei des Vertrags, conUI's make_sample.py (3cfcc20, --items 6
+// --seed 3 --at 1796900000: tests/fixtures/marketdata-sample.lua), eine Renderer-Ausgabe mit Randfällen
 // und unsere Ausgabe aus der Datenbank; die Angriffs- und Formfehler-Dateien in tests/fixtures/marketdata-bad (dieselben
 // prüft tests/uploader.test.ps1 gegen den Uploader) muss er ablehnen; die Tage in UTC (auch 22–24 Uhr UTC, wenn Berlin schon den nächsten Tag hat); Rechte,
 // ETag/304 und Cache. Ohne Netz.
@@ -78,11 +79,14 @@ function checkContract(input, { strict = true } = {}) {
   return { etag: head[1], made: Number(top[1]), days, houses };
 }
 
-test("contract check: the renderer fixture passes, every file in marketdata-bad does not; the files match the generator", () => {
+test("contract check: the renderer fixture and conUI's sample pass, every file in marketdata-bad does not; the files match the generator", () => {
   const render = readFileSync(join(HERE, "fixtures", "marketdata-render.lua"));
   assert.equal(Buffer.compare(Buffer.from(renderFixture(), "latin1"), render), 0, "marketdata-render.lua is up to date");
   const r = checkContract(render);
   assert.deepEqual(r.houses.map((h) => h.items), [3, 0, 1]);
+  // conUI's make_sample.py (conUI 3cfcc20: d0 = min(d0, Preis), keine Kommentarzeile): strikt gültig.
+  const sample = checkContract(readFileSync(join(HERE, "fixtures", "marketdata-sample.lua")));
+  assert.deepEqual([sample.etag, sample.houses.length, sample.houses[0].items], ["sample-3", 3, 6]);
   const bad = badFiles();
   const dir = join(HERE, "fixtures", "marketdata-bad");
   assert.deepEqual(readdirSync(dir).sort(), Object.keys(bad).map((n) => n + ".lua").sort(), "node tests/fixtures/make-marketdata.mjs");

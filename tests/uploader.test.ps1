@@ -94,7 +94,7 @@ foreach ($u in "", "http://auktionen.example.org", "http://localhost.evil.org", 
 # Data.lua prüfen
 # ---------------------------------------------------------------------------
 $fixtures = [System.IO.Path]::Combine($PSScriptRoot, "fixtures")
-foreach ($name in "marketdata-example.lua", "marketdata-render.lua") {
+foreach ($name in "marketdata-example.lua", "marketdata-render.lua", "marketdata-sample.lua") {
   $why = Test-Marktdaten ([System.IO.File]::ReadAllBytes([System.IO.Path]::Combine($fixtures, $name)))
   Check "market data accepted: $name" ($null -eq $why) $why
 }
