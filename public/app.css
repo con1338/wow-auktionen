@@ -87,6 +87,7 @@ tbody tr:nth-child(even) { background: rgba(255,255,255,.02); }
 tbody tr:hover { background: rgba(232,182,76,.06); }
 td.n, th.n { color: var(--neutral); }
 td.h, th.h { color: var(--horde); }
+td.a, th.a { color: var(--alliance); }
 .more { display: block; margin: .8rem auto 0; }
 
 .money { white-space: nowrap; }

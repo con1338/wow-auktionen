@@ -22,6 +22,7 @@ class Stop extends Error {}
 async function api(path, options) {
   const res = await fetch(path, { credentials: "same-origin", ...options });
   if (res.status === 401) {
+    statusCache = null;
     showLogin();
     throw new Stop();
   }
@@ -33,6 +34,39 @@ async function api(path, options) {
   }
   if (!res.ok) throw new Error(data.error || res.statusText);
   return data;
+}
+
+// Welche zwei Häuser verglichen werden ([Basis, anderes]: „anderes zu Basis“). Die Wahl bleibt im Browser
+// (nach dem Schlüssel des Hauses, z. B. "Region-PvE - Horde"); ohne Wahl Horde gegen Neutral.
+const PAIR_KEY = "ah-vergleich";
+function comparePair(houses) {
+  if (houses.length < 2) return houses.slice();
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(PAIR_KEY)); } catch { /* kein Speicher */ }
+  if (Array.isArray(saved)) {
+    const a = houses.find((h) => h.key === saved[0]), b = houses.find((h) => h.key === saved[1]);
+    if (a && b && a !== b) return [a, b];
+  }
+  const neutral = houses.find((h) => h.kind === "Neutral"), horde = houses.find((h) => h.kind === "Horde");
+  return neutral && horde ? [neutral, horde] : [houses[0], houses[1]];
+}
+// Zwei Auswahlfelder „<anderes> zu <Basis>“. onChange bekommt das neue Paar, nachdem es gespeichert ist.
+function pairControls(houses, pair, onChange) {
+  const options = (sel) => houses.map((h) => `<option value="${esc(h.key)}" ${h === sel ? "selected" : ""}>${esc(houseName(h))}</option>`).join("");
+  const html = `<label>Vergleich<select id="pairB">${options(pair[1])}</select></label>
+    <label>zu<select id="pairA">${options(pair[0])}</select></label>`;
+  const bind = () => {
+    for (const id of ["#pairA", "#pairB"]) {
+      $(id).addEventListener("change", (ev) => {
+        let a = houses.find((h) => h.key === $("#pairA").value), b = houses.find((h) => h.key === $("#pairB").value);
+        // Dasselbe Haus zweimal: die beiden tauschen.
+        if (a === b) [a, b] = ev.target.id === "pairA" ? [a, pair[0]] : [pair[1], b];
+        try { localStorage.setItem(PAIR_KEY, JSON.stringify([a.key, b.key])); } catch { /* kein Speicher */ }
+        onChange([a, b]);
+      });
+    }
+  };
+  return { html, bind };
 }
 
 // Der Hinweis unten auf der Seite, immer passend zum aktuellen Zugang (leer: voll oder abgemeldet).
@@ -311,9 +345,9 @@ async function pageStart() {
     </div>`).join("");
   view.innerHTML = `<h1>Übersicht</h1><div class="grid">${cards}</div>
     <div class="section"><h2>Ansichten</h2><div class="grid">
-      <a class="card" href="#/vergleich"><b>Beide Häuser</b><div class="dim small">Der letzte Scan jedes Hauses nebeneinander, mit dem Preisunterschied.</div></a>
+      <a class="card" href="#/vergleich"><b>Beide Häuser</b><div class="dim small">Der letzte Scan zweier Häuser nebeneinander, mit dem Preisunterschied.</div></a>
       <a class="card" href="#/aenderungen"><b>Größte Änderungen</b><div class="dim small">Was seit dem letzten Scan, gestern oder letzter Woche am stärksten gefallen oder gestiegen ist.</div></a>
-      <div class="card"><b>Preisverlauf</b><div class="dim small">Oben einen Gegenstand suchen: Preis und Stückzahl beider Häuser über die Tage.</div></div>
+      <div class="card"><b>Preisverlauf</b><div class="dim small">Oben einen Gegenstand suchen: Preis und Stückzahl der Häuser über die Tage.</div></div>
     </div></div>
     <div class="section"><h2>Letzte Scans</h2><div id="scans"></div></div>`;
   table($("#scans"), {
@@ -381,7 +415,7 @@ async function pageItem(id) {
       <h3>Preis pro Stück</h3><div id="priceChart"></div>
       <h3 style="margin-top:1rem">Angebotene Stück</h3><div id="unitChart"></div>
     </div>
-    <div class="section"><h2>Tage</h2><div id="dayTable"></div></div>`;
+    <div class="section"><h2>Tage</h2>${withData.length > 1 ? '<div class="controls" id="dayPair"></div>' : ""}<div id="dayTable"></div></div>`;
 
   function draw() {
     const lastDay = rows.length ? rows[rows.length - 1].day : 0;
@@ -419,13 +453,24 @@ async function pageItem(id) {
       { key: "offers" + h.id, label: "Angebote", cls: c, value: (r) => r[h.id]?.offers, cell: (r) => r[h.id] ? NUM.format(r[h.id].offers) : "–" },
     );
   }
-  if (withData.length === 2) {
-    const [a, b] = withData;
-    columns.push({ key: "diff", label: `${esc(houseName(b))} zu ${esc(houseName(a))}`, title: "Wie viel teurer (rot) oder günstiger (grün) das zweite Haus ist",
-      value: (r) => r[a.id] && r[b.id] ? (r[b.id].low - r[a.id].low) / r[a.id].low : null,
-      cell: (r) => r[a.id] && r[b.id] ? change(r[b.id].low, r[a.id].low) : '<span class="dim">–</span>' });
+  // Der Unterschied zwischen den zwei gewählten Häusern (bei drei Häusern wählbar, Standard Horde zu Neutral).
+  function drawDays(pair) {
+    const cols = columns.slice();
+    if (pair.length === 2) {
+      const [a, b] = pair;
+      cols.push({ key: "diff", label: `${esc(houseName(b))} zu ${esc(houseName(a))}`, title: `Wie viel teurer (rot) oder günstiger (grün) ${houseName(b)} ist als ${houseName(a)}`,
+        value: (r) => r[a.id] && r[b.id] ? (r[b.id].low - r[a.id].low) / r[a.id].low : null,
+        cell: (r) => r[a.id] && r[b.id] ? change(r[b.id].low, r[a.id].low) : '<span class="dim">–</span>' });
+    }
+    table($("#dayTable"), { rows: [...byDay.values()], sort: { key: "day", desc: true }, limit: 30, columns: cols });
   }
-  table($("#dayTable"), { rows: [...byDay.values()], sort: { key: "day", desc: true }, limit: 30, columns });
+  const pair = comparePair(withData);
+  if (pair.length === 2) {
+    const ctl = pairControls(withData, pair, drawDays);
+    $("#dayPair").innerHTML = ctl.html;
+    ctl.bind();
+  }
+  drawDays(pair);
 }
 
 // ---------------------------------------------------------------------------
@@ -436,8 +481,10 @@ const compareState = { text: "", minGold: 0, both: true, minUnits: 0 };
 async function pageCompare() {
   setNav("vergleich");
   const st = await status(true);
-  const houses = st.houses.filter((h) => h.at);
-  if (!houses.length) return message("Noch kein Scan. Siehe Übersicht.");
+  const withScan = st.houses.filter((h) => h.at);
+  if (!withScan.length) return message("Noch kein Scan. Siehe Übersicht.");
+  // Zwei Häuser nebeneinander; bei drei Häusern wählbar (Standard Horde gegen Neutral).
+  const houses = comparePair(withScan);
   view.innerHTML = '<h1>Beide Häuser</h1><p class="dim">Lade die letzten Scans …</p>';
   const scans = await Promise.all(houses.map((h) => scanOf(h.id, h.at)));
   const rows = new Map();
@@ -450,9 +497,11 @@ async function pageCompare() {
     }
   });
   const all = [...rows.values()];
+  let pairCtl = null;
   view.innerHTML = `<h1>Beide Häuser</h1>
     <p class="dim small">${houses.map((h, i) => `<span class="${houseClass(h)}">${esc(houseName(h))}</span>: ${stamp(h.at)} (${NUM.format(scans[i].items.length)} Gegenstände)`).join(" · ")}</p>
     <div class="controls">
+      ${houses.length > 1 ? (pairCtl = pairControls(withScan, houses, () => pageCompare().catch((e) => { if (!(e instanceof Stop)) message(`<b>Fehler:</b> ${esc(e.message)}`, true); }))).html : ""}
       <label>Name enthält<input id="cText" type="search" value="${esc(compareState.text)}"></label>
       <label>Preis ab (Gold)<input id="cGold" type="number" min="0" step="0.01" value="${compareState.minGold}" style="width:7rem"></label>
       <label>Stück ab<input id="cUnits" type="number" min="0" step="1" value="${compareState.minUnits}" style="width:6rem"></label>
@@ -496,6 +545,7 @@ async function pageCompare() {
     clearTimeout(timer);
     timer = setTimeout(draw, 150);
   });
+  pairCtl?.bind();
   bind("#cText", "text");
   bind("#cGold", "minGold");
   bind("#cUnits", "minUnits");
