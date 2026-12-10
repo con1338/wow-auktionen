@@ -2,6 +2,8 @@
 // „wrangler dev“ mit einer frischen lokalen D1-Datenbank (Upload, doppelte Scans, Tageszeilen,
 // Suche, Gegenstand, Scans, Anmeldung, Aufräumen). Auf Windows schickt danach der echte Uploader
 // (uploader/ah-uploader.ps1 -Einmal) einen Scan aus einer nachgebauten EldoUI.lua.
+// tests/server.test.mjs lässt dieselben Fälle gegen den eigenen Node-Server (server/server.mjs) laufen
+// (WORKER_RUNTIME=node): derselbe Worker, SQLite statt D1.
 //   npm test
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -18,8 +20,9 @@ const TOKEN = "test-token-0123456789-abcdefghij";
 // Lesezugänge für wrangler dev: zwei gültige, davor ein kaputter Eintrag und einer mit zu kurzem Token.
 const FRIEND = "freund-token-0123456789-abcdefghij", SECOND = "zweiter-token-0123456789-abcdefghij";
 const READERS = `kaputt,Kurz:zu-kurz,Freund:${FRIEND},Zweiter:${SECOND}`;
+const RUNTIME = process.env.WORKER_RUNTIME === "node" ? "node" : "wrangler";
 const PORT = 8790 + Math.floor(Math.random() * 100);
-const BASE = `http://127.0.0.1:${PORT}`;
+let BASE = `http://127.0.0.1:${PORT}`;
 
 const snap = (house, kind, at, items, listings = items.length) => ({ v: 1, house, kind, at, listings, items });
 const N = "Region-PvE - Neutral", H = "Region-PvE - Horde";
@@ -152,8 +155,19 @@ test("without the AH_TOKEN secret the API stays closed", async () => {
 // ---------------------------------------------------------------------------
 // Gegen wrangler dev
 // ---------------------------------------------------------------------------
-let dev;
+let dev, nodeServer;
 before(async () => {
+  if (RUNTIME === "node") {
+    // Ohne KEEP_DAILY_DAYS wie bei wrangler dev: dieselben Fälle, dieselben Erwartungen.
+    const { buildServer } = await import("../server/server.mjs");
+    const dir = join(TMP, "node-" + process.pid);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    nodeServer = buildServer({ db: join(dir, "test.db"), workerEnv: { AH_TOKEN: TOKEN, LESE_TOKENS: READERS } });
+    await new Promise((r) => nodeServer.listen(0, "127.0.0.1", r));
+    BASE = `http://127.0.0.1:${nodeServer.address().port}`;
+    return;
+  }
   rmSync(join(TMP, "state"), { recursive: true, force: true });
   mkdirSync(TMP, { recursive: true });
   const bin = join(ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
@@ -173,7 +187,12 @@ before(async () => {
   throw new Error("wrangler dev startet nicht:\n" + out);
 });
 
-after(() => {
+after(async () => {
+  if (nodeServer) {
+    nodeServer.closeAllConnections();
+    await new Promise((r) => nodeServer.close(r));
+    rmSync(join(TMP, "node-" + process.pid), { recursive: true, force: true });
+  }
   if (!dev) return;
   if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(dev.pid), "/T", "/F"], { stdio: "ignore" });
   else dev.kill();
@@ -317,8 +336,8 @@ test("dev: friends with a read token read everything and upload nothing", async 
   assert.equal((await call("/api/scan?house=1", { headers: cookie })).status, 200);
 });
 
-test("dev: scans older than 21 days leave, the days stay", async () => {
-  const later = D + 30 * 86400;
+test("dev: scans older than 30 days (KEEP_SCAN_DAYS) leave, the days stay", async () => {
+  const later = D + 32 * 86400;
   const r = await upload(snap(N, "Neutral", later, [[2589, "Leinenstoff", 1, 70, 3, 1]]));
   assert.ok(r.data.written.removedScans >= 4, JSON.stringify(r.data));
   const st = await call("/api/status");

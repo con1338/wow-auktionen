@@ -1,0 +1,186 @@
+// Tests für den eigenen Server: die D1-Nachbildung (server/d1.mjs), die statischen Dateien mit den Headern
+// aus public/_headers, die Body-Grenze, TRUST_PROXY und das Aufräumen (KEEP_SCAN_DAYS, KEEP_DAILY_DAYS).
+// Die Worker-Fälle selbst laufen in tests/server.test.mjs gegen diesen Server.
+//   npm test
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { request as httpRequest } from "node:http";
+import { fileURLToPath } from "node:url";
+import { D1 } from "../server/d1.mjs";
+import { buildServer, parseHeaders, settings } from "../server/server.mjs";
+import worker, { berlinDay, daysOf, parseReaderTokens, SCHEMA } from "../src/worker.js";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const TOKEN = "test-token-0123456789-abcdefghij";
+const DIR = mkdtempSync(join(tmpdir(), "eigener-server-"));
+after(() => rmSync(DIR, { recursive: true, force: true }));
+
+test("D1 copy: bind, all, first, run, batch as one transaction", async () => {
+  const db = new D1(join(DIR, "d1.db"));
+  await db.exec("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT, c INTEGER)");
+  const ins = await db.prepare("INSERT INTO t (a, b, c) VALUES (?1, ?2, ?3)").bind(1, "x", 3000000000).run();
+  assert.deepEqual([ins.success, ins.meta.changes, ins.meta.last_row_id], [true, 1, 1]);
+  // Ganze Zahlen wie bei D1 als INTEGER, nicht als REAL.
+  assert.equal(await db.prepare("SELECT typeof(?1) AS t").bind(5).first("t"), "integer");
+  assert.equal(await db.prepare("SELECT typeof(?1) AS t").bind(2.5).first("t"), "real");
+  const all = await db.prepare("SELECT a, b, c FROM t WHERE a = ?1").bind(1).all();
+  assert.deepEqual(all.results, [{ a: 1, b: "x", c: 3000000000 }]);
+  assert.equal(Object.getPrototypeOf(all.results[0]), Object.prototype, "plain objects");
+  assert.equal(await db.prepare("SELECT a FROM t WHERE a = 99").first(), null);
+  assert.equal(await db.prepare("SELECT b FROM t").first("b"), "x");
+  const done = await db.batch([
+    db.prepare("INSERT INTO t (a, b) VALUES (2, 'y')"),
+    db.prepare("UPDATE t SET b = 'z' WHERE a IN (1, 2)"),
+    db.prepare("SELECT count(*) AS n FROM t"),
+  ]);
+  assert.deepEqual([done[0].meta.changes, done[1].meta.changes, done[2].results[0].n], [1, 2, 2]);
+  // Schlägt ein Teil fehl, bleibt nichts vom Batch.
+  await assert.rejects(db.batch([db.prepare("INSERT INTO t (a) VALUES (3)"), db.prepare("INSERT INTO t (a) VALUES (1)")]), /UNIQUE/);
+  assert.equal(await db.prepare("SELECT count(*) AS n FROM t").first("n"), 2);
+  assert.equal(await db.prepare("PRAGMA journal_mode").first("journal_mode"), "wal");
+  db.close();
+});
+
+test("settings: defaults for the container, overridable by environment", () => {
+  const s = settings({ AH_TOKEN: TOKEN });
+  assert.deepEqual([s.host, s.port, s.dbPath, s.trustProxy, s.maxBody], ["127.0.0.1", 8787, "/var/lib/wow-auktionen/auktionen.db", false, 8 * 1024 * 1024]);
+  assert.deepEqual([s.workerEnv.KEEP_SCAN_DAYS, s.workerEnv.KEEP_DAILY_DAYS], ["30", "183"]);
+  const o = settings({ HOST: "0.0.0.0", PORT: "9000", DB_PATH: "/x.db", TRUST_PROXY: "1", MAX_BODY_MB: "2", KEEP_DAILY_DAYS: "30" });
+  assert.deepEqual([o.host, o.port, o.dbPath, o.trustProxy, o.maxBody, o.workerEnv.KEEP_DAILY_DAYS], ["0.0.0.0", 9000, "/x.db", true, 2 * 1024 * 1024, "30"]);
+  assert.equal(settings({ TRUST_PROXY: "true" }).trustProxy, false, "only exactly 1");
+});
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+let server, base;
+before(async () => {
+  server = buildServer({ db: join(DIR, "http.db"), workerEnv: { AH_TOKEN: TOKEN }, trustProxy: true, maxBody: 64 * 1024 });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+after(async () => {
+  server.closeAllConnections();
+  await new Promise((r) => server.close(r));
+});
+
+// Roh über node:http, damit Pfade wie /../ unverändert ankommen.
+function raw(path, { method = "GET", headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(base + "/", { method, path, headers }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString() }));
+    });
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+test("static: files with the headers from public/_headers, SPA fallback, no way out of public/", async () => {
+  const rules = parseHeaders(readFileSync(join(ROOT, "public", "_headers"), "utf8"));
+  assert.ok(rules.length && rules[0].headers.length >= 4);
+  const index = readFileSync(join(ROOT, "public", "index.html"), "utf8");
+  const page = await raw("/");
+  assert.equal(page.status, 200);
+  assert.equal(page.text, index);
+  for (const [k, v] of rules[0].headers) assert.equal(page.headers[k.toLowerCase()], v, k);
+  const css = await raw("/app.css");
+  assert.match(css.headers["content-type"], /text\/css/);
+  assert.equal(css.headers["x-frame-options"], "DENY");
+  const js = await raw("/app.js");
+  assert.match(js.headers["content-type"], /javascript/);
+  // Unbekannte Pfade bekommen die Seite (die App liest den Pfad selbst), nie eine Datei außerhalb.
+  for (const path of ["/irgendwo/tief", "/../../etc/passwd", "/%2e%2e/%2e%2e/etc/passwd", "/..%2f..%2fetc%2fpasswd", "/_headers", "/%00"]) {
+    const r = await raw(path);
+    assert.equal(r.status, 200, path);
+    assert.equal(r.text, index, path);
+  }
+  const again = await raw("/app.css", { headers: { "If-None-Match": css.headers.etag } });
+  assert.equal(again.status, 304);
+  const head = await raw("/", { method: "HEAD" });
+  assert.deepEqual([head.status, head.text, head.headers["content-length"]], [200, "", String(Buffer.byteLength(index))]);
+  assert.equal((await raw("/", { method: "POST" })).status, 405);
+  // Auch die API-Antworten tragen die Sicherheitsheader.
+  const api = await raw("/api/status");
+  assert.deepEqual([api.status, api.headers["x-content-type-options"]], [401, "nosniff"]);
+});
+
+test("body limit: larger requests get 413 before the worker sees them", async () => {
+  const big = "x".repeat(70 * 1024);
+  const declared = await raw("/api/upload", { method: "POST", headers: { Authorization: `Bearer ${TOKEN}`, "Content-Length": big.length }, body: big });
+  assert.equal(declared.status, 413);
+  const chunked = await raw("/api/upload", { method: "POST", headers: { Authorization: `Bearer ${TOKEN}`, "Transfer-Encoding": "chunked" }, body: big });
+  assert.equal(chunked.status, 413);
+  const small = await raw("/api/upload", { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` }, body: "{kaputt" });
+  assert.equal(small.status, 400, "small ones reach the worker");
+});
+
+test("TRUST_PROXY: X-Forwarded-Proto https gives the Secure cookie, only when trusted", async () => {
+  const login = (headers) => raw("/api/login", { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify({ token: TOKEN }) });
+  const viaTunnel = await login({ "X-Forwarded-Proto": "https" });
+  assert.equal(viaTunnel.status, 200);
+  assert.match(viaTunnel.headers["set-cookie"][0], /; Secure$/);
+  assert.doesNotMatch((await login({})).headers["set-cookie"][0], /Secure/);
+  const plain = buildServer({ db: join(DIR, "plain.db"), workerEnv: { AH_TOKEN: TOKEN } });
+  await new Promise((r) => plain.listen(0, "127.0.0.1", r));
+  try {
+    const res = await fetch(`http://127.0.0.1:${plain.address().port}/api/login`, {
+      method: "POST", headers: { "X-Forwarded-Proto": "https" }, body: JSON.stringify({ token: TOKEN }) });
+    assert.doesNotMatch(res.headers.get("set-cookie"), /Secure/, "without TRUST_PROXY the header counts for nothing");
+  } finally {
+    plain.closeAllConnections();
+    await new Promise((r) => plain.close(r));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Aufräumen (direkt über worker.fetch mit der Nachbildung)
+// ---------------------------------------------------------------------------
+test("retention: KEEP_SCAN_DAYS for raw scans, KEEP_DAILY_DAYS once per Berlin day", async () => {
+  const db = new D1(join(DIR, "keep.db"));
+  // Der Worker legt die Tabellen einmal je Prozess an (ein Server hat eine Datenbank); hier ist es die zweite.
+  await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
+  const env = (extra = {}) => ({ AH_TOKEN: TOKEN, DB: db, ...extra });
+  const now = Math.floor(Date.now() / 1000);
+  const today = berlinDay(now);
+  const send = async (at, e, item = 2589) => {
+    const res = await worker.fetch(new Request("https://x.test/api/upload", { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ v: 1, house: "Region-PvE - Horde", kind: "Horde", at, listings: 1, items: [[item, "Leinenstoff", 1, 30, 5, 1]] }) }), e);
+    assert.equal(res.status, 200);
+    return (await res.json()).written;
+  };
+  const count = async (sql) => (await db.prepare(sql).first("n"));
+  // Ohne KEEP_DAILY_DAYS (Cloudflare-Standard) bleibt alles, Scans 30 Tage.
+  assert.equal((await send(now - 40 * 86400, env())).removedDays, undefined);
+  await send(now - 10 * 86400, env());
+  assert.equal((await send(now - 3600, env())).removedScans, 1, "older than 30 days before the newest");
+  assert.equal(await count("SELECT count(*) AS n FROM scans"), 2);
+  assert.equal(await count("SELECT count(*) AS n FROM daily"), 3);
+  // KEEP_SCAN_DAYS=5: der Scan von vor 10 Tagen geht.
+  assert.equal((await send(now - 1800, env({ KEEP_SCAN_DAYS: "5" }))).removedScans, 1);
+  // KEEP_DAILY_DAYS=7: der erste Upload des Tages löscht die Tage vor today - 7, einmal.
+  const first = await send(now - 1200, env({ KEEP_DAILY_DAYS: "7" }));
+  assert.equal(first.removedDays, 2, "the days 40 and 10 days ago");
+  assert.equal(await count("SELECT min(day) AS n FROM daily"), today - (berlinDay(now - 1200) === today ? 0 : 1));
+  assert.equal(await count("SELECT value AS n FROM meta WHERE key = 'daily_cleaned'"), today);
+  const second = await send(now - 20 * 86400, env({ KEEP_DAILY_DAYS: "7" }), 2590);
+  assert.equal(second.removedDays, undefined, "not again on the same day");
+  assert.equal(await count("SELECT count(*) AS n FROM daily WHERE item = 2590"), 1);
+  // Am nächsten Tag (hier: Merkzettel auf gestern) wieder.
+  await db.prepare("UPDATE meta SET value = ?1 WHERE key = 'daily_cleaned'").bind(today - 1).run();
+  assert.equal((await send(now - 600, env({ KEEP_DAILY_DAYS: "7" }))).removedDays, 1);
+  assert.equal(await count("SELECT count(*) AS n FROM daily WHERE item = 2590"), 0);
+  db.close();
+});
+
+test("daysOf and long read tokens", () => {
+  assert.deepEqual([daysOf("30", 1), daysOf(" 7 ", 1), daysOf("0", 9), daysOf("-3", 9), daysOf("abc", null), daysOf(undefined, null), daysOf("1.5", 2)],
+    [30, 7, 9, 9, null, null, 2]);
+  const long = "a".repeat(513);
+  assert.deepEqual(parseReaderTokens(`Lang:${long},Ok:${"b".repeat(512)}`), { list: [{ name: "Ok", token: "b".repeat(512) }], skipped: { "Token über 512 Zeichen": 1 } });
+});
