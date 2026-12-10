@@ -31,9 +31,18 @@ function New-Token {
   return [Convert]::ToBase64String($bytes).TrimEnd("=").Replace("+", "-").Replace("/", "_")
 }
 
+# Beendet die Aufgabe und jeden noch laufenden Uploader dieses Ordners. Sonst hielte eine alte Fassung den
+# Mutex, und die neu eingerichtete Aufgabe endete gleich wieder mit „läuft schon“.
+function Stop-Uploader {
+  if (Get-ScheduledTask -TaskName $Aufgabe -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName $Aufgabe -ErrorAction SilentlyContinue }
+  Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine.Contains($Skript) } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+
 if ($Entfernen) {
   if (Get-ScheduledTask -TaskName $Aufgabe -ErrorAction SilentlyContinue) {
-    Stop-ScheduledTask -TaskName $Aufgabe -ErrorAction SilentlyContinue
+    Stop-Uploader
     Unregister-ScheduledTask -TaskName $Aufgabe -Confirm:$false
     Write-Host "Aufgabe '$Aufgabe' entfernt."
   } else {
@@ -81,6 +90,7 @@ if ($Autostart) {
   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
     -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
   $principal = New-ScheduledTaskPrincipal -UserId ("{0}\{1}" -f $env:USERDOMAIN, $env:USERNAME) -LogonType Interactive -RunLevel Limited
+  Stop-Uploader
   Register-ScheduledTask -TaskName $Aufgabe -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
     -Description "Schickt neue conUI-Vollscans aus den WoW-SavedVariables an die Auktionshaus-Seite." -Force | Out-Null
   Start-ScheduledTask -TaskName $Aufgabe
