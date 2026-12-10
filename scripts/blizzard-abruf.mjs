@@ -16,6 +16,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { fillNames } from "./blizzard-namen.mjs";
 
 // Haustiere im Käfig: conUI lässt sie aus, ihr Preis hängt an Art und Stufe, nicht an der Item-ID.
 export const HAUSTIER_KAEFIG = 82800;
@@ -219,6 +220,12 @@ function argumente(argv) {
     else if (name === "--region") opt.region = wert().toLowerCase();
     else if (name === "--regelsatz") opt.regelsatz = wert();
     else if (name === "--haeuser") opt.haeuser = wert();
+    else if (name === "--nur-namen") opt.nurNamen = true;
+    else if (name === "--ohne-namen") opt.ohneNamen = true;
+    else if (name === "--namen-max") {
+      opt.namenMax = Number(wert());
+      if (!Number.isSafeInteger(opt.namenMax) || opt.namenMax < 0) throw new Error("--namen-max braucht eine Zahl");
+    } else if (name === "--namen-cache") opt.namenCache = wert();
     else if (name === "--help" || name === "-h") opt.hilfe = true;
     else throw new Error(`unbekannter Schalter ${name}`);
   }
@@ -227,13 +234,17 @@ function argumente(argv) {
 
 const HILFE = `Aufruf: node scripts/blizzard-abruf.mjs [--out <ordner>] [--upload <worker-url>]
          [--region eu|us] [--regelsatz ${Object.keys(REGELSAETZE).join("|")}] [--haeuser 111:Alliance,...]
-Umgebung: BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET; für --upload AH_TOKEN.
+         [--ohne-namen] [--namen-max 300] [--namen-cache <datei>]
+       node scripts/blizzard-abruf.mjs --upload <url> --nur-namen     erste volle Befüllung der Namen
+Umgebung: BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET; für --upload AH_TOKEN; NAMEN_CACHE (Negativ-Cache).
+Mit --upload holt es nach den Scans fehlende Gegenstandsnamen (höchstens --namen-max IDs, 2 Minuten);
+ein Fehler dabei ändert nichts an den Scans.
 --upload ist für den eigenen Server gedacht (docs/eigener-server.md). Nicht stündlich an die
 Cloudflare-Seite: Dort sprengen stündliche API-Scans die D1-Schreibgrenze des Free-Plans.`;
 
 export async function main(argv = process.argv.slice(2)) {
   const opt = argumente(argv);
-  if (opt.hilfe || (!opt.out && !opt.upload)) {
+  if (opt.hilfe || (!opt.out && !opt.upload) || (opt.nurNamen && !opt.upload)) {
     console.log(HILFE);
     return opt.hilfe ? 0 : 2;
   }
@@ -249,6 +260,16 @@ export async function main(argv = process.argv.slice(2)) {
   if (opt.upload && !ahToken) throw new Error("--upload braucht AH_TOKEN in der Umgebung");
   const { ruleset, haeuser } = waehleHaeuser(opt.regelsatz, opt.haeuser);
   const token = await holeToken(opt.region);
+  const namen = (full) => fillNames({ serverUrl: opt.upload, ahToken, token, region: opt.region, full,
+    maxIds: opt.namenMax ?? 300, cachePath: opt.namenCache ?? process.env.NAMEN_CACHE ?? null });
+  const namenZeile = (r) => `Namen: ${r.missingBefore} ohne Namen, ${r.names.length} gefunden, ${r.notFound.length} bei Blizzard unbekannt` +
+    (r.skipped ? `, ${r.skipped} erst später wieder (Negativ-Cache)` : "") + `, ${r.written} geschrieben, ${r.requests} Anfragen, ${(r.ms / 1000).toFixed(1)} s` +
+    (r.timedOut ? ", Zeitgrenze erreicht (Rest beim nächsten Lauf)" : "");
+  if (opt.nurNamen) {
+    const r = await namen(true);
+    console.log(namenZeile(r));
+    return 0;
+  }
   if (opt.out) mkdirSync(resolve(opt.out), { recursive: true });
   let fehler = 0;
   for (const { hausId, kind } of haeuser) {
@@ -268,12 +289,20 @@ export async function main(argv = process.argv.slice(2)) {
       }
       if (opt.upload) {
         const antwort = await hochladen(opt.upload, ahToken, r.scan);
-        zeile += antwort.duplicate ? "  hochgeladen (schon da)" : `  hochgeladen (Tage ${antwort.written?.days}, Namen ${antwort.written?.items})`;
+        zeile += antwort.duplicate ? "  hochgeladen (schon da)" : `  hochgeladen (Tage ${antwort.written?.days}, neue Gegenstände ${antwort.written?.items})`;
       }
       console.log(zeile);
     } catch (err) {
       fehler++;
       console.error(`Haus ${hausId} (${kind}): ${err.message}`);
+    }
+  }
+  // Fehlende Namen nach den Scans, begrenzt. Scheitert das, bleiben die Scans, wie sie sind.
+  if (opt.upload && !opt.ohneNamen && (opt.namenMax ?? 300) > 0) {
+    try {
+      console.log(namenZeile(await namen(false)));
+    } catch (err) {
+      console.error(`Namen: ${err.message} (die Scans sind davon nicht betroffen)`);
     }
   }
   return fehler ? 1 : 0;

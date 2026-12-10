@@ -88,6 +88,11 @@ export function prepareStatement(sql) {
   if (!head || head === ";") return null;
   if (/^(CREATE\s+(TABLE|INDEX|UNIQUE\s+INDEX|TRIGGER|VIEW)(\s+IF\s+NOT\s+EXISTS)?\s+["`[]?_cf_|INSERT\s+(OR\s+\w+\s+)?INTO\s+["`[]?_cf_|DELETE\s+FROM\s+["`[]?_cf_)/i.test(head)) return null;
   if (/^CREATE\s+(UNIQUE\s+)?INDEX\b[^;]*?\bON\s+["`[]?_cf_/i.test(head)) return null;
+  // items gibt es vielleicht schon (Namen von Blizzard, wenn B3 nach dem Namensabruf kommt): dann zusammenführen.
+  // Namen aus dem Export (Spiel-Scans) gehen vor, ein NULL im Export löscht keinen vorhandenen.
+  if (/^INSERT\s+INTO\s+"?items"?\s*\(/i.test(head) && /\)\s*;\s*$/.test(head)) {
+    return head.replace(/;\s*$/, " ON CONFLICT (id) DO UPDATE SET name = coalesce(excluded.name, items.name), quality = coalesce(excluded.quality, items.quality);");
+  }
   return head.replace(/^CREATE TABLE (?!IF NOT EXISTS)/i, "CREATE TABLE IF NOT EXISTS ");
 }
 

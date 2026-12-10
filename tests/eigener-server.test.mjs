@@ -415,3 +415,23 @@ test("retention: exactly at the edge, and a clock running 400 days ahead deletes
   assert.equal(await db.prepare("SELECT value FROM meta WHERE key = 'daily_cleaned'").first("value"), today);
   db.close();
 });
+
+test("d1-import: after the names from Blizzard, the export merges into items (game names win, NULL keeps)", async () => {
+  const { importDump } = await import("../scripts/d1-import.mjs");
+  const path = join(DIR, "nach-namen.db");
+  const db = new D1(path);
+  await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
+  await db.exec("INSERT INTO items (id, name, quality) VALUES (2589, 'Leinenstoff (API)', 1), (1080, 'Kristallglas', 2)");
+  db.close();
+  const dump = [...SCHEMA.map((sql) => sql.replace("IF NOT EXISTS ", "") + ";"),
+    `INSERT INTO "items" ("id","name","quality") VALUES(2589,'Leinenstoff',1);`,
+    `INSERT INTO "items" ("id","name","quality") VALUES(1080,NULL,NULL);`,
+    `INSERT INTO "items" ("id","name","quality") VALUES(3820,'Würgetang',1);`].join("\n");
+  const r = await importDump(dump, path);
+  assert.equal(r.counts.items, 3);
+  const { DatabaseSync } = await import("node:sqlite");
+  const raw = new DatabaseSync(path);
+  assert.deepEqual(raw.prepare("SELECT id, name, quality FROM items ORDER BY id").all().map((x) => [x.id, x.name, x.quality]),
+    [[1080, "Kristallglas", 2], [2589, "Leinenstoff", 1], [3820, "Würgetang", 1]]);
+  raw.close();
+});

@@ -395,6 +395,43 @@ test("dev: a scan from the Blizzard API (scripts/blizzard-abruf.mjs) goes in lik
   assert.equal(back.text, JSON.stringify(marked), "stored byte for byte");
 });
 
+test("dev: names from Blizzard fill only gaps, game names win, nothing is written twice", async () => {
+  // Nach dem API-Scan oben hat 1080 keinen Namen, 2589 (Leinenstoff) einen aus einem Spiel-Scan.
+  const missing = await call("/api/names?missing=1");
+  assert.equal(missing.status, 200);
+  assert.ok(missing.data.ids.includes(1080) && !missing.data.ids.includes(2589), JSON.stringify(missing.data).slice(0, 200));
+  const post = (items, headers = auth) => call("/api/names", { method: "POST", body: { items }, headers });
+  // Nur mit vollem Zugang.
+  const friend = await call("/api/login", { method: "POST", body: { token: FRIEND }, headers: {} });
+  const cookie = { Cookie: friend.headers.get("set-cookie").split(";")[0] };
+  assert.equal((await post([[1080, "x", 1]], cookie)).status, 403);
+  assert.equal((await post([[1080, "x", 1]], { Authorization: `Bearer ${FRIEND}` })).status, 403);
+  assert.equal((await post([[1080, "", 1]])).status, 400);
+  assert.equal((await post([[1080, "x", 12]])).status, 400);
+  // Füllt die Lücke, lässt den Spielnamen stehen.
+  let r = await post([[1080, "Schwarzes Kristallglas", 2], [2589, "Leinenstoff (API)", 3]]);
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual([r.data.items, r.data.written], [2, 1]);
+  assert.equal((await call("/api/item/1080")).data.item.name, "Schwarzes Kristallglas");
+  assert.deepEqual([(await call("/api/item/2589")).data.item.name, (await call("/api/item/2589")).data.item.quality], ["Leinenstoff", 1], "the game name wins");
+  // Spielname ohne Qualität: die API ergänzt nur die Qualität, der Name bleibt.
+  await upload(snap("Region-API - Neutral", "Neutral", D + 42 * 86400 + 7300, [[4711, "Spielname", null, 100, 1, 1]]));
+  r = await post([[4711, "API-Name", 2]]);
+  assert.equal(r.data.written, 1);
+  const it = (await call("/api/item/4711")).data.item;
+  assert.deepEqual([it.name, it.quality], ["Spielname", 2]);
+  // Dieselben Namen noch einmal: keine Zeile geschrieben (wichtig für die D1-Grenze).
+  r = await post([[1080, "Schwarzes Kristallglas", 2], [2589, "Leinenstoff (API)", 3]]);
+  assert.equal(r.data.written, 0);
+  assert.ok(!(await call("/api/names?missing=1")).data.ids.includes(1080));
+  // Ein späterer Spiel-Scan mit Namen ersetzt den API-Namen.
+  await upload(snap("Region-API - Neutral", "Neutral", D + 43 * 86400, [[1080, "Name aus dem Spiel", 1, 1400, 5, 1]]));
+  assert.equal((await call("/api/item/1080")).data.item.name, "Name aus dem Spiel");
+  // Ein API-Scan ohne Namen löscht keinen.
+  await upload(snap("Region-API - Neutral", "Neutral", D + 43 * 86400 + 3600, [[1080, null, null, 1400, 5, 1]]));
+  assert.equal((await call("/api/item/1080")).data.item.name, "Name aus dem Spiel");
+});
+
 test("dev: the uploader sends a scan from an EldoUI.lua (Windows)", { skip: process.platform !== "win32" }, async () => {
   const wow = join(TMP, "wow");
   const saved = join(wow, "WTF", "Account", "TESTKONTO", "SavedVariables");

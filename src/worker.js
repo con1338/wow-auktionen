@@ -5,6 +5,9 @@
 //   GET  /api/status   die Häuser mit ihrem letzten Scan und die Scans der letzten Wochen
 //   GET  /api/search?q=Leinen
 //   GET  /api/names           alle bekannten Namen [[ID, Name, Qualität], ...]
+//   GET  /api/names?missing=1 die IDs ohne Namen {"ids": [...]} (für den Namensabruf von Blizzard)
+//   POST /api/names           Namen von Blizzards API {"items": [[ID, Name, Qualität], ...]}, nur mit AH_TOKEN;
+//                             füllt nur Lücken, Namen aus Spiel-Scans gehen vor
 //   GET  /api/item/2589
 //   GET  /api/scan?house=1[&before=<Unix-Zeit>]   der ganze Scan als JSON, wie conUI ihn schrieb
 // Die Seiten selbst (public/) liefert Cloudflare ohne diesen Worker aus; sie enthalten keine Daten.
@@ -323,9 +326,48 @@ async function search(env, url) {
 
 // Alle Namen, die je ein Scan mitbrachte: die Seite füllt damit Zeilen eines Scans, der ein Gegenstand
 // ohne Namen hatte (conUI kennt nicht jeden Namen sofort).
-async function names(env) {
+async function names(env, url) {
+  if (url.searchParams.get("missing") === "1") {
+    const { results } = await env.DB.prepare("SELECT id FROM items WHERE name IS NULL ORDER BY id").all();
+    return json({ ids: results.map((r) => r.id) });
+  }
   const { results } = await env.DB.prepare("SELECT id, name, quality FROM items WHERE name IS NOT NULL").all();
   return json({ items: results.map((r) => [r.id, r.name, r.quality]) }, 200, { "Cache-Control": "private, max-age=300" });
+}
+
+// Prüft eine Liste von Namen [[ID, Name, Qualität], ...] (von Blizzards API). Gibt eine Fehlermeldung oder null.
+export function checkNames(body) {
+  if (!body || typeof body !== "object" || !Array.isArray(body.items) || body.items.length > 100000) return "items fehlt";
+  for (let i = 0; i < body.items.length; i++) {
+    const row = body.items[i];
+    if (!Array.isArray(row) || row.length !== 3) return `items[${i}] hat nicht 3 Felder`;
+    const [id, name, quality] = row;
+    if (!Number.isSafeInteger(id) || id < 1) return `items[${i}]: ID`;
+    if (typeof name !== "string" || !name.length || name.length > 200) return `items[${i}]: Name`;
+    if (quality !== null && !(Number.isInteger(quality) && quality >= 0 && quality <= 9)) return `items[${i}]: Qualität`;
+  }
+  return null;
+}
+
+// Namen von Blizzards API: nur dort, wo noch keiner steht (Spiel-Scans gehen vor, und ein späterer Spiel-Scan
+// überschreibt sie). Eine Zeile wird nur geschrieben, wenn sie neu ist oder eine Lücke füllt.
+async function namesUpload(request, env) {
+  const text = await request.text();
+  if (text.length > 5_000_000) return fail(413, "Liste zu groß");
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return fail(400, "kein gültiges JSON");
+  }
+  const problem = checkNames(body);
+  if (problem) return fail(400, "Namen abgelehnt: " + problem);
+  const done = await env.DB.prepare(`INSERT INTO items (id, name, quality)
+    SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')
+    FROM json_each(?1, '$.items') WHERE true
+    ON CONFLICT (id) DO UPDATE SET name = coalesce(items.name, excluded.name), quality = coalesce(items.quality, excluded.quality)
+    WHERE items.name IS NULL OR (items.quality IS NULL AND excluded.quality IS NOT NULL)`).bind(text).run();
+  return json({ ok: true, items: body.items.length, written: done.meta.changes });
 }
 
 async function item(env, id) {
@@ -395,12 +437,14 @@ export default {
       const who = await access(request, env);
       if (!who) return fail(401, "Bitte anmelden.");
       if (path === "/api/upload" && who !== "full") return fail(403, "Mit einem Lesezugang kann man nichts hochladen.");
+      if (path === "/api/names" && request.method === "POST" && who !== "full") return fail(403, "Mit einem Lesezugang kann man nichts hochladen.");
       await ensureSchema(env.DB);
       if (path === "/api/upload" && request.method === "POST") return await upload(request, env);
+      if (path === "/api/names" && request.method === "POST") return await namesUpload(request, env);
       if (request.method !== "GET") return fail(405, "Nur GET");
       if (path === "/api/status") return await status(env, who);
       if (path === "/api/search") return await search(env, url);
-      if (path === "/api/names") return await names(env);
+      if (path === "/api/names") return await names(env, url);
       if (path === "/api/scan") return await scan(env, url);
       const match = path.match(/^\/api\/item\/(\d{1,9})$/);
       if (match) return await item(env, Number(match[1]));
