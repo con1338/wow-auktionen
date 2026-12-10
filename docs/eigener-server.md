@@ -258,7 +258,20 @@ chown auktionen:auktionen /var/lib/wow-auktionen/d1.sql
 runuser -u auktionen -- node --disable-warning=ExperimentalWarning /opt/wow-auktionen/app/scripts/d1-import.mjs /var/lib/wow-auktionen/d1.sql
 ```
 
-Es meldet die Zahl der Anweisungen, die Zeilen je Tabelle und `Prüfung: ok`. Die Datei wird Stück für Stück gelesen; auch ein Export von mehreren hundert MB passt in die 2 GB. Meldet es „enthält schon Daten“, lief schon ein Abruf; dann die Datenbank wegräumen und noch einmal:
+Erwartete Ausgabe (die Zahlen sind bei dir andere):
+
+```text
+/var/lib/wow-auktionen/auktionen.db: 27328 Anweisungen eingespielt
+  houses  3 Zeilen
+  items   7666 Zeilen
+  scans   7 Zeilen
+  daily   19647 Zeilen
+  meta    fehlt
+Prüfung: ok; 0.2 s
+Hinweis: Tabelle meta fehlt. Bei einem Export vom bisherigen Cloudflare-Worker ist das normal. Hast du die Prüfsummen in B3 verglichen, ist alles in Ordnung.
+```
+
+`meta fehlt` und der Hinweis sind bei einem Export vom bisherigen Worker normal (er kennt diese Tabelle noch nicht). Wichtig ist `Prüfung: ok` und dass houses, items, scans und daily Zeilen haben. Ist der Export unvollständig, bricht der Import mit „Der Export ist unvollständig … Nichts eingespielt“ ab; dann die Datei neu übertragen (Prüfsumme). Die Datei wird Stück für Stück gelesen; auch ein Export von mehreren hundert MB passt in die 2 GB. Meldet es „enthält schon Daten“, lief schon ein Abruf; dann die Datenbank wegräumen und noch einmal:
 
 ```sh
 mkdir -p /var/lib/wow-auktionen/alt && mv /var/lib/wow-auktionen/auktionen.db* /var/lib/wow-auktionen/alt/
