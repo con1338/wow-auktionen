@@ -1,4 +1,6 @@
 ﻿# Richtet den Uploader ein. Läuft mit Windows PowerShell 5.1 und PowerShell 7.
+# Sind Skripte gesperrt, so aufrufen (erlaubt sie nur für diesen Aufruf):
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Url ...
 #
 #   .\einrichten.ps1 -Url https://wow-auktionen.<name>.workers.dev
 #       legt config.json an (mit einem neuen, zufälligen Token) oder setzt darin die Adresse,

@@ -29,10 +29,10 @@ Einstellungen › **Auktionshaus** › **Vollscans für eine Webseite speichern*
 
 ### 2. Token und Uploader-Konfiguration
 
-In PowerShell im Ordner dieses Repos:
+In PowerShell im Ordner dieses Repos. Windows lässt Skripte standardmäßig nicht laufen („Ausführung von Skripts ist deaktiviert“); `-ExecutionPolicy Bypass` erlaubt sie nur für diesen einen Aufruf und ändert keine Einstellung:
 
 ```powershell
-.\uploader\einrichten.ps1 -Url https://wow-auktionen.<dein-subdomain>.workers.dev
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Url https://wow-auktionen.<dein-subdomain>.workers.dev
 ```
 
 Das legt `uploader\config.json` an (steht in `.gitignore`, kommt nie ins Repo) mit einem neuen, zufälligen Token, und legt den Token in die Zwischenablage. Der WoW-Ordner ist `D:\games\world of warcraft\_forever_`; ein anderer: `-Wow "<Pfad>"`.
@@ -50,20 +50,20 @@ Mit Node.js geht 2. und 3. auch so: `npx wrangler d1 create wow-auktionen` und `
 Einmal von Hand prüfen (schickt, was in der EldoUI.lua liegt, und endet):
 
 ```powershell
-.\uploader\ah-uploader.ps1 -Einmal
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\ah-uploader.ps1 -Einmal
 ```
 
 Dann den Autostart einrichten: eine Aufgabe „WoW Auktionen Uploader“ in der Windows-Aufgabenplanung, die bei jeder Anmeldung unsichtbar startet (und gleich jetzt):
 
 ```powershell
-.\uploader\einrichten.ps1 -Autostart
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Autostart
 ```
 
-Was er tut, steht in `uploader\uploader.log`. Wieder entfernen: `.\uploader\einrichten.ps1 -Entfernen`.
+Die Aufgabe startet den Uploader selbst mit `-ExecutionPolicy Bypass`, dafür muss also nichts umgestellt werden. Was er tut, steht in `uploader\uploader.log`. Wieder entfernen: dasselbe mit `-Entfernen` statt `-Autostart`.
 
 ### 5. Im Browser
 
-Die Seite fragt einmal nach dem Token und merkt sich die Anmeldung ein Jahr (Cookie, nur für diese Seite). Wer den Token ändern will: `.\uploader\einrichten.ps1 -NeuerToken`, das neue Secret bei Cloudflare eintragen, neu anmelden.
+Die Seite fragt einmal nach dem Token und merkt sich die Anmeldung ein Jahr (Cookie, nur für diese Seite). Wer den Token ändern will: `einrichten.ps1 -NeuerToken` (wie oben mit `powershell -NoProfile -ExecutionPolicy Bypass -File`), das neue Secret bei Cloudflare eintragen, neu anmelden.
 
 ## Die Seiten
 
