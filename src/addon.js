@@ -1,5 +1,6 @@
-// Die Daten fürs Addon: EldoUI_MarketData/Data.lua nach dem Vertrag von conUI (Format 1,
-// docs/wiki/auction-market-data.md im conUI-Repo). Der Server rendert die fertige Datei; der Uploader auf dem PC
+// Die Daten fürs Addon: EldoUI_MarketData/Data.lua nach dem Vertrag von conUI (Format 1, byte-genau nach
+// „Byte-exact rules“ in docs/wiki/auction-market-data.md im conUI-Repo, Commit f53674b; Beispiel dort
+// tools/marketdata/fixtures/example.lua = tests/fixtures/marketdata-example.lua). Der Server rendert die fertige Datei; der Uploader auf dem PC
 // lädt sie nur herunter, prüft Kopf- und Endzeile und schreibt sie. Benutzt von src/worker.js (GET /api/addon-data),
 // läuft also bei Cloudflare und auf dem eigenen Server.
 //
@@ -26,6 +27,14 @@ export async function addonStamp(db) {
   return (await db.prepare("SELECT coalesce(max(id), 0) AS scan FROM scans").first("scan")) || 0;
 }
 export const addonEtag = (stamp) => `md${ADDON_VERSION}-${ADDON_DAYS}-${stamp}`;
+
+// Vergleich in Byte-Reihenfolge (UTF-8), wie der Vertrag die Häuser ordnet; ohne Buffer, damit es auch im Worker läuft.
+const encoder = new TextEncoder();
+export function byteCompare(a, b) {
+  const x = encoder.encode(a), y = encoder.encode(b);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] - y[i];
+  return x.length - y.length;
+}
 
 const whole = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : null);
 
@@ -77,8 +86,16 @@ export async function buildAddonData(db, { days = ADDON_DAYS, now = Math.floor(D
       if (it) it.lows = lows;
       else items.set(id, { id, price: null, units: null, offers: null, lows });
     }
+    // d0 ist der Tiefstwert des Tages day einschließlich des letzten Scans.
+    for (const it of items.values()) {
+      if (it.price === null) continue;
+      if (!it.lows) it.lows = new Array(days).fill(null);
+      it.lows[0] = it.lows[0] === null ? it.price : Math.min(it.lows[0], it.price);
+    }
     out.push({ key: h.key, at: h.at, day, items: [...items.values()].sort((a, b) => a.id - b.id) });
   }
+  // Häuser nach Schlüssel in Byte-Reihenfolge.
+  out.sort((a, b) => byteCompare(a.key, b.key));
   return { made: now, days, houses: out };
 }
 
@@ -92,22 +109,23 @@ export function itemLine(it) {
   return f.join(",");
 }
 
-// Ein Lua-String in doppelten Anführungszeichen (für die Hausschlüssel).
+// Ein Lua-String in doppelten Anführungszeichen (für die Hausschlüssel), nur ASCII: \ und " mit Backslash,
+// Steuerzeichen und jedes Byte über 127 (UTF-8) als \ddd.
 export function luaString(text) {
-  return '"' + String(text).replace(/[\\"\x00-\x1f\x7f]/g, (c) => {
-    if (c === "\\") return "\\\\";
-    if (c === '"') return '\\"';
-    if (c === "\n") return "\\n";
-    if (c === "\r") return "\\r";
-    if (c === "\t") return "\\t";
-    return "\\" + String(c.charCodeAt(0)).padStart(3, "0");
-  }) + '"';
+  let out = '"';
+  for (const byte of encoder.encode(String(text))) {
+    if (byte === 0x5c) out += "\\\\";
+    else if (byte === 0x22) out += '\\"';
+    else if (byte < 0x20 || byte >= 0x7f) out += "\\" + String(byte).padStart(3, "0");
+    else out += String.fromCharCode(byte);
+  }
+  return out + '"';
 }
 
 // Die ganze Data.lua. Erste Zeile „-- EldoUI_MarketData 1 <etag>“, letzte „-- end“.
 export function renderAddonLua(data, etag) {
+  if (!/^[A-Za-z0-9._-]+$/.test(etag)) throw new Error("Data.lua: Tag nur aus A-Z a-z 0-9 . _ -");
   const out = [`-- EldoUI_MarketData ${ADDON_VERSION} ${etag}`,
-    "-- Erzeugt von wow-auktionen (GET /api/addon-data). Nicht von Hand ändern.",
     "EldoUI_MarketData = {",
     `\tversion = ${ADDON_VERSION},`,
     `\tmade = ${data.made},`,

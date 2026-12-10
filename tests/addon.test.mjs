@@ -12,7 +12,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { D1 } from "../server/d1.mjs";
 import worker, { SCHEMA, berlinDay } from "../src/worker.js";
-import { buildAddonData, renderAddonLua, itemLine, luaString, addonEtag } from "../src/addon.js";
+import { buildAddonData, renderAddonLua, itemLine, luaString, addonEtag, byteCompare } from "../src/addon.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TOKEN = "test-token-0123456789-abcdefghij", FRIEND = "freund-token-0123456789-abcdefghij";
@@ -24,10 +24,14 @@ after(() => rmSync(DIR, { recursive: true, force: true }));
 // ---------------------------------------------------------------------------
 // Gibt { etag, made, days, houses: [{ key, at, day, items, lines: [[id, price, units, offers, d...]] }] } zurück
 // oder wirft mit dem Grund.
-function checkContract(text) {
+// strict: auch „d0 enthält den letzten Scan“ (d0 da und ≤ Preis, wenn es einen Preis gibt). Gilt für unsere
+// Ausgabe; conUI's make_sample.py hält das (Stand f53674b) nicht ein.
+function checkContract(text, { strict = true } = {}) {
   assert.ok(text.endsWith("\n"), "ends with a line break");
+  assert.match(text, /^[\x00-\x7f]*$/, "ASCII only (no BOM)");
+  assert.ok(!text.includes("\r"), "LF only");
   const all = text.slice(0, -1).split("\n");
-  const head = all[0].match(/^-- EldoUI_MarketData 1 (\S+)$/);
+  const head = all[0].match(/^-- EldoUI_MarketData 1 ([A-Za-z0-9._-]+)$/);
   assert.ok(head, "first line: " + all[0]);
   assert.notEqual(head[1], "placeholder");
   assert.equal(all.at(-1), "-- end", "last line");
@@ -38,9 +42,11 @@ function checkContract(text) {
   let rest = body.slice(top[0].length);
   const houses = [];
   for (;;) {
-    const h = rest.match(/^\t\t\{ key = "((?:[^"\\\n]|\\.)*)", at = (\d+), day = (\d+), items = (\d+), data = \[\[\n([0-9,\n]*)\]\] \},\n/);
+    const h = rest.match(/^\t\t\{ key = "((?:[^"\\\n]|\\.)*)", at = (0|[1-9]\d*), day = (0|[1-9]\d*), items = (0|[1-9]\d*), data = \[\[\n([0-9,\n]*)\]\] \},\n/);
     if (!h) break;
     const [, key, at, day, items, data] = h;
+    assert.equal(Number(day), Math.floor(Number(at) / 86400), "day = floor(at / 86400)");
+    if (houses.length) assert.ok(byteCompare(houses.at(-1).key, key) < 0, "houses sorted by key, each once");
     assert.match(key, / - (Alliance|Horde|Neutral)$/, key);
     assert.ok(data === "" || data.endsWith("\n"), "each line ends with a line break");
     const lines = data === "" ? [] : data.slice(0, -1).split("\n");
@@ -48,7 +54,11 @@ function checkContract(text) {
     let last = 0;
     const parsed = lines.map((line) => {
       assert.match(line, /^\d+,\d*,\d*,\d*(,\d*)*$/, line);
+      assert.ok(line.length <= 200, "at most 200 characters");
       const f = line.split(",");
+      for (const x of f) assert.match(x, /^(0|[1-9]\d*)?$/, "decimal without leading zeros: " + line);
+      if (strict && f[1] !== "") assert.ok(f.length > 4 && f[4] !== "" && Number(f[4]) <= Number(f[1]), "d0 includes the last scan: " + line);
+      assert.ok(f[1] !== "" || f.length > 4, "no line without price and without daily lows: " + line);
       assert.ok(f.length <= 4 + days, "at most `days` daily lows: " + line);
       assert.ok(f.length === 4 || f.at(-1) !== "", "no empty field at the end: " + line);
       assert.ok(f[1] !== "" || (f[2] === "" && f[3] === ""), "units and offers empty with an empty price: " + line);
@@ -67,7 +77,7 @@ function checkContract(text) {
 
 test("contract check: conUI's sample (make_sample.py) passes, broken files do not", () => {
   const sample = readFileSync(join(HERE, "fixtures", "marketdata-sample.lua"), "utf8");
-  const r = checkContract(sample);
+  const r = checkContract(sample, { strict: false });
   assert.equal(r.houses.length, 3);
   assert.equal(r.days, 14);
   for (const broken of [
@@ -75,7 +85,22 @@ test("contract check: conUI's sample (make_sample.py) passes, broken files do no
     sample.replace("-- EldoUI_MarketData 1 sample-3", "-- EldoUI_MarketData 1 placeholder"),
     sample.replace("4973,8405", "4973,8405.5"),
     sample.replace("items = 6", "items = 7"),
-  ]) assert.throws(() => checkContract(broken));
+  ]) assert.throws(() => checkContract(broken, { strict: false }));
+});
+
+test("renderAddonLua: the contract's example (example.lua) byte for byte", () => {
+  const fixture = readFileSync(join(HERE, "fixtures", "marketdata-example.lua"));
+  const lua = renderAddonLua({ made: 1765400520, days: 14, houses: [
+    { key: "Region-PvE - Horde", at: 1765400400, day: 20432, items: [
+      { id: 2589, price: 120, units: 500, offers: 12, lows: [110, 130, null, 125] },
+      { id: 2772, price: null, units: null, offers: null, lows: [null, 900, 950] },
+      { id: 14047, price: 30000, units: 4, offers: 2, lows: [29000, 40000, 42000, 41000, 40000, 39000] },
+    ] },
+    { key: "Region-PvE - Neutral", at: 1765396800, day: 20432, items: [{ id: 2589, price: 150, units: 40, offers: 2, lows: [150, 160, 155] }] },
+  ] }, "example");
+  assert.equal(Buffer.compare(Buffer.from(lua, "utf8"), fixture), 0, "\n" + lua);
+  checkContract(lua);
+  checkContract(fixture.toString("utf8"));
 });
 
 // ---------------------------------------------------------------------------
@@ -119,11 +144,11 @@ test("buildAddonData: latest scan per house, 14 UTC days, no houses without a sc
   assert.deepEqual(byId[2589].lows.slice(0, 3), [40, null, 38]);
   assert.ok(!byId[2589].lows.includes(10), "older than 14 days left out");
   assert.equal(byId[19019].price, 3e12);
-  assert.equal(byId[19019].lows, null);
+  assert.deepEqual(byId[19019].lows.slice(0, 2), [3e12, null], "no daily row: d0 is the scan's price");
   assert.deepEqual([byId[4711].price, byId[4711].lows[1]], [null, 500]);
   assert.equal(itemLine(byId[2589]), "2589,40,30,3,40,,38");
   assert.equal(itemLine(byId[4711]), "4711,,,,,500");
-  assert.equal(itemLine(byId[19019]), "19019,3000000000000,1,1");
+  assert.equal(itemLine(byId[19019]), "19019,3000000000000,1,1,3000000000000", "d0 includes the last scan");
   db.close();
 });
 
@@ -155,6 +180,7 @@ test("renderAddonLua: the file follows the contract (head, end, houses, lines, c
   const tag = addonEtag(7);
   const lua = renderAddonLua(await buildAddonData(db, { now: AT + 60 }), tag);
   const r = checkContract(lua);
+  assert.equal(lua.split("\n")[1], "EldoUI_MarketData = {", "no comment lines");
   assert.equal(r.etag, tag);
   assert.deepEqual([r.made, r.days], [AT + 60, 14]);
   assert.deepEqual(r.houses.map((h) => [h.key, h.items]), [["Region-PvE - Horde", 3], ["Region-PvE - Neutral", 1]]);
@@ -163,7 +189,9 @@ test("renderAddonLua: the file follows the contract (head, end, houses, lines, c
   // Ein Haus ohne Zeilen und ein Schlüssel mit Sonderzeichen.
   const odd = renderAddonLua({ made: 1, days: 14, houses: [{ key: 'Region-"X"\\ - Horde', at: 1, day: 0, items: [] }] }, "t");
   assert.equal(checkContract(odd).houses[0].key, 'Region-\\"X\\"\\\\ - Horde');
-  assert.equal(luaString("a\nb"), '"a\\nb"');
+  assert.equal(luaString("Région"), '"R\\195\\169gion"', "ASCII only: UTF-8 bytes as \\ddd");
+  assert.throws(() => renderAddonLua({ made: 1, days: 14, houses: [] }, '"md1"'), /Tag/);
+  assert.equal(luaString("a\nb"), '"a\\010b"');
   // Leere Datenbank: eine gültige Datei ohne Häuser (aber nicht der Platzhalter).
   assert.deepEqual(checkContract(renderAddonLua({ made: 1, days: 14, houses: [] }, "leer")).houses, []);
   db.close();
@@ -200,7 +228,7 @@ test("GET /api/addon-data: full and read access (bearer and cookie), 401 without
   assert.notEqual(scanned.headers.get("etag"), etag);
   const r = checkContract(await scanned.text());
   assert.deepEqual(r.houses.map((h) => h.key), ["Region-PvE - Alliance", "Region-PvE - Horde", "Region-PvE - Neutral"]);
-  assert.deepEqual(r.houses[0].lines, [[2589, 50, 2, 1]]);
+  assert.deepEqual(r.houses[0].lines, [[2589, 50, 2, 1, 50]], "d0 includes the last scan");
   db.close();
 });
 
