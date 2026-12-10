@@ -449,6 +449,18 @@ test("dev: names from Blizzard fill only gaps, game names win, nothing is writte
   assert.equal((await call("/api/item/1080")).data.item.name, "Name aus dem Spiel");
 });
 
+test("dev: the addon data (Data.lua) for full and read access, 304 with the ETag", async () => {
+  const res = await fetch(BASE + "/api/addon-data", { headers: auth });
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.match(text, /^-- EldoUI_MarketData/);
+  assert.match(text, /D\.houses\["Region-PvE - Neutral"\]/);
+  const etag = res.headers.get("etag");
+  assert.equal((await fetch(BASE + "/api/addon-data", { headers: { ...auth, "If-None-Match": etag } })).status, 304);
+  assert.equal((await fetch(BASE + "/api/addon-data", { headers: { Authorization: `Bearer ${SECOND}` } })).status, 200);
+  assert.equal((await fetch(BASE + "/api/addon-data")).status, 401);
+});
+
 test("dev: the uploader sends a scan from an EldoUI.lua (Windows)", { skip: process.platform !== "win32" }, async () => {
   const wow = join(TMP, "wow");
   const saved = join(wow, "WTF", "Account", "TESTKONTO", "SavedVariables");

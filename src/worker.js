@@ -8,6 +8,7 @@
 //   GET  /api/names?missing=1 die IDs ohne Namen {"ids": [...]} (für den Namensabruf von Blizzard)
 //   POST /api/names           Namen von Blizzards API {"items": [[ID, Name, Qualität], ...]}, nur mit AH_TOKEN;
 //                             füllt nur Lücken, Namen aus Spiel-Scans gehen vor
+//   GET  /api/addon-data      die fertige Data.lua fürs Addon EldoUI_MarketData (ETag, 304; src/addon.js)
 //   GET  /api/item/2589
 //   GET  /api/scan?house=1[&before=<Unix-Zeit>]   der ganze Scan als JSON, wie conUI ihn schrieb
 // Die Seiten selbst (public/) liefert Cloudflare ohne diesen Worker aus; sie enthalten keine Daten.
@@ -28,6 +29,8 @@
 //                    setzt 183 (6 Monate), wenn nichts anderes angegeben ist. Bei D1 liest das Löschen die
 //                    ganze Tabelle daily (kein Index auf day, der jede Schreibzeile verteuern würde): einmal am
 //                    Tag so viele Lesezeilen, wie daily Zeilen hat (Free-Plan: 5 Mio. am Tag).
+
+import { addonStamp, buildAddonData, renderAddonLua, ADDON_DAYS, ADDON_FORMAT } from "./addon.js";
 
 export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS houses (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL)`,
@@ -370,6 +373,21 @@ async function namesUpload(request, env) {
   return json({ ok: true, items: body.items.length, written: done.meta.changes });
 }
 
+// Die Data.lua fürs Addon. Gebaut wird nur, wenn sich der Datenstand (neuester Scan, Zahl der Namen) geändert
+// hat; sonst kommt sie aus dem Speicher, und ein passendes If-None-Match bekommt 304 ohne Körper.
+const addonCache = new WeakMap();
+async function addonData(request, env) {
+  const etag = `"addon-${ADDON_FORMAT}-${ADDON_DAYS}-${await addonStamp(env.DB)}"`;
+  const headers = { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, no-cache", ETag: etag };
+  if (request.headers.get("If-None-Match") === etag) return new Response(null, { status: 304, headers });
+  let cached = addonCache.get(env.DB);
+  if (!cached || cached.etag !== etag) {
+    cached = { etag, body: renderAddonLua(await buildAddonData(env.DB)) };
+    addonCache.set(env.DB, cached);
+  }
+  return new Response(cached.body, { headers });
+}
+
 async function item(env, id) {
   const db = env.DB;
   const [items, houses, days] = await db.batch([
@@ -445,6 +463,7 @@ export default {
       if (path === "/api/status") return await status(env, who);
       if (path === "/api/search") return await search(env, url);
       if (path === "/api/names") return await names(env, url);
+      if (path === "/api/addon-data") return await addonData(request, env);
       if (path === "/api/scan") return await scan(env, url);
       const match = path.match(/^\/api\/item\/(\d{1,9})$/);
       if (match) return await item(env, Number(match[1]));
