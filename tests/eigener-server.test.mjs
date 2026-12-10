@@ -172,7 +172,8 @@ test("retention: KEEP_SCAN_DAYS for raw scans, KEEP_DAILY_DAYS once per Berlin d
   await db.exec("DELETE FROM meta");
   const first = await send(now - 1200, env({ KEEP_DAILY_DAYS: "7" }));
   assert.equal(first.removedDays, 2, "the days 40 and 10 days ago (the row 183 days before went with the upload 10 days ago)");
-  assert.equal(await count("SELECT min(day) AS n FROM daily"), today - (berlinDay(now - 1200) === today ? 0 : 1));
+  // Übrig sind die Uploads von vor 60, 30 und 20 Minuten (kurz nach Mitternacht in Berlin liegen sie auf zwei Tagen).
+  assert.equal(await count("SELECT min(day) AS n FROM daily"), berlinDay(now - 3600));
   assert.equal(await count("SELECT value AS n FROM meta WHERE key = 'daily_cleaned'"), today);
   const second = await send(now - 20 * 86400, env({ KEEP_DAILY_DAYS: "7" }), 2590);
   assert.equal(second.removedDays, undefined, "not again on the same day");

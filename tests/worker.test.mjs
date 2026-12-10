@@ -7,14 +7,18 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import worker, { checkSnapshot, checkNames, berlinDay, readerTokens, parseReaderTokens } from "../src/worker.js";
 import { umrechnen, hochladen } from "../scripts/blizzard-abruf.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const TMP = join(ROOT, "tests", "tmp");
+// Ein eigener Ordner je Prozess (Datenbank, nachgebaute WoW-Ordner, config.json, state.json, Protokoll): Laufen
+// Testdateien parallel, teilen sie nichts.
+const TMP = mkdtempSync(join(tmpdir(), "wow-auktionen-test-"));
 const TOKEN = "test-token-0123456789-abcdefghij";
 // Lesezugänge für den Server: zwei gültige, davor ein kaputter Eintrag und einer mit zu kurzem Token.
 const FRIEND = "freund-token-0123456789-abcdefghij", SECOND = "zweiter-token-0123456789-abcdefghij";
@@ -189,7 +193,7 @@ test("without the AH_TOKEN secret the API stays closed", async () => {
 // Gegen den Node-Server
 // ---------------------------------------------------------------------------
 let nodeServer;
-const DBDIR = join(TMP, "server-" + process.pid);
+const DBDIR = join(TMP, "server");
 before(async () => {
   const { buildServer } = await import("../server/server.mjs");
   rmSync(DBDIR, { recursive: true, force: true });
@@ -202,7 +206,7 @@ before(async () => {
 after(async () => {
   nodeServer.closeAllConnections();
   await new Promise((r) => nodeServer.close(r));
-  rmSync(DBDIR, { recursive: true, force: true });
+  rmSync(TMP, { recursive: true, force: true });
 });
 
 const auth = { Authorization: `Bearer ${TOKEN}` };
@@ -509,4 +513,63 @@ test("server: the uploader sends a scan from an EldoUI.lua and writes Data.lua o
   // Nichts Persönliches: das Protokoll und die Anfrage nennen den Kontoordner nicht.
   assert.ok(existsSync(log));
   assert.doesNotMatch(readFileSync(log, "utf8"), /TESTKONTO/);
+});
+
+test("server: the uploader against a stand-in (firewall 403, redirect, oversized market data)", { skip: !PWSH && "no PowerShell (pwsh or powershell.exe)" }, async () => {
+  // Ein nachgebauter Server: der Upload bekommt eine 403-Seite einer Firewall (nicht vom Server), die Marktdaten
+  // erst eine Weiterleitung (wie Cloudflare Access ohne Bypass), dann 9 MB.
+  let addon = "redirect";
+  const hits = { upload: 0, addon: 0, login: 0 };
+  const fake = createServer((req, res) => {
+    if (req.url === "/api/upload") {
+      hits.upload++;
+      req.resume();
+      return res.writeHead(403, { "Content-Type": "text/html" }).end("<html><body>Access denied</body></html>");
+    }
+    if (req.url === "/api/addon-data") {
+      hits.addon++;
+      if (addon === "redirect") return res.writeHead(302, { Location: "https://example.org/login" }).end();
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      const chunk = Buffer.alloc(1024 * 1024, "1");
+      for (let i = 0; i < 9; i++) res.write(chunk);
+      return res.end();
+    }
+    if (req.url.startsWith("/login")) hits.login++;
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => fake.listen(0, "127.0.0.1", r));
+  try {
+    const dir = join(TMP, "fake");
+    const wow = join(dir, "wow");
+    const saved = join(wow, "WTF", "Account", "K", "SavedVariables");
+    mkdirSync(saved, { recursive: true });
+    const json = JSON.stringify(snap(N, "Neutral", D + 41 * 86400, [[2589, "Leinenstoff", 1, 41, 12, 2]]));
+    writeFileSync(join(saved, "EldoUI.lua"), ["EldoUIAuctionExport = {", `["${N}"] = "${json.replace(/"/g, '\\"')}",`, "}", ""].join("\n"));
+    const market = join(wow, "Interface", "AddOns", "EldoUI_MarketData");
+    mkdirSync(market, { recursive: true });
+    const placeholder = "-- EldoUI_MarketData 1 placeholder\nEldoUI_MarketData = nil\n-- end\n";
+    writeFileSync(join(market, "Data.lua"), placeholder);
+    const config = join(dir, "config.json"), state = join(dir, "state.json"), log = join(dir, "uploader.log");
+    writeFileSync(config, JSON.stringify({ url: `http://127.0.0.1:${fake.address().port}`, token: TOKEN, wow }));
+    const run = () => runPwsh(join(ROOT, "uploader", "ah-uploader.ps1"), ["-Einmal", "-Konfig", config, "-Zustand", state, "-Protokoll", log]);
+    let res = await run();
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.match(res.stdout, /403, nicht von der App/);
+    assert.doesNotMatch(res.stdout, /Lesezugang/);
+    assert.ok(!existsSync(state) || !readFileSync(state, "utf8").includes("Region"), "the scan is not marked as sent");
+    assert.match(res.stdout, /HTTP 302 \(Weiterleitung, nicht gefolgt/);
+    assert.match(res.stdout, /neuer Versuch in 60 min/);
+    assert.equal(hits.login, 0, "the redirect is not followed");
+    assert.equal(readFileSync(join(market, "Data.lua"), "utf8"), placeholder);
+    // Noch einmal: der Scan wird wieder versucht (bleibt offen); jetzt 9 MB Marktdaten, abgebrochen.
+    addon = "big";
+    res = await run();
+    assert.equal(hits.upload, 2, "the scan is sent again");
+    assert.match(res.stdout, /größer als 8 MB, Download abgebrochen/);
+    assert.equal(readFileSync(join(market, "Data.lua"), "utf8"), placeholder);
+    assert.ok(!existsSync(join(market, "Data.lua.neu")));
+  } finally {
+    fake.closeAllConnections();
+    await new Promise((r) => fake.close(r));
+  }
 });

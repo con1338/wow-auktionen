@@ -123,6 +123,12 @@ function Send-Scan($config, $scan) {
     -Body $body -UserAgent "wow-auktionen-uploader/1" -TimeoutSec 120 -UseBasicParsing
 }
 
+# Der HTTP-Status aus einem Fehler von Invoke-RestMethod; 0, wenn keine Antwort kam (Netz, Zeitlimit).
+function Get-HttpStatus($err) {
+  if ($err.Exception.Response) { try { return [int]$err.Exception.Response.StatusCode } catch { } }
+  return 0
+}
+
 function Get-Fehlertext($err) {
   $text = $err.Exception.Message
   if ($err.ErrorDetails -and $err.ErrorDetails.Message) {
@@ -155,8 +161,7 @@ function Invoke-Datei($config, [string]$path, [ref]$sent) {
       $sent.Value = @($sent.Value) + $id
       Save-Zustand $sent.Value
     } catch {
-      $code = 0
-      if ($_.Exception.Response) { try { $code = [int]$_.Exception.Response.StatusCode } catch { } }
+      $code = Get-HttpStatus $_
       $fehler = Get-Fehlertext $_
       if ($code -eq 403 -and $fehler -match 'Lesezugang') {
         # Der Server sagt: Lese-Token (Freunde), der darf nichts hochladen. Nicht jede Minute neu versuchen.
@@ -215,6 +220,10 @@ $MarktPauseNetz = 10     # Minuten nach einem Netzfehler (Server nicht erreichba
 $MarktPauseFehler = 60   # Minuten nach einer Fehlerantwort (4xx/5xx) oder einer verworfenen Datei
 $MarktPauseAus = 360     # Minuten, wenn der Server keine Marktdaten anbietet (404/501)
 $MarktPauseSchreiben = 15
+# Obergrenzen (echte Dateien: etwa 1,7 MB, 3 Häuser, je bis 7.500 Zeilen). Größer bricht schon der Download ab.
+$MarktMaxBytes = 8MB
+$MarktMaxHaeuser = 16
+$MarktMaxZeilen = 50000
 
 # Die ganze Datei als ein Muster, streng nach dem Vertrag. Data.lua ist Lua-Code, den das Spiel beim Login ausführt;
 # was hier durchgeht, kann nur Zahlen, Hausschlüssel aus harmlosen Zeichen und lange Strings aus Ziffern und Kommas
@@ -229,6 +238,13 @@ $MarktMuster = New-Object System.Text.RegularExpressions.Regex(
   ('\A-- EldoUI_MarketData 1 (?<tag>[A-Za-z0-9._-]+)\nEldoUI_MarketData = \{\n\tversion = 1,\n\tmade = ' + $MarktZahl +
    ',\n\tdays = 14,\n\thouses = \{\n(?>(?:' + $MarktHaus + ')*)\t\},\n\}\n-- end\n\z'),
   [System.Text.RegularExpressions.RegexOptions]::CultureInvariant, [TimeSpan]::FromSeconds(20))
+# Vorprüfungen, beide linear in der Dateigröße: ein verbotenes Zeichen; eine Zeile über 200 Zeichen (nur ab
+# Zeilenanfängen gesucht, nicht ab jedem Zeichen).
+$MarktZeichenMuster = New-Object System.Text.RegularExpressions.Regex('[^\t\n\x20-\x7E]',
+  [System.Text.RegularExpressions.RegexOptions]::CultureInvariant, [TimeSpan]::FromSeconds(20))
+$MarktLangMuster = New-Object System.Text.RegularExpressions.Regex('^[^\n]{201}',
+  ([System.Text.RegularExpressions.RegexOptions]::CultureInvariant -bor [System.Text.RegularExpressions.RegexOptions]::Multiline),
+  [TimeSpan]::FromSeconds(20))
 
 function Test-MarktdatenAn($config) {
   # Ohne Angabe an; aus mit "marktdaten": false.
@@ -249,10 +265,15 @@ function Get-MarktEtag([string]$text) {
 # taugt, sonst $null.
 function Test-Marktdaten([byte[]]$bytes) {
   if (-not $bytes -or $bytes.Length -eq 0) { return "leer" }
+  if ($bytes.Length -gt $MarktMaxBytes) { return ("größer als {0} MB" -f ($MarktMaxBytes / 1MB)) }
   # latin1: jedes Byte ein Zeichen, so fallen BOM, UTF-8, NUL und CR auf.
   $text = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
-  if ([regex]::IsMatch($text, '[^\t\n\x20-\x7E]')) { return "Zeichen außerhalb von ASCII, CR oder Steuerzeichen" }
-  if ([regex]::IsMatch($text, '[^\n]{201}')) { return "Zeile länger als 200 Zeichen" }
+  try {
+    if ($MarktZeichenMuster.IsMatch($text)) { return "Zeichen außerhalb von ASCII, CR oder Steuerzeichen" }
+    if ($MarktLangMuster.IsMatch($text)) { return "Zeile länger als 200 Zeichen" }
+  } catch [System.Text.RegularExpressions.RegexMatchTimeoutException] {
+    return "Prüfung dauert zu lange"
+  }
   $first = ($text -split "`n", 2)[0]
   $head = [regex]::Match($first, $MarktKopfMuster)
   if (-not $head.Success) { return "unbekannte erste Zeile" }
@@ -266,8 +287,10 @@ function Test-Marktdaten([byte[]]$bytes) {
   if (-not $m.Success) { return "Aufbau entspricht nicht dem Vertrag (Format 1)" }
   $items = $m.Groups["items"].Captures
   $data = $m.Groups["data"].Captures
+  if ($items.Count -gt $MarktMaxHaeuser) { return ("{0} Häuser, höchstens {1}" -f $items.Count, $MarktMaxHaeuser) }
   for ($i = 0; $i -lt $items.Count; $i++) {
     $n = $data[$i].Value.Split([char]10).Length - 1
+    if ($n -gt $MarktMaxZeilen) { return ("{0} Zeilen bei {1}, höchstens {2}" -f $n, $m.Groups["key"].Captures[$i].Value, $MarktMaxZeilen) }
     if ([long]$items[$i].Value -ne $n) { return ("items = {0}, aber {1} Zeilen bei {2}" -f $items[$i].Value, $n, $m.Groups["key"].Captures[$i].Value) }
   }
   return $null
@@ -303,7 +326,8 @@ function Write-DateiAtomar([string]$path, [byte[]]$bytes) {
   }
 }
 
-# GET /api/addon-data mit If-None-Match. Gibt @{ Status; Bytes } zurück (Bytes nur bei 200). Wirft nur, wenn keine
+# GET /api/addon-data mit If-None-Match, ohne Weiterleitungen zu folgen. Gibt @{ Status; Bytes } zurück (Bytes nur bei
+# 200; ZuGross statt Bytes über $MarktMaxBytes). Wirft nur, wenn keine
 # Antwort kam (Netz, Zeitlimit).
 function Get-Marktdaten($config, [string]$etag) {
   $req = [System.Net.HttpWebRequest]::Create($config.url.TrimEnd("/") + "/api/addon-data")
@@ -329,8 +353,15 @@ function Get-Marktdaten($config, [string]$etag) {
   try {
     $code = [int]$res.StatusCode
     if ($code -ne 200) { return @{ Status = $code } }
+    # Höchstens $MarktMaxBytes lesen (nach dem Entpacken); mehr bricht ab, statt alles in den Speicher zu holen.
+    if ($res.ContentLength -gt $MarktMaxBytes) { return @{ Status = $code; ZuGross = $true } }
+    $stream = $res.GetResponseStream()
     $ms = New-Object System.IO.MemoryStream
-    $res.GetResponseStream().CopyTo($ms)
+    $buf = New-Object byte[] 65536
+    while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+      if ($ms.Length + $n -gt $MarktMaxBytes) { return @{ Status = $code; ZuGross = $true } }
+      $ms.Write($buf, 0, $n)
+    }
     return @{ Status = $code; Bytes = $ms.ToArray() }
   } finally { $res.Dispose() }
 }
@@ -371,11 +402,13 @@ function Update-Marktdaten($config) {
     return @{ Ok = $false; Minuten = $MarktPauseAus }
   }
   if ($r.Status -ne 200) {
-    $why = if ($r.Status -eq 401 -or $r.Status -eq 403) { "Token nicht angenommen oder Zugang gesperrt" } else { "Fehler beim Server" }
+    $why = if ($r.Status -eq 401 -or $r.Status -eq 403) { "Token nicht angenommen oder Zugang gesperrt" }
+      elseif ($r.Status -ge 300 -and $r.Status -lt 400) { "Weiterleitung, nicht gefolgt; Cloudflare Access ohne Bypass-Regel?" }
+      else { "Fehler beim Server" }
     Write-MarktMeldung ("Marktdaten: HTTP {0} ({1}); Data.lua bleibt, neuer Versuch in {2} min." -f $r.Status, $why, $MarktPauseFehler)
     return @{ Ok = $false; Minuten = $MarktPauseFehler }
   }
-  $why = Test-Marktdaten $r.Bytes
+  $why = if ($r.ZuGross) { "größer als {0} MB, Download abgebrochen" -f ($MarktMaxBytes / 1MB) } else { Test-Marktdaten $r.Bytes }
   if ($why) {
     Write-MarktMeldung ("Marktdaten: Antwort verworfen ({0}); Data.lua bleibt, wie sie ist; neuer Versuch in {1} min." -f $why, $MarktPauseFehler)
     return @{ Ok = $false; Minuten = $MarktPauseFehler }

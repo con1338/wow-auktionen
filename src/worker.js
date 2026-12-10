@@ -444,7 +444,8 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
-    if (!path.startsWith("/api/")) return env.ASSETS ? env.ASSETS.fetch(request) : new Response("Nicht gefunden", { status: 404 });
+    // Die Seiten aus public/ liefert server/server.mjs selbst aus; hierher kommt nur /api/*.
+    if (!path.startsWith("/api/")) return new Response("Nicht gefunden", { status: 404 });
     try {
       if (path === "/api/login" && request.method === "POST") return await login(request, env);
       if (path === "/api/logout" && request.method === "POST") {

@@ -4,7 +4,8 @@
 # Prüft: Lua-Strings wie WoW sie schreibt (\" \\ \n \ddd, Umlaute roh), LF und CRLF, der Block steht
 # zwischen anderen Variablen, mehrere Häuser, kein Block, ein abgeschnittener Block; das Protokoll ohne Kontoordner;
 # die Adresse (nur https); die Prüfung der Data.lua (Beispiel und Renderer-Datei angenommen, jede Datei in
-# tests/fixtures/marketdata-bad abgelehnt); atomares Schreiben; Update-Marktdaten mit nachgebautem Abruf.
+# tests/fixtures/marketdata-bad abgelehnt) und ihre Obergrenzen; atomares Schreiben; Update-Marktdaten mit nachgebautem
+# Abruf (auch 302 und zu groß); 403 beim Upload (nur die Meldung des Servers heißt Lesezugang).
 $ErrorActionPreference = "Stop"
 . ([System.IO.Path]::Combine($PSScriptRoot, "..", "uploader", "ah-uploader.ps1"))
 
@@ -110,6 +111,37 @@ Check "etag: from the head" ((Get-MarktEtag "-- EldoUI_MarketData 1 md1-14-7`nx"
 Check "etag: not the placeholder" ($null -eq (Get-MarktEtag "-- EldoUI_MarketData 1 placeholder`nx"))
 
 # ---------------------------------------------------------------------------
+# Obergrenzen: Größe, Häuser, Zeilen je Haus, Zeilenlänge
+# ---------------------------------------------------------------------------
+# Eine gültige Data.lua aus Häusern @( @{ Key; Lines } ).
+function New-Marktdatei($houses) {
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append("-- EldoUI_MarketData 1 grenze`nEldoUI_MarketData = {`n`tversion = 1,`n`tmade = 1,`n`tdays = 14,`n`thouses = {`n")
+  foreach ($h in $houses) {
+    [void]$sb.Append(("`t`t{{ key = ""{0}"", at = 86400, day = 1, items = {1}, data = [[`n" -f $h.Key, $h.Lines.Count))
+    foreach ($l in $h.Lines) { [void]$sb.Append($l).Append("`n") }
+    [void]$sb.Append("]] },`n")
+  }
+  [void]$sb.Append("`t},`n}`n-- end`n")
+  return (New-Object System.Text.ASCIIEncoding).GetBytes($sb.ToString())
+}
+$kinds = "Alliance", "Horde", "Neutral"
+$houses16 = @(0..15 | ForEach-Object { @{ Key = ("Region-{0:D2} - {1}" -f $_, $kinds[$_ % 3]); Lines = @("2589,40,1,1,40") } })
+Check "limits: 16 houses accepted" ($null -eq (Test-Marktdaten (New-Marktdatei $houses16))) (Test-Marktdaten (New-Marktdatei $houses16))
+$houses17 = $houses16 + @(@{ Key = "Region-16 - Horde"; Lines = @("2589,40,1,1,40") })
+Check "limits: 17 houses refused" ("$(Test-Marktdaten (New-Marktdatei $houses17))" -match 'Häuser')
+$lines = New-Object string[] 50000
+for ($i = 0; $i -lt $lines.Length; $i++) { $lines[$i] = "{0},40,1,1,40" -f ($i + 1) }
+Check "limits: 50,000 lines accepted" ($null -eq (Test-Marktdaten (New-Marktdatei @(@{ Key = "Region-PvE - Horde"; Lines = $lines }))))
+$lines = $lines + @("50001,40,1,1,40")
+Check "limits: 50,001 lines refused" ("$(Test-Marktdaten (New-Marktdatei @(@{ Key = "Region-PvE - Horde"; Lines = $lines })))" -match 'Zeilen')
+$line200 = "1,2,3,4," + ("9" * 192)
+Check "limits: a line of 200 characters accepted" ($line200.Length -eq 200 -and $null -eq (Test-Marktdaten (New-Marktdatei @(@{ Key = "Region-PvE - Horde"; Lines = @($line200) }))))
+Check "limits: a line of 201 characters refused" ("$(Test-Marktdaten (New-Marktdatei @(@{ Key = "Region-PvE - Horde"; Lines = @($line200 + "9") })))" -match '200 Zeichen')
+$big = New-Object byte[] (8MB + 1)
+Check "limits: over 8 MB refused" ("$(Test-Marktdaten $big)" -match 'MB')
+
+# ---------------------------------------------------------------------------
 # Atomar schreiben und Update-Marktdaten (Abruf nachgebaut)
 # ---------------------------------------------------------------------------
 $tmpRoot = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "ah-uploader-markt-" + [guid]::NewGuid())
@@ -208,6 +240,46 @@ try {
   $script:antwort = "netz"
   $r = Update-Marktdaten $config 6>$null
   Check "update: a network error keeps the file" (-not $r.Ok -and $r.Minuten -eq $MarktPauseNetz -and (Read-Text $data) -eq $ascii.GetString($example))
+
+  # Eine Weiterleitung (z. B. Cloudflare Access ohne Bypass) wird nicht verfolgt: eine Stunde Pause, Datei bleibt.
+  $script:antwort = @{ Status = 302 }
+  $r = Update-Marktdaten $config 6>$null
+  Check "update: 302 is not followed, an hour's pause" (-not $r.Ok -and $r.Minuten -eq $MarktPauseFehler -and (Read-Text $data) -eq $ascii.GetString($example))
+  Check "update: 302 is logged as a redirect" ((Log-Count "Weiterleitung") -eq 1)
+  # Zu groß (Download abgebrochen): verworfen, eine Stunde Pause.
+  $script:antwort = @{ Status = 200; ZuGross = $true }
+  $r = Update-Marktdaten $config 6>$null
+  Check "update: too large is refused" (-not $r.Ok -and $r.Minuten -eq $MarktPauseFehler -and (Read-Text $data) -eq $ascii.GetString($example) -and (Log-Count "Download abgebrochen") -eq 1)
+
+  # ---------------------------------------------------------------------------
+  # 403 beim Upload: nur mit der Meldung des Servers ein Lesezugang; sonst bleibt der Scan offen.
+  # ---------------------------------------------------------------------------
+  $saved = [System.IO.Path]::Combine($tmpRoot, "EldoUI.lua")
+  [System.IO.File]::WriteAllText($saved, ("EldoUIAuctionExport = {`n" + '["Region-PvE - Horde"] = ' + (Lua $jsonH) + ",`n}`n"))
+  $Zustand = [System.IO.Path]::Combine($tmpRoot, "state.json")
+  $script:status = 0
+  $script:fehlertext = ""
+  function Send-Scan($config, $scan) { throw "nachgebaut" }
+  function Get-HttpStatus($err) { return $script:status }
+  function Get-Fehlertext($err) { return $script:fehlertext }
+  foreach ($case in @(
+      @{ Name = "HTML firewall page"; Text = "Der Remoteserver hat einen Fehler zurückgegeben: (403) Unzulässig. - <html><body>Access denied</body></html>" },
+      @{ Name = "JSON Forbidden"; Text = "Response status code does not indicate success: 403 (Forbidden). - Forbidden" })) {
+    $script:status = 403
+    $script:fehlertext = $case.Text
+    $sent = @()
+    $ok = Invoke-Datei $config $saved ([ref]$sent) 6>$null
+    Check "upload 403 ($($case.Name)): the scan stays open" (-not $ok -and $sent.Count -eq 0)
+  }
+  Check "upload 403: logged as not from the app" ((Log-Count "nicht von der App") -ge 2)
+  $script:fehlertext = "Response status code does not indicate success: 403 (Forbidden). - Mit einem Lesezugang kann man nichts hochladen."
+  $sent = @()
+  $ok = Invoke-Datei $config $saved ([ref]$sent) 6>$null
+  Check "upload 403 from the server (read access): done, not sent again" ($ok -and $sent.Count -eq 1 -and $sent[0] -eq "Region-PvE - Horde|1796890108")
+  $script:status = 500
+  $script:fehlertext = "Fehler"
+  $sent = @()
+  Check "upload 500: the scan stays open" (-not (Invoke-Datei $config $saved ([ref]$sent) 6>$null) -and $sent.Count -eq 0)
 } finally {
   Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
 }

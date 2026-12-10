@@ -259,7 +259,7 @@ Der Token in `uploader\config.json` muss dem `AH_TOKEN` im Container entsprechen
 
 Antwortet die Adresse auf `/api/addon-data` mit 404 oder 501 (eine falsche oder alte Adresse), meldet der Uploader einmal „auf diesem Server nicht verfügbar“ und fragt erst nach 6 Stunden wieder; dann die URL prüfen.
 
-Läuft der Uploader schon (Autostart), nach einem Update des Repos auf dem PC einmal neu einrichten, damit die neue Fassung startet:
+Läuft der Uploader schon (Autostart): Nach einem `git pull` auf dem PC läuft der bisherige Uploader-Prozess mit dem alten Code weiter, bis zur nächsten Windows-Anmeldung. Dieser Befehl startet ihn mit der neuen Fassung neu:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Autostart
