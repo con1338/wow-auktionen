@@ -4,6 +4,7 @@
 //   POST /api/logout
 //   GET  /api/status   die Häuser mit ihrem letzten Scan und die Scans der letzten Wochen
 //   GET  /api/search?q=Leinen
+//   GET  /api/names           alle bekannten Namen [[ID, Name, Qualität], ...]
 //   GET  /api/item/2589
 //   GET  /api/scan?house=1[&before=<Unix-Zeit>]   der ganze Scan als JSON, wie conUI ihn schrieb
 // Die Seiten selbst (public/) liefert Cloudflare ohne diesen Worker aus; sie enthalten keine Daten.
@@ -202,6 +203,13 @@ async function search(env, url) {
   return json({ items: results });
 }
 
+// Alle Namen, die je ein Scan mitbrachte: die Seite füllt damit Zeilen eines Scans, der ein Gegenstand
+// ohne Namen hatte (conUI kennt nicht jeden Namen sofort).
+async function names(env) {
+  const { results } = await env.DB.prepare("SELECT id, name, quality FROM items WHERE name IS NOT NULL").all();
+  return json({ items: results.map((r) => [r.id, r.name, r.quality]) }, 200, { "Cache-Control": "private, max-age=300" });
+}
+
 async function item(env, id) {
   const db = env.DB;
   const [items, houses, days] = await db.batch([
@@ -266,6 +274,7 @@ export default {
       if (request.method !== "GET") return fail(405, "Nur GET");
       if (path === "/api/status") return await status(env);
       if (path === "/api/search") return await search(env, url);
+      if (path === "/api/names") return await names(env);
       if (path === "/api/scan") return await scan(env, url);
       const match = path.match(/^\/api\/item\/(\d{1,9})$/);
       if (match) return await item(env, Number(match[1]));

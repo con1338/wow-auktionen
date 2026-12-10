@@ -36,9 +36,40 @@ async function api(path, options) {
 }
 
 let statusCache = null;
+let namesCache = null;
 async function status(fresh) {
-  if (!statusCache || fresh) statusCache = await api("/api/status");
+  if (!statusCache || fresh) {
+    const next = await api("/api/status");
+    // Ein neuer Scan kann neue Namen gebracht haben.
+    if (statusCache && next.scans[0]?.at !== statusCache.scans[0]?.at) namesCache = null;
+    statusCache = next;
+  }
   return statusCache;
+}
+
+// Alle Namen, die je ein Scan brachte (id -> [Name, Qualität]). Damit bekommen Zeilen eines Scans einen
+// Namen, wenn conUI ihn in diesem Scan noch nicht kannte.
+function names() {
+  if (!namesCache) {
+    namesCache = api("/api/names").then((data) => new Map(data.items.map(([id, name, quality]) => [id, [name, quality]])));
+    namesCache.catch(() => { namesCache = null; });
+  }
+  return namesCache;
+}
+async function withNames(scan) {
+  let known;
+  try {
+    known = await names();
+  } catch (err) {
+    if (err instanceof Stop) throw err;
+    return scan; // ohne die Namen geht es auch, nur mit Nummern
+  }
+  for (const row of scan.items) {
+    if (row[1] != null) continue;
+    const hit = known.get(row[0]);
+    if (hit) { row[1] = hit[0]; if (row[2] == null) row[2] = hit[1]; }
+  }
+  return scan;
 }
 
 const scanCache = new Map();
@@ -49,7 +80,7 @@ async function scanOf(house, before) {
   const key = house + "|" + before;
   if (!scanCache.has(key)) {
     while (scanCache.size >= 8) scanCache.delete(scanCache.keys().next().value);
-    const promise = api(`/api/scan?house=${house}` + (before ? `&before=${before}` : "")).catch((err) => {
+    const promise = api(`/api/scan?house=${house}` + (before ? `&before=${before}` : "")).then(withNames).catch((err) => {
       scanCache.delete(key);
       throw err;
     });
@@ -245,6 +276,7 @@ $("#logout").addEventListener("click", async (ev) => {
   ev.preventDefault();
   await fetch("/api/logout", { method: "POST", credentials: "same-origin" });
   statusCache = null;
+  namesCache = null;
   scanCache.clear();
   showLogin();
 });

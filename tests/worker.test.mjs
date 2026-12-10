@@ -160,6 +160,14 @@ test("dev: scans, days, search, item, both houses", async () => {
   assert.equal(big.data.days[0][2], 3000000000, "prices above 2^31 stay whole");
   assert.equal((await call("/api/item/4242")).status, 404);
 
+  // Alle bekannten Namen, für Zeilen eines Scans ohne Namen.
+  const known = await call("/api/names");
+  assert.equal(known.status, 200, known.text);
+  assert.deepEqual(known.data.items.find((r) => r[0] === 2589), [2589, "Leinenstoff", 1]);
+  assert.deepEqual(known.data.items.find((r) => r[0] === 9999), [9999, "Seltsam", 3], "a name a later scan brought");
+  assert.ok(known.data.items.every((r) => typeof r[1] === "string"), "only items with a name");
+  assert.equal((await call("/api/names", { headers: {} })).status, 401);
+
   const found = await call("/api/search?q=leinen");
   assert.deepEqual(found.data.items.map((i) => i.id), [2589]);
   assert.deepEqual((await call("/api/search?q=19019")).data.items.map((i) => i.name), ["Donnerzorn"]);
