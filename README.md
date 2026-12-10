@@ -102,7 +102,11 @@ Den Token gibst du dem Freund am besten auf einem anderen Weg als den Link zur S
 
 ## Über Blizzards Web-API (in Arbeit)
 
-Die drei Häuser lassen sich auch ohne Spiel holen: `scripts/blizzard-abruf.mjs` fragt die Game-Data-API von Blizzard (`dynamic-forever-eu`) und macht aus jedem Haus einen Scan im selben Format und mit demselben Schlüssel wie conUI (`Region-PvE - Alliance`, `- Horde`, `- Neutral`). Es braucht einen eigenen API-Client von Blizzard (`BLIZZARD_CLIENT_ID`, `BLIZZARD_CLIENT_SECRET`) und schreibt mit `--out <ordner>` Dateien oder schickt mit `--upload <worker-url>` (und `AH_TOKEN`) an den Worker. Noch läuft es nicht von selbst, und der Worker unterscheidet API- und Spiel-Scans noch nicht. Was die API liefert, welche Haus-IDs wozu gehören und was der Worker dafür noch braucht: [docs/blizzard-api.md](docs/blizzard-api.md).
+Die Häuser lassen sich auch ohne Spiel holen: `scripts/blizzard-abruf.mjs` fragt die Game-Data-API von Blizzard (`dynamic-forever-eu`) und macht aus jedem Haus einen Scan im selben Format und mit demselben Schlüssel wie conUI (`Region-PvE - Alliance`, `- Horde`, `- Neutral`). Es braucht einen eigenen API-Client von Blizzard (`BLIZZARD_CLIENT_ID`, `BLIZZARD_CLIENT_SECRET`) und schreibt mit `--out <ordner>` Dateien oder schickt mit `--upload <worker-url>` (und `AH_TOKEN`) an den Worker.
+
+Welche Haus-ID zu welchem Haus gehört, sagt die API nicht. Die Vorgabe (Allianz 111, Horde 114, neutral 117) folgt den Community-Angaben; prüfen lässt sie sich, indem man kurz nach einem Spiel-Scan `--out` mit `--regelsatz PvE` und `--regelsatz PvP` laufen lässt und ein paar Preise mit der Seite vergleicht.
+
+**`--upload` noch nicht gegen die echte Seite verwenden:** Das Skript schickt drei Häuser, die Seite vergleicht aber genau zwei, und stündliche API-Scans sprengen mit dem heutigen Worker die D1-Schreibgrenze des Free-Plans. Das ändert erst der Worker-/Seiten-PR. Noch läuft es auch nicht von selbst. Was die API liefert und was Worker und Seite dafür noch brauchen: [docs/blizzard-api.md](docs/blizzard-api.md).
 
 ## Optional: Cloudflare Access
 

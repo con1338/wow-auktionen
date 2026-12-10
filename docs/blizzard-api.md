@@ -1,16 +1,18 @@
 # Auktionshäuser über Blizzards Web-API
 
-Probeabruf vom 10.12.2026 (etwa 15:15–15:30 Uhr UTC) gegen die Game-Data-API von Blizzard für WoW: Forever, EU, mit einem Client-Credentials-Token. Alle Zahlen stammen aus diesem einen Abruf; Rohdaten lagen nur außerhalb des Repos.
+Probeabruf vom 10.12.2026 (etwa 15:15–15:30 Uhr UTC) gegen die Game-Data-API von Blizzard für WoW: Forever, EU, mit einem Client-Credentials-Token. Die Zahlen stammen aus diesem Abruf; die Zeiten des nächsten Stands (15:37) und die geänderten Zeilen zwischen zwei Ständen hat die Gegenprüfung gemessen. Rohdaten lagen nur außerhalb des Repos.
+
+> **`--upload` noch nicht gegen die echte Seite.** Das Skript schickt drei Häuser, die Seite vergleicht aber genau zwei (*Beide Häuser* nähme Allianz gegen Neutral statt Horde gegen Neutral), und stündliche API-Scans brauchen mit dem heutigen Worker mehr D1-Schreibzeilen, als der Free-Plan am Tag erlaubt (siehe [Worker-PR](#für-den-späteren-worker--und-seiten-pr)). Erst nach dem Worker-/Seiten-PR.
 
 Das Skript dazu ist `scripts/blizzard-abruf.mjs` ([Aufruf](#das-skript)).
 
 ## Kurzfassung
 
 - `https://eu.api.blizzard.com/data/wow/ruleset/2/auctions/{haus}` und `…/{haus}/commodities`, Namespace `dynamic-forever-eu`, mit Bearer-Token. Locale ist egal (Auktionen haben keinen Text).
-- EU + Normal (= `Region-PvE`): **Allianz 111, Horde 114, neutral 117**.
+- EU + Normal (= `Region-PvE`): **Allianz 111, Horde 114, neutral 117** laut Community-Tracker; die API selbst bestätigt die Zuordnung nicht (siehe B).
 - Der Regelsatz im Pfad filtert nichts. Jeder Regelsatz liefert alle 15 Häuser.
 - Ein Haus braucht zwei Abrufe (Gegenstände und Waren): Allianz und Horde je etwa 30 MB JSON (gzip etwa ein Zehntel), neutral 5 MB, zusammen unter 3 s. Umgerechnet sind es 130–210 KB je Haus.
-- `Last-Modified` ja, `ETag` nein, `If-Modified-Since` liefert 304.
+- `Last-Modified` ja, `ETag` nein, `If-Modified-Since` liefert 304. Neuer Stand stündlich um Minute 37, über etwa 50 s verteilt.
 - In den Daten gibt es weder Haustiere im Käfig noch Verkäufer. Reine Gebots-Auktionen gibt es nur wenige.
 
 ## A. Pfade, Namespaces, Locales
@@ -70,10 +72,10 @@ Die PvE-Zahlen passen zu den Spiel-Scans in diesem Repo (README: Horde etwa 7.00
 {"id":539996064,"item":{"id":1933},"bid":889,"quantity":1,"time_left":"LONG"}
 ```
 
-- `id` Auktions-ID; `item.id`; dazu optional `item.bonus_lists` (z. B. „des Adlers“-Varianten), `item.context` (1, 11, 14, 15, 75) und `item.modifiers` (nur Typ 28 gesehen). Im Haus 111 hatten 55.730 von 184.606 Einträgen Bonus-Listen und 36.794 Modifier.
+- `id` Auktions-ID; `item.id`; dazu optional `item.bonus_lists` (z. B. „des Adlers“-Varianten), `item.context` (1, 7, 11, 14, 15, 75) und `item.modifiers` (nur Typ 28 gesehen). Im Haus 111 hatten 55.730 von 184.606 Einträgen Bonus-Listen und 36.794 Modifier.
 - `buyout` in Kupfer (fehlt bei reinen Gebots-Auktionen), `bid` nur, wenn jemand geboten hat bzw. ein Startgebot steht (111: 751 von 184.606), `quantity`, `time_left` (`SHORT`, `MEDIUM`, `LONG`, `VERY_LONG`).
 - Kein Verkäufer, keine Restzeit in Minuten, keine Haustier-Felder (`pet_species_id` usw.) gesehen.
-- **`quantity` war bei allen Gegenständen in allen Häusern 1.** Stapelbares steht unter den Waren. Ob `buyout` bei `quantity > 1` der Gesamtpreis wäre, lässt sich deshalb an den Daten nicht prüfen. Die Retail-API meint dort den Gesamtpreis; das Skript teilt durch `quantity` (aufgerundet), damit es auch dann stimmt.
+- **`quantity` war bei allen Gegenständen in allen Häusern 1.** Stapelbares steht unter den Waren. Ob `buyout` bei `quantity > 1` der Gesamtpreis wäre, lässt sich deshalb an den Daten nicht prüfen. Die Retail-API meint dort den Gesamtpreis; das Skript rechnet wie conUI `floor(buyout / quantity)` und lässt einen Stückpreis 0 weg (conUI: Auction.lua um Zeile 2920/2926).
 
 **Waren** (`/auctions/{haus}/commodities`; Kopf: `_links`, `auctions`):
 
@@ -100,9 +102,9 @@ Gzip über die Leitung: `auctions/111` 2,1 MB statt 18,8 MB. Die umgerechneten S
 
 - Jede Antwort trägt `Last-Modified`, kein `ETag`. Dazu `Cache-Control: public, max-age=86400`, also nicht auf den Cache verlassen, sondern `Last-Modified` lesen.
 - `If-Modified-Since: <Last-Modified>` → **304** ohne Körper, bei Gegenständen, Waren und der Hausliste. Mit einem älteren Datum → 200.
-- Abgelesen: Um 15:19 UTC stand bei `auctions/117` `14:37:13 GMT` (111: `14:37:40`, 114: `14:37:39`, die leeren Häuser `14:37:04`). Um 15:24 und zuletzt um 15:26 UTC war es noch derselbe Stand. Einen Wechsel des Stands gab es während des Abrufs nicht. Ob Blizzard stündlich aktualisiert und zu welcher Minute, ist damit nicht geprüft. Die Zeiten um Minute 37 sprechen gegen die Community-Angabe „Minute 23“, zumindest für diese Stunde.
-- Für einen Zeitplan die Minute nicht fest einplanen. Besser `Last-Modified` merken, mit `If-Modified-Since` fragen und bei 304 nichts tun.
-- Gegenstände und Waren eines Hauses haben dasselbe `Last-Modified`.
+- Stände: `14:37:13` (117), `14:37:39` (114), `14:37:40` (111), `14:37:04` (leere Häuser); bis 15:26 UTC unverändert. Der nächste Stand kam genau eine Stunde später: 117 um 15:37:15, 114 um 15:37:52, 111 um 15:37:53 (Gegenstände) / 15:37:54 (Waren), die leeren Häuser um 15:37:04 (gemessen von der Gegenprüfung). Also **stündlich um Minute 37**, über etwa 50 s verteilt, nicht Minute 23 wie in der Community genannt.
+- **Gegenstände und Waren eines Hauses können um eine Sekunde auseinanderliegen.** Wer genau in diesem Fenster abruft, bekommt neue Gegenstände und eine Stunde alte Waren. Das Skript vergleicht deshalb die beiden `Last-Modified`: Bei mehr als 10 Minuten Abstand holt es das Haus nach 60 s einmal neu, und passt es dann immer noch nicht, entsteht kein Scan.
+- Für den Zeitplan-PR: frühestens Minute 40 abrufen, empfohlen etwa Minute 45, mit `If-Modified-Since` (letztes `Last-Modified` merken, bei 304 nichts tun).
 
 ## F. Namen im static-Namespace
 
@@ -142,22 +144,31 @@ node scripts/blizzard-abruf.mjs --out ./scans --regelsatz RP         # andere H�
 node scripts/blizzard-abruf.mjs --out ./scans --haeuser 117:Neutral   # einzelne Häuser
 ```
 
+- `--upload` erst nach dem Worker-/Seiten-PR gegen die echte Seite (siehe oben). Die Adresse wird vor dem ersten Download geprüft (`https://…`).
 - Standard: Region `eu`, Regelsatz `PvE` → 111 `Region-PvE - Alliance`, 114 `Region-PvE - Horde`, 117 `Region-PvE - Neutral`, also dieselben Schlüssel wie conUI's Spiel-Scans. Die Zuordnung steht in `REGELSAETZE` im Skript; `--region us` nimmt `dynamic-forever-us`.
-- Pro Haus: Gegenstände und Waren holen, umrechnen in `{"v":1,"house","kind","at","listings","items":[[id,null,null,niedrigster Stückpreis,Stück,Angebote],…]}`, nach Item-ID sortiert. `at` = `Last-Modified` (sonst Abrufzeit), `listings` = alle gelesenen Auktionen (auch die weggelassenen). Namen und Qualität sind `null`.
+- Pro Haus: Gegenstände und Waren holen, umrechnen in `{"v":1,"src":"api","house","kind","at","listings","items":[[id,null,null,niedrigster Stückpreis,Stück,Angebote],…]}`, nach Item-ID sortiert. `at` = das spätere der beiden `Last-Modified` (sonst Abrufzeit), `listings` = alle gelesenen Auktionen (auch die weggelassenen). Namen und Qualität sind `null`. Stückpreis wie conUI: `floor(buyout / quantity)`, 0 fällt weg.
+- Kein Scan, wenn einer der beiden Endpunkte keine Auktionen liefert (conUI exportiert nie einen leeren oder halben Scan) oder Gegenstände und Waren aus zwei Ständen stammen (siehe E). Dann steht eine Meldung auf stderr.
+- 5xx und 429 werden bis zu dreimal versucht (2 s, 4 s Pause), 4xx nicht.
 - Ausgabe je Haus eine Zeile: Schlüssel, Haus-ID, Zeit, Auktionen, Items, geladene MB und Sekunden, Größe des Scans. Bei Fehlern in einem Haus geht es mit dem nächsten weiter, der Exit-Code ist dann 1.
 - Hinter einem HTTPS-Proxy `NODE_USE_ENV_PROXY=1` setzen, sonst geht Node's `fetch` direkt raus.
 - Ein zweiter Upload desselben Stands meldet der Worker als `duplicate` („hochgeladen (schon da)“).
 - Der Access-Token bleibt im Speicher und erscheint in keiner Ausgabe.
-- Tests: `tests/blizzard-abruf.test.mjs` (Umrechnung mit `tests/fixtures/blizzard-117.json`, einem gekürzten Ausschnitt aus Haus 117; das Haustier darin ist erfunden) und ein Upload gegen `wrangler dev` in `tests/worker.test.mjs`.
+- Tests: `tests/blizzard-abruf.test.mjs` (Umrechnung mit `tests/fixtures/blizzard-117.json`, einem gekürzten Ausschnitt aus Haus 117; das Haustier darin ist erfunden; dazu Wiederholungen, Fehlermeldungen ohne Token, leere/halbe Häuser, zwei Stände und eine kaputte `--upload`-Adresse gegen ein nachgebautes `fetch`) und ein Upload gegen `wrangler dev` in `tests/worker.test.mjs`.
+- `npm test` lief auf `main` gar nicht: `node --test tests/` endete unter Node 22 und 24 rot mit „Cannot find module …/tests“. Seit diesem Branch heißt es `node --test "tests/*.test.mjs"`.
 
-## Für den späteren Worker-PR
+## Für den späteren Worker- und Seiten-PR
 
 Entschieden: API-Scans schreiben `daily` nur alle 6 Stunden (neue Tiefstpreise immer sofort), und rohe API-Scans bleiben nur etwa 2 Tage in `scans`.
 
-**Feld für die Herkunft:** Vorschlag `"src": "api"` im Scan. conUI schreibt kein `src`, fehlt es, ist es ein Spiel-Scan. Der heutige Worker duldet ein zusätzliches Feld: `checkSnapshot` prüft nur die bekannten Felder, und der Text wird unverändert in `scans.data` gespeichert (geprüft in `tests/worker.test.mjs`, „a scan from the Blizzard API“). Das Skript setzt `src` noch **nicht**, damit sein Format genau dem von conUI entspricht; eine Zeile in `umrechnen`, sobald der Worker es auswertet.
+**Feld für die Herkunft:** Das Skript setzt `"src": "api"` in jeden Scan. conUI schreibt kein `src`; fehlt es, ist es ein Spiel-Scan. Der heutige Worker duldet das zusätzliche Feld: `checkSnapshot` prüft nur die bekannten Felder, und der Text wird unverändert in `scans.data` gespeichert (geprüft in `tests/worker.test.mjs`, „a scan from the Blizzard API“). So erkennt der Worker-PR auch API-Scans, die vorher hochgeladen wurden.
+
+**Gemessene Schreibzeilen:** Zwischen den Ständen 14:37 und 15:37 UTC haben sich in den drei PvE-Häusern 15.416 von etwa 19.400 Zeilen geändert (Allianz 6.275 + 92 neu, Horde 6.063 + 63, Neutral 2.715 + 208), bei 5.547 davon war der Tiefstpreis gesunken. Mit dem heutigen Worker schreibt also jeder stündliche Upload etwa 15.000 `daily`-Zeilen; nach rund 6 Uploads am Tag ist die Grenze von 100.000 erreicht.
+
+Auch die entschiedene Regel „alle 6 h voll, neue Tiefstpreise sofort“ kann über den Tag knapp an oder über die Grenze kommen: 4 volle Schreibvorgänge (der erste des Tages schreibt alle ~19.400 Zeilen, die weiteren etwa die 15.000 geänderten) ergeben schon rund 65.000 Zeilen. Dazu kommen in den übrigen 20 Stunden die neuen Tagestiefs. Gemessen sind 5.547 gesunkene Preise gegenüber dem Stand eine Stunde davor; wie viele davon unter dem bisherigen Tagestief liegen, ist nicht gemessen. Es sind weniger, über 20 Stunden aber leicht einige Zehntausend. **Zur Entscheidung durch den Nutzer** (hier nicht entschieden), als Alternative: `daily` nur alle 6 h schreiben, mit dem Tiefstpreis als Minimum über die rohen API-Scans seit dem letzten Schreiben, die ohnehin 2 Tage in `scans` liegen. Das wären höchstens 4 Schreibvorgänge je Item und Tag (also höchstens ~78.000 Zeilen für drei Häuser, ohne Spiel-Scans), und kein Tiefstpreis ginge verloren, er käme nur bis zu 6 h später.
 
 Was der Worker-PR dann braucht:
 
+0. **Seite: drei Häuser.** `public/app.js` vergleicht heute `houses[1]` mit `houses[0]` (*Beide Häuser*, um Zeile 414 und 464–476), und die Unterschied-Spalte der Gegenstandsseite gibt es nur bei genau zwei Häusern mit Daten. Mit drei Häusern verglichen *Beide Häuser* Allianz mit Neutral. Nötig: wählen, welche zwei Häuser verglichen werden, Standard **Horde gegen Neutral** (der Nutzer spielt Horde); die Unterschied-Spalte darf nicht an genau zwei Häusern hängen.
 1. `src` in `checkSnapshot` erlauben (nur `"api"` oder fehlend) und als Spalte in `scans` ablegen (`ALTER TABLE scans ADD COLUMN src TEXT`), damit Aufräumen und Abfragen nicht jedes Mal `json_extract` über den ganzen Text brauchen.
 2. `daily` für API-Scans: Zeilen nur ändern, wenn der Tiefstpreis sinkt, oder wenn seit dem letzten geschriebenen API-Stand dieses Hauses 6 Stunden vergangen sind. Dafür braucht es den Zeitpunkt des letzten vollen Schreibens je Haus (z. B. Spalte `houses.daily_at`). Spiel-Scans schreiben wie bisher immer.
 3. Aufräumen: API-Scans älter als 2 Tage löschen, Spiel-Scans weiter nach 21 Tagen. Achtung: Die heutige Regel löscht relativ zum *neuesten* Scan des Hauses; stündliche API-Scans würden sie nicht stören, aber die neue Regel muss nach `src` trennen.
@@ -167,6 +178,5 @@ Was der Worker-PR dann braucht:
 
 ## Offen
 
-- **Welche Häuser sind PvE?** Die API sagt es nicht. 111/114/117 stammen aus dem Tracker und passen zu den Mengen in den Spiel-Scans, sicher ist es nicht. Prüfen: einen Spiel-Scan der Seite neben `node scripts/blizzard-abruf.mjs --out … --regelsatz PvE` und `--regelsatz PvP` legen und vergleichen, wessen Preise und Stückzahlen passen.
-- Zählt conUI `listings` und „Angebote“ bei Waren genauso (eine Auktion = ein Angebot)? Bei der API ist jeder Stapel eine Auktion.
-- Wie oft und wann Blizzard aktualisiert, ist nicht geprüft: Während des Abrufs (15:15–15:26 UTC) gab es keinen neuen Stand. Der eine Stand war von 14:37 UTC.
+- **Welche Häuser sind PvE?** Die API sagt es nicht. Die Vorgabe 111/114/117 folgt den Community-Angaben und passt zu den Mengen in den Spiel-Scans; der Nutzer spielt Horde-PvE und hat 114 gewählt. Prüfen: kurz nach einem Spiel-Scan `node scripts/blizzard-abruf.mjs --out a --regelsatz PvE` und `--out b --regelsatz PvP` laufen lassen und bei einigen Gegenständen Tiefstpreis und Stück mit dem Spiel-Scan auf der Seite vergleichen.
+- Angebote bei Waren: conUI zählt jede Zeile der Replicate-Liste als ein Angebot (Auction.lua um Zeile 2775), genau wie das Skript jede API-Auktion. Ob eine Spielzeile genau einer API-Auktion entspricht, zeigt erst ein Vergleich mit einem Spiel-Scan.
