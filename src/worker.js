@@ -105,28 +105,56 @@ const sessionValue = (token) => hmac(token, "ah-sitzung-v1");
 const READER_PREFIX = "l.";
 const readerSessionValue = async (token) => READER_PREFIX + await hmac(token, "ah-lesen-v1");
 
-// Die Lese-Tokens aus LESE_TOKENS. Ungültige Einträge (ohne Name, Token unter 20 Zeichen) fallen weg.
-export function readerTokens(text) {
-  if (typeof text !== "string") return [];
-  const list = [];
-  for (const entry of text.split(/[,\r\n]+/)) {
+// Die Lese-Tokens aus LESE_TOKENS. Ungültige Einträge fallen weg: ohne Name, Token unter 20 Zeichen oder mit
+// Leerzeichen, und ein Token gleich dem AH_TOKEN (sonst ergäbe er vollen Zugang, und Löschen beendete nichts).
+// skipped zählt sie nach Grund, ohne je einen Token zu nennen.
+export function parseReaderTokens(text, fullToken = null) {
+  const list = [], skipped = {};
+  const skip = (why) => { skipped[why] = (skipped[why] || 0) + 1; };
+  if (typeof text !== "string") return { list, skipped };
+  for (const raw of text.split(/[,\r\n]+/)) {
+    const entry = raw.trim();
+    if (!entry) continue;
     const colon = entry.indexOf(":");
-    if (colon < 1) continue;
-    const name = entry.slice(0, colon).trim(), token = entry.slice(colon + 1).trim();
-    if (name && token.length >= 20 && !/\s/.test(token)) list.push({ name, token });
+    const name = colon < 0 ? "" : entry.slice(0, colon).trim(), token = colon < 0 ? "" : entry.slice(colon + 1).trim();
+    if (!name) skip("ohne Name:Token");
+    else if (token.length < 20) skip("Token unter 20 Zeichen");
+    else if (/\s/.test(token)) skip("Leerzeichen im Token");
+    else if (fullToken !== null && token === fullToken) skip("gleich dem AH_TOKEN");
+    else list.push({ name, token });
   }
-  return list;
+  return { list, skipped };
 }
+export const readerTokens = (text, fullToken = null) => parseReaderTokens(text, fullToken).list;
 
-// Die Cookie-Werte der Lesezugänge, einmal je Isolate und Inhalt von LESE_TOKENS berechnet (10 ms CPU im Free-Plan).
+// Die Cookie-Werte der Lesezugänge, einmal je Isolate und Inhalt von LESE_TOKENS (und AH_TOKEN) berechnet
+// (10 ms CPU im Free-Plan). Ungültige Einträge meldet dieselbe Berechnung einmal in den Worker-Logs.
 let readerCache = { source: null, list: [] };
 async function readersOf(env) {
-  const source = typeof env.LESE_TOKENS === "string" ? env.LESE_TOKENS : "";
+  const text = typeof env.LESE_TOKENS === "string" ? env.LESE_TOKENS : "";
+  const full = tokenOf(env);
+  const source = text + "\u0000" + (full ?? "");
   if (readerCache.source !== source) {
-    const list = await Promise.all(readerTokens(source).map(async (r) => ({ ...r, cookie: await readerSessionValue(r.token) })));
-    readerCache = { source, list };
+    const { list, skipped } = parseReaderTokens(text, full);
+    const why = Object.entries(skipped);
+    if (why.length) {
+      const count = why.reduce((n, [, k]) => n + k, 0);
+      console.warn(`LESE_TOKENS: ${count} ungültige Einträge übergangen (${why.map(([w, k]) => `${k}× ${w}`).join(", ")})`);
+    }
+    readerCache = { source, list: await Promise.all(list.map(async (r) => ({ ...r, cookie: await readerSessionValue(r.token) }))) };
   }
   return readerCache.list;
+}
+
+// Der Cookie-Wert des Lesezugangs zu einem eingegebenen Token, oder null. Ein HMAC für den eingegebenen Token,
+// dann ein Vergleich gegen alle gespeicherten Werte, ohne frühen Abbruch, egal wie viele Einträge es gibt.
+async function readerMatch(env, given) {
+  const readers = await readersOf(env);
+  if (!readers.length || typeof given !== "string" || given.length < 20 || given.length > 512) return null;
+  const candidate = await readerSessionValue(given);
+  let found = null;
+  for (const r of readers) if (sameFixed(candidate, r.cookie)) found = r.cookie;
+  return found;
 }
 
 // Vergleich gleich langer, abgeleiteter Werte (HMACs) ohne frühen Abbruch. Die Länge ist kein Geheimnis.
@@ -155,8 +183,7 @@ async function access(request, env) {
   if (auth.startsWith("Bearer ")) {
     const given = auth.slice(7).trim();
     if (await same(given, token)) return "full";
-    for (const r of await readersOf(env)) if (await same(given, r.token)) return "read";
-    return null;
+    return (await readerMatch(env, given)) ? "read" : null;
   }
   const cookie = cookieOf(request, COOKIE);
   if (!cookie) return null;
@@ -305,7 +332,7 @@ async function login(request, env) {
   let value = null, who = "full";
   if (await same(given, token)) value = await sessionValue(token);
   else {
-    for (const r of await readersOf(env)) if (await same(given, r.token)) value = r.cookie;
+    value = await readerMatch(env, given);
     who = "read";
   }
   if (!value) return fail(403, "Falscher Token.");

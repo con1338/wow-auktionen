@@ -9,7 +9,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import worker, { checkSnapshot, berlinDay, readerTokens } from "../src/worker.js";
+import worker, { checkSnapshot, berlinDay, readerTokens, parseReaderTokens } from "../src/worker.js";
 import { umrechnen, hochladen } from "../scripts/blizzard-abruf.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -62,6 +62,9 @@ test("readerTokens: Name:Token by comma or line, broken entries left out", () =>
   assert.deepEqual(readerTokens(` Anna : ${FRIEND} \r\n\n:${SECOND}\nBen:mit leerzeichen-0123456789-abc\nCarla:${SECOND}:x`),
     [{ name: "Anna", token: FRIEND }, { name: "Carla", token: SECOND + ":x" }]);
   assert.deepEqual(readerTokens(undefined), []);
+  assert.deepEqual(readerTokens(`Voll:${TOKEN},Freund:${FRIEND}`, TOKEN).map((r) => r.name), ["Freund"], "never the AH_TOKEN");
+  assert.deepEqual(parseReaderTokens(`${READERS}\nVoll:${TOKEN}\n ,Ben:mit leerzeichen-0123456789-abc`, TOKEN).skipped,
+    { "ohne Name:Token": 1, "Token unter 20 Zeichen": 1, "gleich dem AH_TOKEN": 1, "Leerzeichen im Token": 1 });
   assert.deepEqual(readerTokens(""), []);
 });
 
@@ -85,7 +88,17 @@ test("read access: no upload, and removing the token from LESE_TOKENS ends that 
   assert.equal((await login(FRIEND, onlySecond)).status, 403);
   const second = (await login(SECOND, onlySecond)).headers.get("set-cookie").split(";")[0];
   assert.equal((await up({ Cookie: second }, onlySecond)).status, 403, "still logged in, still no upload");
-  // Ohne LESE_TOKENS bleibt alles wie vorher: der AH_TOKEN meldet voll an, ein Lese-Cookie gilt nicht.
+  // Ein Token, durch einen gleich langen ersetzt: die alte Anmeldung endet, die neue gilt.
+  const NEW = SECOND.replace(/^z/, "Z");
+  assert.equal(NEW.length, SECOND.length);
+  const replaced = env(`Zweiter:${NEW}`);
+  assert.equal((await up({ Cookie: second }, replaced)).status, 401);
+  assert.equal((await up({ Authorization: "Bearer " + NEW }, replaced)).status, 403, "the new one is a read login");
+  // Ein falscher Bearer fällt nicht auf ein gültiges Cookie zurück.
+  assert.equal((await up({ Cookie: second, Authorization: "Bearer falsch-falsch-falsch-falsch" }, onlySecond)).status, 401);
+  // Ohne LESE_TOKENS bleibt alles wie vorher: der AH_TOKEN meldet voll an, kein Lese-Cookie gilt.
+  assert.equal((await up({ Cookie: second }, env(undefined))).status, 401);
+  assert.equal((await up({ Cookie: second }, env(""))).status, 401);
   const full = await login(TOKEN, env(undefined));
   assert.equal((await full.json()).access, "full");
   // Das Cookie des vollen Zugangs ist dasselbe wie vor den Lesezugängen: bestehende Anmeldungen bleiben gültig.
@@ -94,6 +107,39 @@ test("read access: no upload, and removing the token from LESE_TOKENS ends that 
   assert.equal(full.headers.get("set-cookie").split(";")[0], "ah_sitzung=" + old);
   assert.equal((await up({ Cookie: cookie }, env(undefined))).status, 401);
   assert.equal((await login(FRIEND, env(undefined))).status, 403);
+});
+
+test("read access: an entry equal to the AH_TOKEN is skipped, invalid entries are logged without tokens", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  t.mock.method(console, "error", () => {}); // der Worker meldet unten den 500er ohne Datenbank
+  const env = { AH_TOKEN: TOKEN, LESE_TOKENS: `Voll:${TOKEN}\nKurz:zu-kurz\nFreund:${FRIEND}`, DB: null };
+  const req = (headers) => new Request("https://x.test/api/upload", { method: "POST", headers, body: "{}" });
+  assert.equal((await worker.fetch(req({ Authorization: "Bearer " + FRIEND }), env)).status, 403);
+  // Der AH_TOKEN bleibt voller Zugang, auch wenn er (fälschlich) in LESE_TOKENS steht: er kommt bis zur Datenbank.
+  assert.equal((await worker.fetch(req({ Authorization: "Bearer " + TOKEN }), env)).status, 500);
+  const login = await worker.fetch(new Request("https://x.test/api/login", { method: "POST", body: JSON.stringify({ token: TOKEN }) }), env);
+  assert.equal((await login.json()).access, "full");
+  // Einmal gemeldet, nur Anzahl und Grund.
+  await worker.fetch(req({ Authorization: "Bearer " + FRIEND }), env);
+  assert.equal(warn.mock.callCount(), 1);
+  const text = warn.mock.calls[0].arguments.join(" ");
+  assert.match(text, /LESE_TOKENS: 2 ungültige Einträge übergangen/);
+  assert.match(text, /gleich dem AH_TOKEN/);
+  assert.ok(!text.includes(TOKEN) && !text.includes("zu-kurz") && !text.includes(FRIEND), text);
+});
+
+test("read access: many entries cost one HMAC per check, not one per entry", async () => {
+  const many = Array.from({ length: 100 }, (_, i) => `F${i}:${"x".repeat(20)}${String(i).padStart(4, "0")}`).join(",");
+  const env = { AH_TOKEN: TOKEN, LESE_TOKENS: many + `,Letzter:${FRIEND}`, DB: null };
+  const req = (token) => new Request("https://x.test/api/upload", { method: "POST", headers: { Authorization: "Bearer " + token }, body: "{}" });
+  await worker.fetch(req(FRIEND), env); // füllt den Cache
+  const started = performance.now();
+  for (let i = 0; i < 20; i++) {
+    assert.equal((await worker.fetch(req(FRIEND), env)).status, 403);
+    assert.equal((await worker.fetch(req("falsch-falsch-falsch-falsch"), env)).status, 401);
+  }
+  const each = (performance.now() - started) / 40;
+  assert.ok(each < 5, `${each.toFixed(2)} ms per request with 101 entries`);
 });
 
 test("without the AH_TOKEN secret the API stays closed", async () => {

@@ -94,7 +94,7 @@ Ein Freund kann die Seite ansehen, ohne den `AH_TOKEN` zu bekommen. Mit einem Le
    ```powershell
    $b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [Convert]::ToBase64String($b).TrimEnd("=").Replace("+","-").Replace("/","_")
    ```
-2. **Secret eintragen:** Worker `wow-auktionen` › *Settings* › *Variables and Secrets* › Secret **`LESE_TOKENS`**. Ein Eintrag pro Freund, `Name:Token`, getrennt durch Komma oder Zeilenumbruch, z. B. `Anna:3hQx…,Ben:Zp9_…`. Der Name ist nur für dich. Ein Token muss mindestens 20 Zeichen haben; ungültige Einträge werden übergangen. Mit Node geht es auch so: `npx wrangler secret put LESE_TOKENS`.
+2. **Secret eintragen:** Worker `wow-auktionen` › *Settings* › *Variables and Secrets* › Secret **`LESE_TOKENS`**. Ein Eintrag pro Freund, `Name:Token`, getrennt durch Komma oder Zeilenumbruch, z. B. `Anna:3hQx…,Ben:Zp9_…`. Der Name ist nur für dich. Ein Token muss mindestens 20 Zeichen haben. Trenner sind nur Komma und Zeilenumbruch, kein Semikolon. Jeden Token nur einmal vergeben und nie den `AH_TOKEN` selbst eintragen. Steht derselbe Token unter zwei Namen, bleibt die Anmeldung gültig, solange er noch unter einem steht. Ungültige Einträge werden übergangen und einmal in den Worker-Logs gemeldet (*Observability* › *Logs*: „LESE_TOKENS: … ungültige Einträge übergangen“, nur Anzahl und Grund, nie der Token). Mit Node geht es auch so: `npx wrangler secret put LESE_TOKENS`.
 3. **Anmelden:** Der Freund öffnet die Seite und gibt seinen Token ein. Unten auf der Seite steht dann „Mit Lesezugang angemeldet“.
 4. **Zugang beenden:** den Eintrag aus `LESE_TOKENS` löschen. Seine Anmeldung gilt dann sofort nicht mehr, alle anderen bleiben.
 
