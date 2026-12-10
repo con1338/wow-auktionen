@@ -448,7 +448,8 @@ test("d1-import: a file cut exactly at a line ending is caught (tables missing o
     `INSERT INTO "items" ("id","name","quality") VALUES(2589,'Leinenstoff',1);`,
     `INSERT INTO "scans" ("id","house","at","listings","items","data") VALUES(1,1,1796910000,1,1,'{}');`,
     `INSERT INTO "daily" ("item","house","day","low","last","units","offers","seen") VALUES(2589,1,20797,25,25,40,3,1796910000);`];
-  // Reihenfolge wie im echten Export: CREATE houses, items, scans, daily, meta, dann die Zeilen. Hier nach items abgeschnitten.
+  // Im echten Export folgen auf jedes CREATE TABLE direkt seine Zeilen (houses, items, scans, daily, meta).
+  // Die Fälle unten schneiden nach den Zeilen von items bzw. scans ab.
   const schema = lines.slice(0, SCHEMA.length);
   const cases = [
     [[schema[0], schema[1], lines[SCHEMA.length], lines[SCHEMA.length + 1]], /Tabelle scans fehlt/],
@@ -481,4 +482,68 @@ test("body limit: an announced Content-Length over the limit gets 413 before any
     setTimeout(() => { sock.destroy(); reject(new Error("keine Antwort ohne Körper")); }, 2000);
   });
   assert.match(answer, /^HTTP\/1\.1 413/);
+});
+
+test("body limit: valid JSON with padding over the limit gives 413 and writes nothing (upload and names)", async () => {
+  const { connect } = await import("node:net");
+  const db = new D1(join(DIR, "grenze.db"));
+  await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
+  await db.exec("INSERT INTO houses (id, key, kind) VALUES (1, 'Region-PvE - Horde', 'Horde')");
+  await db.exec("INSERT INTO items (id, name, quality) VALUES (4242, NULL, NULL)");
+  const s = buildServer({ db, workerEnv: { AH_TOKEN: TOKEN }, maxBody: 4096 });
+  await new Promise((r) => s.listen(0, "127.0.0.1", r));
+  const warn = console.warn, error = console.error, logs = [];
+  console.warn = console.error = (...a) => logs.push(a.map(String).join(" "));
+  // Chunked (ohne Content-Length), damit die Vorprüfung nicht greift: erst gültiges JSON, dann Leerzeichen.
+  const send = (path, json) => new Promise((resolve, reject) => {
+    const sock = connect(s.address().port, "127.0.0.1", () => {
+      sock.write(`POST ${path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n`);
+      for (const part of [json, " ".repeat(3000), " ".repeat(3000)]) sock.write(Buffer.byteLength(part).toString(16) + "\r\n" + part + "\r\n");
+      sock.write("0\r\n\r\n");
+    });
+    let text = "";
+    sock.on("data", (d) => { text += d; });
+    sock.on("close", () => resolve(text));
+    sock.on("error", () => resolve(text));
+    setTimeout(() => { sock.destroy(); reject(new Error("keine Antwort")); }, 3000);
+  });
+  try {
+    const scan = JSON.stringify({ v: 1, house: "Region-PvE - Horde", kind: "Horde", at: 1796910000, listings: 1, items: [[4242, "x", 1, 5, 1, 1]] });
+    assert.match(await send("/api/upload", scan), /^HTTP\/1\.1 413/);
+    assert.equal(await db.prepare("SELECT count(*) AS n FROM scans").first("n"), 0, "no scan written");
+    assert.equal(await db.prepare("SELECT count(*) AS n FROM daily").first("n"), 0);
+    assert.match(await send("/api/names", JSON.stringify({ items: [[4242, "Darf nicht", 1]] })), /^HTTP\/1\.1 413/);
+    assert.equal(await db.prepare("SELECT name FROM items WHERE id = 4242").first("name"), null, "no name written");
+    // Im Journal je Anfrage eine Zeile ohne Stacktrace.
+    assert.ok(logs.length >= 2 && logs.every((l) => !/\n\s+at /.test(l)), logs.join("\n---\n"));
+  } finally {
+    console.warn = warn;
+    console.error = error;
+    s.closeAllConnections();
+    await new Promise((r) => s.close(r));
+    db.close();
+  }
+});
+
+test("static: an empty file gets 200 with Content-Type, ETag and the headers from _headers", async () => {
+  const { mkdirSync, writeFileSync, copyFileSync } = await import("node:fs");
+  const pub = join(DIR, "pub-leer");
+  mkdirSync(pub, { recursive: true });
+  copyFileSync(join(ROOT, "public", "index.html"), join(pub, "index.html"));
+  writeFileSync(join(pub, "_headers"), "/*\n  X-Test: ja\n");
+  writeFileSync(join(pub, "leer.txt"), "");
+  const s = buildServer({ db: join(DIR, "leer.db"), publicDir: pub, workerEnv: { AH_TOKEN: TOKEN } });
+  await new Promise((r) => s.listen(0, "127.0.0.1", r));
+  try {
+    const r = await fetch(`http://127.0.0.1:${s.address().port}/leer.txt`);
+    assert.equal(r.status, 200);
+    assert.equal(await r.text(), "");
+    assert.match(r.headers.get("content-type"), /text\/plain/);
+    assert.ok(r.headers.get("etag"));
+    assert.equal(r.headers.get("x-test"), "ja");
+    assert.equal(r.headers.get("content-length"), "0");
+  } finally {
+    s.closeAllConnections();
+    await new Promise((r) => s.close(r));
+  }
 });

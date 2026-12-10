@@ -282,7 +282,7 @@ export async function main(argv = process.argv.slice(2)) {
   const namenZeile = (r) => `Namen: ${r.missingBefore} ohne Namen, ${r.names.length} gefunden, ${r.notFound.length} bei Blizzard unbekannt` +
     (r.skipped ? `, ${r.skipped} erst später wieder (Negativ-Cache)` : "") + `, ${r.written} geschrieben, ${r.requests} Anfragen, ${(r.ms / 1000).toFixed(1)} s` +
     (r.failed?.length ? `, ${r.failed.length} gescheitert (nächster Lauf)` : "") +
-    (r.timedOut ? ", Zeitgrenze erreicht (Rest beim nächsten Lauf)" : "");
+    (r.timedOut ? `, Zeitgrenze erreicht: ${r.open} noch offen (holt der stündliche Abruf)` : "");
   const namenMelden = (r) => {
     console.log(namenZeile(r));
     for (const w of r.warnings ?? []) console.error(`Namen: ${w}`);

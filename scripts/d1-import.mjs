@@ -184,7 +184,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     console.log(`Prüfung: ${r.integrity}; ${((Date.now() - started) / 1000).toFixed(1)} s`);
     // meta steht im Export ganz am Ende. Fehlt sie, kann die Datei mitten in daily abgeschnitten sein, oder die D1
     // stammt von einem Worker ohne meta (vor Dezember 2026). Das lässt sich hier nicht unterscheiden.
-    if (r.counts.meta === null) console.log("Hinweis: Tabelle meta fehlt im Export. Ist die D1 neuer als dieser Worker, ist die Datei wohl abgeschnitten: Prüfsumme mit dem PC vergleichen (docs/eigener-server.md, B3).");
+    if (r.counts.meta === null) console.log("Hinweis: Tabelle meta fehlt. Bei einem Export vom bisherigen Cloudflare-Worker ist das normal. Hast du die Prüfsummen in B3 verglichen, ist alles in Ordnung.");
     if (r.integrity !== "ok") process.exitCode = 1;
   } catch (err) {
     console.error(err.message);

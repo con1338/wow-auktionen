@@ -149,10 +149,14 @@ export function buildServer({ db, publicDir = join(ROOT, "public"), workerEnv = 
         transform(chunk, ctl) {
           size += chunk.byteLength;
           if (size > limit) {
-            // Den Strom einfach beenden statt mit Fehler: Der Worker sieht dann nur einen kaputten Körper (400,
-            // ohne Stacktrace im Log); die Antwort ersetzt der Server unten durch 413.
+            // Mit Fehler abbrechen, nicht einfach beenden: Sonst hielte der Worker einen abgeschnittenen Körper,
+            // der zufällig gültiges JSON ist, für vollständig und schriebe ihn. So wirft request.text()/json()
+            // im Worker, und nichts wird geschrieben. Die Antwort ersetzt der Server unten durch 413; der Fehler
+            // trägt keinen Stacktrace, damit das Journal nur eine Zeile bekommt.
             over = true;
-            ctl.terminate();
+            const err = new Error(`Anfrage größer als ${limit} Bytes`);
+            err.stack = err.message;
+            ctl.error(err);
             return;
           }
           ctl.enqueue(chunk);

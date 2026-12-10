@@ -122,13 +122,17 @@ export function saveMissing(path, missing) {
 }
 
 // Holt Namen für ids (ohne die kürzlich vergeblich gesuchten). Optionen:
-//   full      Erstbefüllung: Such-API über beide Namespaces, keine Grenze
+//   full      Erstbefüllung: Such-API über beide Namespaces, keine Mengengrenze
 //   maxIds    höchstens so viele IDs je Lauf (stündlich), Standard 300
-//   budgetMs  Zeitgrenze je Lauf, Standard 120 s (danach bleibt der Rest für den nächsten Lauf)
+//   budgetMs  Zeitgrenze je Lauf, Standard 120 s, bei full 20 min (unter TimeoutStartSec=30min der Unit);
+//             danach bleibt der Rest für den nächsten Lauf
+//   onBatch   wird mit den Treffern der Suche aufgerufen, bevor die Einzelabrufe beginnen (full), damit sie
+//             auch dann beim Server ankommen, wenn der Lauf danach abbricht
 //   parallel  gleichzeitige Einzelabrufe, Standard 4
 //   cachePath Datei des Negativ-Caches
 //   now       Unix-Zeit (für Tests)
-export async function fetchNames(token, region, ids, { full = false, maxIds = 300, budgetMs = 120_000, parallel = 4, cachePath = null, now = Math.floor(Date.now() / 1000) } = {}) {
+export async function fetchNames(token, region, ids, { full = false, maxIds = 300, budgetMs = full ? 20 * 60_000 : 120_000, parallel = 4, cachePath = null,
+  onBatch = null, now = Math.floor(Date.now() / 1000) } = {}) {
   const started = Date.now();
   const missing = loadMissing(cachePath);
   const retryAfter = RETRY_MISSING_DAYS * 86400;
@@ -158,12 +162,14 @@ export async function fetchNames(token, region, ids, { full = false, maxIds = 30
     }
     // Was die Suche nicht kennt, einzeln nachfragen (der Suchindex hinkt manchmal hinterher).
     todo = [...rest];
+    if (onBatch && names.length) await onBatch(names.slice());
   }
+  const sentBefore = names.length;
 
   let next = 0, timedOut = false;
   const worker = async () => {
     while (next < todo.length) {
-      if (!full && Date.now() - started > budgetMs) { timedOut = true; return; }
+      if (Date.now() - started > budgetMs) { timedOut = true; return; }
       const id = todo[next++];
       let row, n;
       try {
@@ -191,7 +197,8 @@ export async function fetchNames(token, region, ids, { full = false, maxIds = 30
     warnings.push(`Negativ-Cache ${cachePath}: ${err.message}`);
   }
   if (failed.length > 3) warnings.push(`… insgesamt ${failed.length} IDs gescheitert`);
-  return { names, notFound, failed, warnings, skipped, requests, timedOut, ms: Date.now() - started };
+  const open = Math.max(0, todo.length - next);
+  return { names, sentBefore: onBatch ? sentBefore : 0, notFound, failed, warnings, skipped, open, requests, timedOut, ms: Date.now() - started };
 }
 
 // Fragt den Server, welche IDs noch keinen Namen haben, holt sie und schickt die gefundenen zurück.
@@ -200,15 +207,21 @@ export async function fillNames({ serverUrl, ahToken, token, region, ...options 
   const res = await fetch(new URL("/api/names?missing=1", serverUrl), { headers: auth, signal: AbortSignal.timeout(60_000) });
   if (!res.ok) throw new Error(`Namen: /api/names?missing=1: HTTP ${res.status}`);
   const { ids } = await res.json();
-  const r = await fetchNames(token, region, Array.isArray(ids) ? ids : [], options);
   let written = 0;
-  for (let i = 0; i < r.names.length; i += POST_CHUNK) {
-    const part = r.names.slice(i, i + POST_CHUNK);
-    const up = await fetch(new URL("/api/names", serverUrl), { method: "POST", headers: { ...auth, "Content-Type": "application/json" },
-      body: JSON.stringify({ items: part }), signal: AbortSignal.timeout(120_000) });
-    const data = await up.json().catch(() => ({}));
-    if (!up.ok) throw new Error(`Namen hochladen: HTTP ${up.status} ${data.error ?? ""}`);
-    written += data.written ?? 0;
-  }
+  const post = async (rows) => {
+    for (let i = 0; i < rows.length; i += POST_CHUNK) written += await postNames(serverUrl, auth, rows.slice(i, i + POST_CHUNK));
+  };
+  // Bei der Erstbefüllung gehen die Treffer der Suche gleich an den Server, der Rest am Ende.
+  const r = await fetchNames(token, region, Array.isArray(ids) ? ids : [], { ...options, onBatch: post });
+  await post(r.names.slice(r.sentBefore));
   return { ...r, missingBefore: Array.isArray(ids) ? ids.length : 0, written };
+}
+
+// Schickt einen Teil der Namen an den Server; gibt die Zahl der geschriebenen Zeilen zurück.
+async function postNames(serverUrl, auth, part) {
+  const up = await fetch(new URL("/api/names", serverUrl), { method: "POST", headers: { ...auth, "Content-Type": "application/json" },
+    body: JSON.stringify({ items: part }), signal: AbortSignal.timeout(120_000) });
+  const data = await up.json().catch(() => ({}));
+  if (!up.ok) throw new Error(`Namen hochladen: HTTP ${up.status} ${data.error ?? ""}`);
+  return data.written ?? 0;
 }

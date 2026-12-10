@@ -284,3 +284,35 @@ test("fillNames: found names are posted even if the negative cache cannot be sav
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("fillNames (full): search hits reach the server before the single lookups; the time budget ends the run", async (t) => {
+  const order = [];
+  const posted = [];
+  t.mock.method(globalThis, "fetch", async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.hostname === "127.0.0.1") {
+      if (init.method === "POST") { order.push("post"); posted.push(...JSON.parse(init.body).items); return Response.json({ ok: true, written: JSON.parse(init.body).items.length }); }
+      return Response.json({ ids: [100, 200, 300, 400] });
+    }
+    if (u.pathname === "/data/wow/search/item") {
+      const ns = u.searchParams.get("namespace");
+      const results = ns.startsWith("static-forever") ? [{ data: { id: 100, name: { de_DE: "Hundert" }, quality: { type: "RARE" } } }] : [];
+      return Response.json({ results });
+    }
+    order.push("item");
+    return new Response("{}", { status: 503 }); // Einzelabruf fällt dauerhaft aus
+  });
+  // Budget schon vorbei: nach der Suche keine Einzelabrufe mehr, die Treffer sind trotzdem beim Server.
+  const r = await fillNames({ serverUrl: "http://127.0.0.1:1", ahToken: "x".repeat(24), token: TOKEN, region: "eu", full: true, budgetMs: -1, now: NOW });
+  assert.deepEqual(posted, [[100, "Hundert", 3]]);
+  assert.deepEqual([r.timedOut, r.open, r.written], [true, 3, 1]);
+  assert.ok(!order.includes("item"));
+  // Mit Budget: die Treffer gehen vor dem ersten Einzelabruf raus, die gescheiterten werden gemeldet.
+  order.length = 0;
+  posted.length = 0;
+  const r2 = await fillNames({ serverUrl: "http://127.0.0.1:1", ahToken: "x".repeat(24), token: TOKEN, region: "eu", full: true, now: NOW });
+  assert.equal(order[0], "post", order.join(","));
+  assert.ok(order.indexOf("post") < order.indexOf("item"));
+  assert.deepEqual(r2.failed.sort(), [200, 300, 400]);
+  assert.deepEqual(posted, [[100, "Hundert", 3]], "posted once, not again at the end");
+});
