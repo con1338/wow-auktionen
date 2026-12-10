@@ -91,7 +91,8 @@ test("main: token, both endpoints, Last-Modified as time, one file per house, to
       ["/data/wow/ruleset/2/auctions/117", "/data/wow/ruleset/2/auctions/117/commodities"]);
     assert.ok(seen.slice(1).every((s) => s.search.includes("namespace=dynamic-forever-eu") && s.auth === "Bearer " + SECRET_TOKEN));
     assert.equal(logs.length, 1);
-    assert.match(logs[0], /Region-PvE - Neutral \[117\]  2026-12-10T14:37:13Z  Auktionen 31  Items 17/);
+    assert.match(logs[0], /Region-PvE - Neutral \[117\]  2026-12-10T14:37:13Z \(Gegenstände 14:37:13, Waren 14:37:13\)  Auktionen 31  Items 17/);
+    assert.deepEqual([scan.at_items, scan.at_commodities, scan.refetched], [AT, AT, undefined], "both times, no refetch note");
     assert.ok(!logs.join("").includes(SECRET_TOKEN));
     assert.ok(!readFileSync(join(out, "Region-PvE_-_Neutral.json"), "utf8").includes(SECRET_TOKEN));
   } finally {
@@ -205,6 +206,8 @@ test("errors: items and commodities from two states are fetched again, then left
   assert.equal(r.code, 0, r.errs.join());
   assert.deepEqual([b.zaehler[G], b.zaehler[W]], [2, 2]);
   assert.equal(r.scans[0].at, AT, "the scan of the second, matching fetch");
+  assert.deepEqual([r.scans[0].at_items, r.scans[0].at_commodities, r.scans[0].refetched], [AT, AT, true]);
+  assert.match(r.logs.join(), /neu geholt/);
   t.mock.restoreAll();
   // Bleibt es so: kein Scan.
   b = blizzard(t, (pfad) => (pfad === W ? { ...voll(pfad), lm: LM_ALT } : voll(pfad)));
@@ -219,7 +222,9 @@ test("errors: items and commodities from two states are fetched again, then left
   r = await lauf(t, []);
   assert.equal(r.code, 0);
   assert.deepEqual([b.zaehler[G], b.zaehler[W]], [1, 1]);
-  assert.match(r.logs.join(), /2026-12-10T14:37:14Z/, "the later of the two times");
+  assert.match(r.logs.join(), /2026-12-10T14:37:14Z \(Gegenstände 14:37:13, Waren 14:37:14\)  Auktionen/, "the later of the two times");
+  assert.doesNotMatch(r.logs.join(), /neu geholt/);
+  assert.deepEqual([r.scans[0].at, r.scans[0].at_items, r.scans[0].at_commodities, "refetched" in r.scans[0]], [AT + 1, AT, AT + 1, false]);
 });
 
 test("--upload: a broken address stops before any download", async (t) => {

@@ -315,6 +315,13 @@ test("dev: a scan from the Blizzard API (scripts/blizzard-abruf.mjs) goes in lik
   const stored = await call(`/api/scan?house=${r.house}`);
   assert.equal(stored.data.src, "api");
   await assert.rejects(hochladen(BASE, "falsch-falsch-falsch-falsch", scan), /HTTP 401/);
+  // Die Zeitvermerke beider Stände und der Neuabruf bleiben im gespeicherten Scan-Text erhalten.
+  const marked = umrechnen({ auctions: fixture.auctions, commodities: fixture.commodities, house, kind: "Neutral", at: at + 7200,
+    atItems: at + 7199, atCommodities: at + 7200, refetched: true });
+  assert.equal((await hochladen(BASE, TOKEN, marked)).ok, true);
+  const back = await call(`/api/scan?house=${r.house}`);
+  assert.deepEqual([back.data.at, back.data.at_items, back.data.at_commodities, back.data.refetched, back.data.src], [at + 7200, at + 7199, at + 7200, true, "api"]);
+  assert.equal(back.text, JSON.stringify(marked), "stored byte for byte");
 });
 
 test("dev: the uploader sends a scan from an EldoUI.lua (Windows)", { skip: process.platform !== "win32" }, async () => {

@@ -146,7 +146,22 @@ node scripts/blizzard-abruf.mjs --out ./scans --haeuser 117:Neutral   # einzelne
 
 - `--upload` erst nach dem Worker-/Seiten-PR gegen die echte Seite (siehe oben). Die Adresse wird vor dem ersten Download geprüft (`https://…`).
 - Standard: Region `eu`, Regelsatz `PvE` → 111 `Region-PvE - Alliance`, 114 `Region-PvE - Horde`, 117 `Region-PvE - Neutral`, also dieselben Schlüssel wie conUI's Spiel-Scans. Die Zuordnung steht in `REGELSAETZE` im Skript; `--region us` nimmt `dynamic-forever-us`.
-- Pro Haus: Gegenstände und Waren holen, umrechnen in `{"v":1,"src":"api","house","kind","at","listings","items":[[id,null,null,niedrigster Stückpreis,Stück,Angebote],…]}`, nach Item-ID sortiert. `at` = das spätere der beiden `Last-Modified` (sonst Abrufzeit), `listings` = alle gelesenen Auktionen (auch die weggelassenen). Namen und Qualität sind `null`. Stückpreis wie conUI: `floor(buyout / quantity)`, 0 fällt weg.
+- Pro Haus: Gegenstände und Waren holen und in einen Scan umrechnen, Zeilen nach Item-ID sortiert. Namen und Qualität sind `null`. Stückpreis wie conUI: `floor(buyout / quantity)`, 0 fällt weg. Die Felder:
+
+  | Feld | Inhalt | conUI |
+  |---|---|---|
+  | `v` | `1` | ja |
+  | `src` | `"api"` | fehlt (= Spiel-Scan) |
+  | `house`, `kind` | z. B. `"Region-PvE - Horde"`, `"Horde"` | ja |
+  | `at` | Stand des Scans: das spätere der beiden `Last-Modified` (Unix-Sekunden), ohne `Last-Modified` die Abrufzeit | ja |
+  | `at_items` | `Last-Modified` von `/auctions/{haus}` (Gegenstände), Unix-Sekunden; fehlt ohne Header | nein |
+  | `at_commodities` | `Last-Modified` von `…/commodities` (Waren), Unix-Sekunden; fehlt ohne Header | nein |
+  | `refetched` | `true`, wenn das Haus wegen zweier Stände neu geholt wurde (siehe E); sonst fehlt das Feld | nein |
+  | `listings` | alle gelesenen Auktionen, auch die weggelassenen | ja |
+  | `items` | `[[id, null, null, niedrigster Stückpreis, Stück, Angebote], …]` | ja |
+
+  Der heutige Worker nimmt die zusätzlichen Felder an und speichert den Text unverändert in `scans.data`; `/api/scan` gibt ihn so zurück (geprüft in `tests/worker.test.mjs`).
+- Die Zusammenfassung nennt beide Zeiten, z. B. `2026-12-10T15:37:54Z (Gegenstände 15:37:53, Waren 15:37:54)`, und nach einem Neuabruf „neu geholt, erst zwei Stände“.
 - Kein Scan, wenn einer der beiden Endpunkte keine Auktionen liefert (conUI exportiert nie einen leeren oder halben Scan) oder Gegenstände und Waren aus zwei Ständen stammen (siehe E). Dann steht eine Meldung auf stderr.
 - 5xx und 429 werden bis zu dreimal versucht (2 s, 4 s Pause), 4xx nicht.
 - Ausgabe je Haus eine Zeile: Schlüssel, Haus-ID, Zeit, Auktionen, Items, geladene MB und Sekunden, Größe des Scans. Bei Fehlern in einem Haus geht es mit dem nächsten weiter, der Exit-Code ist dann 1.
@@ -169,7 +184,7 @@ Auch die entschiedene Regel „alle 6 h voll, neue Tiefstpreise sofort“ kann �
 Was der Worker-PR dann braucht:
 
 0. **Seite: drei Häuser.** `public/app.js` vergleicht heute `houses[1]` mit `houses[0]` (*Beide Häuser*, um Zeile 414 und 464–476), und die Unterschied-Spalte der Gegenstandsseite gibt es nur bei genau zwei Häusern mit Daten. Mit drei Häusern verglichen *Beide Häuser* Allianz mit Neutral. Nötig: wählen, welche zwei Häuser verglichen werden, Standard **Horde gegen Neutral** (der Nutzer spielt Horde); die Unterschied-Spalte darf nicht an genau zwei Häusern hängen.
-1. `src` in `checkSnapshot` erlauben (nur `"api"` oder fehlend) und als Spalte in `scans` ablegen (`ALTER TABLE scans ADD COLUMN src TEXT`), damit Aufräumen und Abfragen nicht jedes Mal `json_extract` über den ganzen Text brauchen.
+1. `src` in `checkSnapshot` erlauben (nur `"api"` oder fehlend) und als Spalte in `scans` ablegen (`ALTER TABLE scans ADD COLUMN src TEXT`), damit Aufräumen und Abfragen nicht jedes Mal `json_extract` über den ganzen Text brauchen. Die beiden Stände `at_items` und `at_commodities` (und `refetched`) darf er ebenso als Spalten übernehmen; heute stehen sie nur im Text.
 2. `daily` für API-Scans: Zeilen nur ändern, wenn der Tiefstpreis sinkt, oder wenn seit dem letzten geschriebenen API-Stand dieses Hauses 6 Stunden vergangen sind. Dafür braucht es den Zeitpunkt des letzten vollen Schreibens je Haus (z. B. Spalte `houses.daily_at`). Spiel-Scans schreiben wie bisher immer.
 3. Aufräumen: API-Scans älter als 2 Tage löschen, Spiel-Scans weiter nach 21 Tagen. Achtung: Die heutige Regel löscht relativ zum *neuesten* Scan des Hauses; stündliche API-Scans würden sie nicht stören, aber die neue Regel muss nach `src` trennen.
 4. *Änderungen* und *Beide Häuser* lesen heute den neuesten Scan bzw. Scans vor 1/7/14 Tagen. Nach 2 Tagen gibt es nur noch Spiel-Scans dort; für „vor 7 Tagen“ also entweder aus `daily` rechnen oder z. B. einen API-Scan pro Tag 21 Tage lang behalten.

@@ -48,7 +48,10 @@ export const hausSchluessel = (regelsatz, kind) => `Region-${regelsatz} - ${kind
 // Wie bei conUI zählt jeder Verkäufer; reine Gebots-Auktionen (ohne buyout) und Haustiere im Käfig bleiben
 // draußen. Pro Item-ID: niedrigster Stückpreis Sofortkauf, Stück (Summe quantity), Angebote (Anzahl Auktionen).
 // Bonus-Listen und Modifier (Varianten eines Gegenstands) fallen wie bei conUI unter dieselbe Item-ID.
-export function umrechnen({ auctions = [], commodities = [], house, kind, at }) {
+// Optional: atItems und atCommodities (Last-Modified beider Endpunkte, Unix-Sekunden) und refetched (das Haus
+// wurde wegen zweier Stände neu geholt). Sie landen als at_items, at_commodities und refetched im Scan, damit
+// sich später nachprüfen lässt, dass Gegenstände und Waren zusammengehören; fehlt ein Wert, fehlt das Feld.
+export function umrechnen({ auctions = [], commodities = [], house, kind, at, atItems = null, atCommodities = null, refetched = false }) {
   const proItem = new Map();
   const zaehle = (id, stueckpreis, menge) => {
     if (!Number.isSafeInteger(id) || id < 1 || id === HAUSTIER_KAEFIG) return;
@@ -71,7 +74,13 @@ export function umrechnen({ auctions = [], commodities = [], house, kind, at }) 
   // Waren: unit_price ist schon der Stückpreis, Gebote gibt es nicht.
   for (const a of commodities) zaehle(a?.item?.id, a?.unit_price, a?.quantity);
   const items = [...proItem].sort((x, y) => x[0] - y[0]).map(([id, z]) => [id, null, null, z.low, z.units, z.offers]);
-  return { v: 1, src: "api", house, kind, at, listings: auctions.length + commodities.length, items };
+  return {
+    v: 1, src: "api", house, kind, at,
+    ...(atItems !== null ? { at_items: atItems } : {}),
+    ...(atCommodities !== null ? { at_commodities: atCommodities } : {}),
+    ...(refetched ? { refetched: true } : {}),
+    listings: auctions.length + commodities.length, items,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -143,7 +152,9 @@ export async function holeHaus(token, { region, regelsatz, ruleset, hausId, kind
     const a = unix(gegenstaende.lastModified), b = unix(waren.lastModified);
     return a === null || b === null ? 0 : Math.abs(a - b);
   };
+  let refetched = false;
   if (abstand() > MAX_STAND_ABSTAND) {
+    refetched = true;
     await new Promise((r) => setTimeout(r, zeiten.neuAbrufMs));
     [gegenstaende, waren] = await holeBeide();
     if (abstand() > MAX_STAND_ABSTAND) {
@@ -160,6 +171,7 @@ export async function holeHaus(token, { region, regelsatz, ruleset, hausId, kind
   const scan = umrechnen({
     auctions: gegenstaende.daten?.auctions, commodities: waren.daten?.auctions,
     house: hausSchluessel(regelsatz, kind), kind, at,
+    atItems: unix(gegenstaende.lastModified), atCommodities: unix(waren.lastModified), refetched,
   });
   return { scan, hausId, bytes: gegenstaende.bytes + waren.bytes, ms: Date.now() - start, lastModified: !!stand.length };
 }
@@ -244,7 +256,10 @@ export async function main(argv = process.argv.slice(2)) {
     try {
       const r = await holeHaus(token, { region: opt.region, regelsatz: opt.regelsatz, ruleset, hausId, kind });
       const text = JSON.stringify(r.scan);
-      const zeit = new Date(r.scan.at * 1000).toISOString().replace(".000Z", "Z") + (r.lastModified ? "" : " (Abrufzeit)");
+      const iso = (t) => new Date(t * 1000).toISOString().replace(".000Z", "Z");
+      const uhr = (t) => (t === undefined ? "?" : iso(t).slice(11, 19));
+      const zeit = iso(r.scan.at) + (r.lastModified ? ` (Gegenstände ${uhr(r.scan.at_items)}, Waren ${uhr(r.scan.at_commodities)})` : " (Abrufzeit)") +
+        (r.scan.refetched ? " neu geholt, erst zwei Stände" : "");
       let zeile = `${r.scan.house} [${hausId}]  ${zeit}  Auktionen ${r.scan.listings}  Items ${r.scan.items.length}  ` +
         `geladen ${(r.bytes / 1e6).toFixed(1)} MB in ${(r.ms / 1000).toFixed(1)} s  Scan ${(Buffer.byteLength(text) / 1e3).toFixed(0)} KB`;
       if (opt.out) {
