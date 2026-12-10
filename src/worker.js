@@ -22,7 +22,9 @@
 //   KEEP_SCAN_DAYS   rohe Scans, Standard 30 Tage (gezählt ab dem neuesten Scan des Hauses)
 //   KEEP_DAILY_DAYS  Tageszeilen; ohne die Variable bleiben sie für immer (so bei Cloudflare). Gesetzt löscht
 //                    der erste Upload jedes Berliner Tages einmal alles, was älter ist. Der eigene Server
-//                    setzt 183 (6 Monate), wenn nichts anderes angegeben ist.
+//                    setzt 183 (6 Monate), wenn nichts anderes angegeben ist. Bei D1 liest das Löschen die
+//                    ganze Tabelle daily (kein Index auf day, der jede Schreibzeile verteuern würde): einmal am
+//                    Tag so viele Lesezeilen, wie daily Zeilen hat (Free-Plan: 5 Mio. am Tag).
 
 export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS houses (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL)`,
@@ -71,9 +73,10 @@ export function checkSnapshot(snap, now = Math.floor(Date.now() / 1000)) {
   if (typeof snap.house !== "string" || snap.house.length < 3 || snap.house.length > 100) return "house fehlt";
   if (!KINDS.has(snap.kind)) return "kind muss Alliance, Horde oder Neutral sein";
   if (!Number.isInteger(snap.at) || snap.at < 1577836800 || snap.at > now + 86400) return "at ist keine plausible Zeit";
-  if (!Number.isInteger(snap.listings) || snap.listings < 0) return "listings fehlt";
+  if (!Number.isInteger(snap.listings) || snap.listings < 0 || snap.listings > 100_000_000) return "listings fehlt";
   if (!Array.isArray(snap.items) || snap.items.length > 200000) return "items fehlt";
-  const whole = (n, min) => Number.isSafeInteger(n) && n >= min;
+  // Obergrenzen weit über allem Echten (Preis bis 1 Mrd. Gold, Stück bis 10 Mrd.), aber unter 2^53.
+  const whole = (n, min, max = 1e13) => Number.isSafeInteger(n) && n >= min && n <= max;
   for (let i = 0; i < snap.items.length; i++) {
     const row = snap.items[i];
     if (!Array.isArray(row) || row.length !== 6) return `items[${i}] hat nicht 6 Felder`;
@@ -81,7 +84,7 @@ export function checkSnapshot(snap, now = Math.floor(Date.now() / 1000)) {
     if (!whole(id, 1)) return `items[${i}]: ID`;
     if (name !== null && (typeof name !== "string" || name.length > 200)) return `items[${i}]: Name`;
     if (quality !== null && !(Number.isInteger(quality) && quality >= 0 && quality <= 9)) return `items[${i}]: Qualität`;
-    if (!whole(low, 1) || !whole(units, 0) || !whole(offers, 0)) return `items[${i}]: Preis, Stück oder Angebote`;
+    if (!whole(low, 1) || !whole(units, 0, 1e10) || !whole(offers, 0, 1e8)) return `items[${i}]: Preis, Stück oder Angebote`;
   }
   return null;
 }
@@ -234,12 +237,15 @@ async function upload(request, env) {
   const keepScans = daysOf(env.KEEP_SCAN_DAYS, KEEP_SCAN_DAYS);
   // daily aufräumen: höchstens einmal je Berliner Tag (ein Merkzettel in meta), und nur mit KEEP_DAILY_DAYS.
   // Bei D1 kostet das einmal am Tag so viele geschriebene Zeilen, wie an einem Tag dazukamen.
+  // „Heute“ höchstens einen Tag nach dem Scan: Geht die Uhr des Servers vor, löscht ein Upload sonst alles.
+  // Ein Merkzettel weit in der Zukunft (von so einer Uhr) gilt nicht, sonst würde nie mehr aufgeräumt.
   const keepDaily = daysOf(env.KEEP_DAILY_DAYS, null);
-  const today = berlinDay(Math.floor(Date.now() / 1000));
+  const clockDay = berlinDay(Math.floor(Date.now() / 1000));
+  const today = Math.min(clockDay, day + 1);
   let cleanDaily = [];
   if (keepDaily) {
     const last = await db.prepare("SELECT value FROM meta WHERE key = 'daily_cleaned'").first();
-    if (!last || last.value < today) {
+    if (!last || last.value > clockDay + 1 || last.value < today) {
       cleanDaily = [
         db.prepare("DELETE FROM daily WHERE day < ?1").bind(today - keepDaily),
         db.prepare(`INSERT INTO meta (key, value) VALUES ('daily_cleaned', ?1)

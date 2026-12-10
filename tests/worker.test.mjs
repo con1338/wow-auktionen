@@ -40,6 +40,12 @@ test("checkSnapshot: conUI's format passes, broken ones name the problem", () =>
   assert.match(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 5, 1]]), D), /6 Felder/);
   assert.match(checkSnapshot(snap(N, "Neutral", D, [[1.5, "x", 1, 5, 1, 1]]), D), /ID/);
   assert.equal(checkSnapshot(snap(N, "Neutral", D, [[19019, "Donnerzorn", 5, 3000000000, 1, 1]]), D), null);
+  // Obergrenzen unter 2^53, weit über allem Echten.
+  assert.match(checkSnapshot(snap(N, "Neutral", D, [], 1e17), D), /listings/);
+  assert.match(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 5, 1e11, 1]]), D), /Stück/);
+  assert.match(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 5, 1, 1e9]]), D), /Angebote/);
+  assert.match(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 1e14, 1, 1]]), D), /Preis/);
+  assert.equal(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 1e12, 1e9, 1e7]], 5e7), D), null);
 });
 
 test("berlinDay: the calendar day in Berlin, also in summer time", () => {

@@ -374,3 +374,44 @@ test("D1 copy: integers beyond 2^53 are read as numbers, not a crash", async () 
   assert.equal((await res.json()).houses[0].listings, 1e17);
   db.close();
 });
+
+test("retention: exactly at the edge, and a clock running 400 days ahead deletes nothing recent", async (t) => {
+  const db = new D1(join(DIR, "kante.db"));
+  await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
+  const env = { AH_TOKEN: TOKEN, DB: db, KEEP_DAILY_DAYS: "7" };
+  const now = Math.floor(Date.now() / 1000);
+  const today = berlinDay(now);
+  const send = async (at, item = 1) => {
+    const res = await worker.fetch(new Request("https://x.test/api/upload", { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ v: 1, house: "Region-PvE - Horde", kind: "Horde", at, listings: 1, items: [[item, null, null, 10, 1, 1]] }) }), env);
+    assert.equal(res.status, 200, await res.clone().text());
+    return (await res.json()).written;
+  };
+  const days = async () => (await db.prepare("SELECT day FROM daily ORDER BY day").all()).results.map((r) => r.day);
+  // Zeilen genau an der Grenze direkt anlegen: today - 8 geht, today - 7 bleibt.
+  await db.exec("INSERT INTO houses (id, key, kind) VALUES (1, 'Region-PvE - Horde', 'Horde')");
+  for (const d of [today - 9, today - 8, today - 7, today - 6]) {
+    await db.prepare("INSERT INTO daily VALUES (?1, 1, ?2, 1, 1, 1, 1, 1)").bind(100 + d - today, d).run();
+  }
+  assert.equal((await send(now - 60)).removedDays, 2);
+  assert.deepEqual((await days()).filter((d) => d < today), [today - 7, today - 6], "kept from today - 7 on");
+
+  // Die Uhr geht 400 Tage vor: ein Upload mit echter Zeit löscht trotzdem nichts Neues.
+  await db.exec("DELETE FROM meta");
+  const real = Date.now;
+  t.mock.method(Date, "now", () => real() + 400 * 86400 * 1000);
+  await send(now - 30, 2);
+  // „Heute“ ist dann höchstens der Tag des Scans + 1 (ein Scan von 23:59 darf nach Mitternacht kommen):
+  // es fällt höchstens ein Tag mehr weg, nicht 400.
+  assert.deepEqual((await days()).filter((d) => d < today), [today - 6], "nothing recent deleted");
+  const marker = await db.prepare("SELECT value FROM meta WHERE key = 'daily_cleaned'").first("value");
+  assert.ok(marker <= berlinDay(now) + 1, `marker ${marker} not in the far future`);
+  t.mock.restoreAll();
+
+  // Ein Merkzettel weit in der Zukunft (von so einer Uhr) gilt nicht: es wird wieder aufgeräumt.
+  await db.prepare("UPDATE meta SET value = ?1 WHERE key = 'daily_cleaned'").bind(today + 50).run();
+  await db.prepare("INSERT INTO daily VALUES (999, 1, ?1, 1, 1, 1, 1, 1)").bind(today - 30).run();
+  assert.equal((await send(now - 20, 3)).removedDays, 1);
+  assert.equal(await db.prepare("SELECT value FROM meta WHERE key = 'daily_cleaned'").first("value"), today);
+  db.close();
+});
