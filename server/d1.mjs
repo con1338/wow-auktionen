@@ -6,6 +6,14 @@
 
 import { DatabaseSync } from "node:sqlite";
 
+// Ganze Zahlen über 2^53 kann node:sqlite nicht als number lesen (ERR_OUT_OF_RANGE). D1 liefert sie als
+// (gerundete) Zahl; so auch hier: als BigInt lesen und in number umwandeln.
+const readValue = (v) => (typeof v === "bigint" ? Number(v) : v);
+const readRow = (row) => {
+  const out = {};
+  for (const k in row) out[k] = readValue(row[k]);
+  return out;
+};
 const bindValue = (v) => (typeof v === "number" && Number.isSafeInteger(v) ? BigInt(v) : v === undefined ? null : v);
 
 class Statement {
@@ -24,7 +32,7 @@ class Statement {
     const st = this.d1.statement(this.sql);
     const params = this.params.map(bindValue);
     if (st.columns().length) {
-      return { success: true, results: st.all(...params).map((row) => ({ ...row })), meta: { changes: 0 } };
+      return { success: true, results: st.all(...params).map(readRow), meta: { changes: 0 } };
     }
     const r = st.run(...params);
     return { success: true, results: [], meta: { changes: Number(r.changes), last_row_id: Number(r.lastInsertRowid) } };
@@ -57,6 +65,7 @@ export class D1 {
     let st = this.cache.get(sql);
     if (!st) {
       st = this.db.prepare(sql);
+      st.setReadBigInts(true);
       if (this.cache.size > 200) this.cache.clear();
       this.cache.set(sql, st);
     }

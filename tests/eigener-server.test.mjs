@@ -276,3 +276,101 @@ test("d1-import: the command line takes the file with or without --db (before or
   const { parseArgs, DEFAULT_DB } = await import("../scripts/d1-import.mjs");
   assert.deepEqual(parseArgs(["d1.sql"], {}), { file: "d1.sql", db: DEFAULT_DB });
 });
+
+// ---------------------------------------------------------------------------
+// Zweite Prüfrunde: Speicher, Fehler, Pfade, Host, Zeitlimits, große Zahlen
+// ---------------------------------------------------------------------------
+test("upload without token: 401 at once, the body is never read; login has a small limit", async () => {
+  const { connect } = await import("node:net");
+  // Eigene Datenbank: der Worker legt die Tabellen nur einmal je Prozess an.
+  const streamDb = new D1(join(DIR, "stream.db"));
+  await streamDb.batch(SCHEMA.map((sql) => streamDb.prepare(sql)));
+  const big = buildServer({ db: streamDb, workerEnv: { AH_TOKEN: TOKEN } });
+  await new Promise((r) => big.listen(0, "127.0.0.1", r));
+  try {
+    // 7 MB angekündigt, aber nur 1 KB geschickt: Wer den Körper erst sammelt, wartet hier ewig.
+    const answer = await new Promise((resolve, reject) => {
+      const s = connect(big.address().port, "127.0.0.1", () => {
+        s.write(`POST /api/upload HTTP/1.1\r\nHost: x\r\nContent-Length: ${7 * 1024 * 1024}\r\n\r\n` + "x".repeat(1024));
+      });
+      let text = "";
+      s.on("data", (d) => { text += d; });
+      s.on("close", () => resolve(text));
+      s.on("error", reject);
+      setTimeout(() => { s.destroy(); reject(new Error("keine Antwort, der Server wartet auf den Körper")); }, 3000);
+    });
+    assert.match(answer, /^HTTP\/1\.1 401/);
+    assert.match(answer, /connection: close/i);
+    // Mit Token geht ein Upload weiter normal durch (der Worker liest den Strom).
+    const ok = await fetch(`http://127.0.0.1:${big.address().port}/api/upload`, { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ v: 1, house: "Region-PvE - Horde", kind: "Horde", at: 1796910000, listings: 1, items: [[2589, "x", 1, 5, 1, 1]] }) });
+    assert.equal(ok.status, 200, await ok.text());
+    // Die Anmeldung nimmt höchstens 16 KB.
+    const login = await fetch(`http://127.0.0.1:${big.address().port}/api/login`, { method: "POST", body: JSON.stringify({ token: "x".repeat(20000) }) });
+    assert.equal(login.status, 413);
+  } finally {
+    big.closeAllConnections();
+    await new Promise((r) => big.close(r));
+  }
+});
+
+test("static: a file that fails while reading does not stop the server", async () => {
+  const { mkdirSync, writeFileSync, symlinkSync, copyFileSync } = await import("node:fs");
+  const pub = join(DIR, "pub-kaputt");
+  mkdirSync(pub, { recursive: true });
+  copyFileSync(join(ROOT, "public", "index.html"), join(pub, "index.html"));
+  writeFileSync(join(pub, "_headers"), "/*\n  X-Test: ja\n");
+  // /proc/self/mem lässt sich öffnen, aber nicht ab Anfang lesen (EIO): ein Lesefehler mitten im Ausliefern.
+  symlinkSync("/proc/self/mem", join(pub, "kaputt.txt"));
+  const s = buildServer({ db: join(DIR, "kaputt.db"), publicDir: pub, workerEnv: { AH_TOKEN: TOKEN } });
+  await new Promise((r) => s.listen(0, "127.0.0.1", r));
+  const errors = [];
+  const orig = console.error;
+  console.error = (...a) => errors.push(a.join(" "));
+  try {
+    const url = `http://127.0.0.1:${s.address().port}`;
+    await fetch(url + "/kaputt.txt").then((r) => r.text()).catch(() => null);
+    const after = await fetch(url + "/");
+    assert.equal(after.status, 200, "still serving");
+    assert.equal(after.headers.get("x-test"), "ja");
+    assert.ok(errors.some((e) => /kaputt\.txt/.test(e)), errors.join("\n"));
+  } finally {
+    console.error = orig;
+    s.closeAllConnections();
+    await new Promise((r) => s.close(r));
+  }
+});
+
+test("static: deep and encoded ../ never leave public/", async () => {
+  const index = readFileSync(join(ROOT, "public", "index.html"), "utf8");
+  const deep = (part) => "/" + part.repeat(12) + "etc/passwd";
+  for (const path of [deep("../"), deep("%2e%2e/"), deep("%2e%2e%2f"), deep("..%2f"), deep("%2E%2E%2F"), deep(".%2e/"), deep("..%5c"),
+    deep("%252e%252e%252f"), "/public/" + "../".repeat(12) + "etc/passwd", "/" + "..%2f".repeat(12) + "proc/self/environ"]) {
+    const r = await raw(path);
+    assert.equal(r.status, 200, path);
+    assert.equal(r.text, index, path);
+    assert.doesNotMatch(r.text, /root:|AH_TOKEN/, path);
+  }
+});
+
+test("host header: odd values do not break the API; time limits are set", async () => {
+  for (const host of ["bad host<>", "a/b?c", "", "x".repeat(300)]) {
+    const r = await raw("/api/status", { headers: { Host: host } });
+    assert.equal(r.status, 401, JSON.stringify(host));
+  }
+  assert.ok(server.headersTimeout > 0 && server.headersTimeout <= 30_000, String(server.headersTimeout));
+  assert.ok(server.requestTimeout > 0 && server.requestTimeout <= 120_000, String(server.requestTimeout));
+});
+
+test("D1 copy: integers beyond 2^53 are read as numbers, not a crash", async () => {
+  const path = join(DIR, "gross.db");
+  const db = new D1(path);
+  await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
+  await db.exec("INSERT INTO houses (id, key, kind) VALUES (1, 'Region-PvE - Horde', 'Horde')");
+  await db.exec("INSERT INTO scans (house, at, listings, items, data) VALUES (1, 1796910000, 100000000000000000, 1, '{}')");
+  assert.equal(await db.prepare("SELECT listings FROM scans").first("listings"), 1e17);
+  const res = await worker.fetch(new Request("https://x.test/api/status", { headers: { Authorization: `Bearer ${TOKEN}` } }), { AH_TOKEN: TOKEN, DB: db });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).houses[0].listings, 1e17);
+  db.close();
+});

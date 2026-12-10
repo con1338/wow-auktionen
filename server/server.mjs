@@ -12,6 +12,7 @@
 //   MAX_BODY_MB                    größte Anfrage, Standard 8 (der Worker selbst nimmt Scans bis 5 MB)
 
 import { createServer } from "node:http";
+import { Readable } from "node:stream";
 import { readFileSync, statSync, createReadStream, mkdirSync } from "node:fs";
 import { join, resolve, extname, dirname, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -19,6 +20,7 @@ import worker from "../src/worker.js";
 import { D1 } from "./d1.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const LOGIN_MAX_BODY = 16 * 1024;
 
 const TYPES = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -103,46 +105,69 @@ export function buildServer({ db, publicDir = join(ROOT, "public"), workerEnv = 
     if (req.headers["if-none-match"] === etag) return send(res, 304, headers, "");
     res.writeHead(200, { ...headers, "Content-Length": st.size });
     if (req.method === "HEAD") return res.end();
-    createReadStream(file).pipe(res);
+    // Fehler beim Lesen (keine Rechte, Datei mitten im git pull verschwunden) dürfen den Server nicht beenden.
+    const stream = createReadStream(file);
+    stream.on("error", (err) => {
+      console.error(`Datei ${file}: ${err.message}`);
+      if (!res.headersSent) send(res, 500, base, "Fehler beim Lesen");
+      else res.destroy();
+    });
+    stream.pipe(res);
   }
+
+  // Kleine Grenze für die Anmeldung (ein Token), die große nur für Uploads.
+  const limitFor = (path) => (path === "/api/login" ? Math.min(LOGIN_MAX_BODY, maxBody) : maxBody);
+  const tooBig = (res, base) => send(res, 413, { ...base, "Content-Type": "application/json; charset=utf-8", Connection: "close" },
+    JSON.stringify({ error: "Anfrage zu groß" }));
 
   async function serveApi(req, res, path) {
     const base = headersFor(rules, path);
-    const chunks = [];
-    let size = 0;
+    const limit = limitFor(path);
+    let body, size = 0, over = false, ended = false;
     if (req.method !== "GET" && req.method !== "HEAD") {
-      const declared = Number(req.headers["content-length"] || 0);
-      if (declared > maxBody) {
-        send(res, 413, { ...base, "Content-Type": "application/json; charset=utf-8", Connection: "close" }, JSON.stringify({ error: "Anfrage zu groß" }));
+      if (Number(req.headers["content-length"] || 0) > limit) {
+        tooBig(res, base);
         req.destroy();
         return;
       }
-      for await (const chunk of req) {
-        size += chunk.length;
-        if (size > maxBody) {
-          send(res, 413, { ...base, "Content-Type": "application/json; charset=utf-8", Connection: "close" }, JSON.stringify({ error: "Anfrage zu groß" }));
-          req.destroy();
-          return;
-        }
-        chunks.push(chunk);
-      }
+      // Den Körper als Strom an den Worker geben, nicht vorab sammeln: Der Worker prüft erst den Token und liest
+      // ihn nur, wenn er ihn braucht. Ohne Token bleibt so nichts im Speicher; zu groß bricht der Strom ab.
+      body = Readable.toWeb(req).pipeThrough(new TransformStream({
+        transform(chunk, ctl) {
+          size += chunk.byteLength;
+          if (size > limit) {
+            over = true;
+            ctl.error(new Error("Anfrage zu groß"));
+            return;
+          }
+          ctl.enqueue(chunk);
+        },
+        flush() { ended = true; },
+      }));
     }
     // Wie bei Cloudflare: https nur, wenn der Proxy davor es sagt und wir ihm trauen. Daran hängt das Secure-Cookie.
     const proto = trustProxy && String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() === "https" ? "https" : "http";
     const host = /^[A-Za-z0-9.\-:[\]]{1,255}$/.test(req.headers.host || "") ? req.headers.host : "localhost";
     const headers = new Headers();
     for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers.set(k, v);
-    const request = new Request(`${proto}://${host}${req.url}`, {
-      method: req.method, headers, body: chunks.length ? Buffer.concat(chunks) : undefined,
-    });
+    const request = new Request(`${proto}://${host}${req.url}`, { method: req.method, headers, body, duplex: body ? "half" : undefined });
     const response = await worker.fetch(request, env);
+    if (over) {
+      tooBig(res, base);
+      req.destroy();
+      return;
+    }
     const out = { ...base };
     for (const [k, v] of response.headers) if (k !== "set-cookie") out[k] = v;
     const cookies = response.headers.getSetCookie();
     if (cookies.length) out["Set-Cookie"] = cookies;
-    const body = Buffer.from(await response.arrayBuffer());
-    res.writeHead(response.status, { ...out, "Content-Length": body.length });
-    res.end(req.method === "HEAD" ? undefined : body);
+    const data = Buffer.from(await response.arrayBuffer());
+    // Hat der Worker den Körper nicht gelesen (z. B. 401 ohne Token), die Verbindung schließen statt den Rest zu lesen.
+    const unread = body && !ended;
+    if (unread) out.Connection = "close";
+    res.writeHead(response.status, { ...out, "Content-Length": data.length });
+    res.end(req.method === "HEAD" ? undefined : data);
+    if (unread) res.on("finish", () => req.destroy());
   }
 
   const server = createServer(async (req, res) => {
