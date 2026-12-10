@@ -2,9 +2,10 @@
 # Sind Skripte gesperrt, so aufrufen (erlaubt sie nur für diesen Aufruf):
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Url ...
 #
-#   .\einrichten.ps1 -Url https://wow-auktionen.<name>.workers.dev
+#   .\einrichten.ps1 -Url https://auktionen.example.org
 #       legt config.json an (mit einem neuen, zufälligen Token) oder setzt darin die Adresse,
-#       und kopiert den Token in die Zwischenablage: Den trägst du bei Cloudflare als Secret AH_TOKEN ein.
+#       und kopiert den Token in die Zwischenablage: Den trägst du auf dem Server als AH_TOKEN ein
+#       (/etc/wow-auktionen.env).
 #   .\einrichten.ps1 -Autostart
 #       Aufgabe „WoW Auktionen Uploader“ in der Aufgabenplanung: startet den Uploader bei jeder Anmeldung
 #       unsichtbar im Hintergrund, und startet ihn gleich jetzt.
@@ -85,11 +86,11 @@ if ($changed -or -not (Test-Path $Konfig)) {
   Write-Host "config.json gespeichert: $Konfig"
 }
 if (-not (Test-Path $config.wow)) { Write-Warning "WoW-Ordner nicht gefunden: $($config.wow) (mit -Wow angeben)." }
-if (-not $config.url) { Write-Warning "Noch keine Adresse: .\einrichten.ps1 -Url https://wow-auktionen.<name>.workers.dev" }
+if (-not $config.url) { Write-Warning "Noch keine Adresse: .\einrichten.ps1 -Url https://auktionen.example.org" }
 if ($newToken) {
   try { Set-Clipboard -Value $config.token; $clip = " (in der Zwischenablage)" } catch { $clip = "" }
   Write-Host ""
-  Write-Host "Neuer Token$clip. Trage ihn als AH_TOKEN ein (eigener Server: /etc/wow-auktionen.env; Cloudflare: Secret des Workers):"
+  Write-Host "Neuer Token$clip. Trage ihn auf dem Server als AH_TOKEN ein (/etc/wow-auktionen.env):"
   Write-Host "  $($config.token)"
   Write-Host "Mit demselben Token meldest du dich auf der Seite an."
 }

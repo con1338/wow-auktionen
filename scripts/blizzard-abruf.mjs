@@ -3,9 +3,8 @@
 // das conUI exportiert und /api/upload annimmt (siehe docs/blizzard-api.md).
 //
 //   node scripts/blizzard-abruf.mjs --out <ordner>            je Haus eine JSON-Datei + Zusammenfassung
-//   node scripts/blizzard-abruf.mjs --upload <worker-url>     jedes Haus an <worker-url>/api/upload (AH_TOKEN)
-//     Ziel ist der eigene Server (docs/eigener-server.md), dort stündlich per systemd-Timer. Nicht stündlich
-//     an die Cloudflare-Seite: Dort sprengen stündliche API-Scans die D1-Schreibgrenze des Free-Plans.
+//   node scripts/blizzard-abruf.mjs --upload <server-url>     jedes Haus an <server-url>/api/upload (AH_TOKEN)
+//     Auf dem Server stündlich per systemd-Timer (docs/eigener-server.md).
 //   weitere Schalter: --region eu  --regelsatz PvE  --haeuser 111:Alliance,114:Horde,117:Neutral
 //
 // Zugang aus der Umgebung: BLIZZARD_CLIENT_ID und BLIZZARD_CLIENT_SECRET (Client-Credentials-Flow).
@@ -45,7 +44,7 @@ export const MAX_STAND_ABSTAND = 600;
 export const hausSchluessel = (regelsatz, kind) => `Region-${regelsatz} - ${kind}`;
 
 // Rechnet die Antworten von /auctions/{haus} und /auctions/{haus}/commodities in einen Scan im Format v1 um,
-// mit "src": "api", damit der Worker API- und Spiel-Scans unterscheiden kann (conUI schreibt kein src).
+// mit "src": "api", damit der Server API- und Spiel-Scans unterscheiden kann (conUI schreibt kein src).
 // auctions und commodities sind die Arrays "auctions" der beiden Antworten (fehlen sie, sind sie leer).
 // Wie bei conUI zählt jeder Verkäufer; reine Gebots-Auktionen (ohne buyout) und Haustiere im Käfig bleiben
 // draußen. Pro Item-ID: niedrigster Stückpreis Sofortkauf, Stück (Summe quantity), Angebote (Anzahl Auktionen).
@@ -194,7 +193,7 @@ export async function holeHaus(token, { region, regelsatz, ruleset, hausId, kind
   return { scan, hausId, bytes: gegenstaende.bytes + waren.bytes, ms: Date.now() - start, lastModified: !!stand.length };
 }
 
-// Schickt einen Scan an den Worker. Gibt die Antwort des Workers zurück; wirft bei HTTP-Fehlern.
+// Schickt einen Scan an den Server. Gibt dessen Antwort zurück; wirft bei HTTP-Fehlern.
 export async function hochladen(workerUrl, ahToken, scan) {
   const res = await fetch(new URL("/api/upload", workerUrl), {
     method: "POST",
@@ -249,15 +248,14 @@ function argumente(argv) {
   return opt;
 }
 
-const HILFE = `Aufruf: node scripts/blizzard-abruf.mjs [--out <ordner>] [--upload <worker-url>]
+const HILFE = `Aufruf: node scripts/blizzard-abruf.mjs [--out <ordner>] [--upload <server-url>]
          [--region eu|us] [--regelsatz ${Object.keys(REGELSAETZE).join("|")}] [--haeuser 111:Alliance,...]
          [--ohne-namen] [--namen-max 300] [--namen-cache <datei>]
        node scripts/blizzard-abruf.mjs --upload <url> --nur-namen     erste volle Befüllung der Namen
 Umgebung: BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET; für --upload AH_TOKEN; NAMEN_CACHE (Negativ-Cache).
 Mit --upload holt es nach den Scans fehlende Gegenstandsnamen (höchstens --namen-max IDs, 2 Minuten);
 ein Fehler dabei ändert nichts an den Scans.
---upload ist für den eigenen Server gedacht (docs/eigener-server.md). Nicht stündlich an die
-Cloudflare-Seite: Dort sprengen stündliche API-Scans die D1-Schreibgrenze des Free-Plans.`;
+Auf dem Server läuft es stündlich per systemd-Timer (docs/eigener-server.md).`;
 
 export async function main(argv = process.argv.slice(2)) {
   const opt = argumente(argv);
@@ -270,7 +268,7 @@ export async function main(argv = process.argv.slice(2)) {
     let url = null;
     try { url = new URL(opt.upload); } catch { /* unten gemeldet */ }
     if (!url || !["https:", "http:"].includes(url.protocol)) {
-      throw new Error(`--upload: "${opt.upload}" ist keine Adresse mit https:// (z. B. https://wow-auktionen.<subdomain>.workers.dev)`);
+      throw new Error(`--upload: "${opt.upload}" ist keine Adresse mit https:// (z. B. http://127.0.0.1:8787 oder https://auktionen.example.org)`);
     }
   }
   const ahToken = process.env.AH_TOKEN;

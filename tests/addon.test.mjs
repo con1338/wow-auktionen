@@ -210,7 +210,7 @@ test("renderAddonLua: the file follows the contract (head, end, houses, lines, c
 // ---------------------------------------------------------------------------
 test("GET /api/addon-data: full and read access (bearer and cookie), 401 without; ETag in the head and for 304; new scans only", async () => {
   const db = await sampleDb("endpunkt.db");
-  const env = { AH_TOKEN: TOKEN, LESE_TOKENS: `Freund:${FRIEND}`, DB: db, ADDON_DATA: "1" };
+  const env = { AH_TOKEN: TOKEN, LESE_TOKENS: `Freund:${FRIEND}`, DB: db };
   const get = (headers = {}) => worker.fetch(new Request("https://x.test/api/addon-data", { headers }), env);
   assert.equal((await get()).status, 401);
   const full = await get({ Authorization: `Bearer ${TOKEN}` });
@@ -242,19 +242,10 @@ test("GET /api/addon-data: full and read access (bearer and cookie), 401 without
 
 test("GET /api/addon-data on an empty database: a valid file without houses", async () => {
   const db = await freshDb("leer.db");
-  const res = await worker.fetch(new Request("https://x.test/api/addon-data", { headers: { Authorization: `Bearer ${TOKEN}` } }), { AH_TOKEN: TOKEN, DB: db, ADDON_DATA: "1" });
+  const res = await worker.fetch(new Request("https://x.test/api/addon-data", { headers: { Authorization: `Bearer ${TOKEN}` } }), { AH_TOKEN: TOKEN, DB: db });
   assert.equal(res.status, 200);
   assert.deepEqual(checkContract(await res.text()).houses, []);
   db.close();
-});
-
-test("GET /api/addon-data is off without ADDON_DATA=1 (Cloudflare): 501 with a text, before any database read", async () => {
-  const db = { prepare() { throw new Error("no database read"); }, batch() { throw new Error("no database read"); } };
-  for (const ADDON_DATA of [undefined, "0", "ja"]) {
-    const res = await worker.fetch(new Request("https://x.test/api/addon-data", { headers: { Authorization: `Bearer ${TOKEN}` } }), { AH_TOKEN: TOKEN, DB: db, ADDON_DATA });
-    assert.equal(res.status, 501, String(ADDON_DATA));
-    assert.match((await res.json()).error, /nicht/);
-  }
 });
 
 test("buildAddonData: a house whose key does not fit ADDON_KEY is left out, the others stay", async () => {

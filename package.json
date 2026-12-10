@@ -2,13 +2,12 @@
   "name": "wow-auktionen",
   "private": true,
   "type": "module",
-  "description": "Private Auktionshaus-Seite aus den eigenen conUI-Vollscans (Cloudflare Worker + D1).",
+  "description": "Private Auktionshaus-Seite aus den eigenen conUI-Vollscans und Blizzards API (Node-Server mit SQLite).",
   "scripts": {
-    "dev": "wrangler dev",
-    "test": "node --test \"tests/*.test.mjs\"",
-    "deploy": "wrangler deploy"
+    "dev": "node --env-file-if-exists=.dev.vars server/server.mjs",
+    "test": "node --test \"tests/*.test.mjs\""
   },
-  "devDependencies": {
-    "wrangler": "4.172.1"
+  "engines": {
+    "node": ">=22.13"
   }
 }

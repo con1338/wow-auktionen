@@ -159,13 +159,13 @@ function Invoke-Datei($config, [string]$path, [ref]$sent) {
       if ($_.Exception.Response) { try { $code = [int]$_.Exception.Response.StatusCode } catch { } }
       $fehler = Get-Fehlertext $_
       if ($code -eq 403 -and $fehler -match 'Lesezugang') {
-        # Die Seite sagt: Lese-Token (Freunde), der darf nichts hochladen. Nicht jede Minute neu versuchen.
+        # Der Server sagt: Lese-Token (Freunde), der darf nichts hochladen. Nicht jede Minute neu versuchen.
         Write-Protokoll ("{0}: Der Token ist ein Lesezugang und darf keine Scans hochladen; nur die Marktdaten werden geholt." -f $scan.Art)
         $sent.Value = @($sent.Value) + $id
         Save-Zustand $sent.Value
       } elseif ($code -eq 403) {
         # Ein anderes 403 (z. B. Cloudflare Access oder eine Firewall vor der Seite): der Scan bleibt offen.
-        Write-Protokoll ("{0}: Die Seite verweigert den Upload (403, nicht vom Worker; Cloudflare Access oder Firewall?), neuer Versuch in 60 s: {1}" -f $scan.Art, $fehler)
+        Write-Protokoll ("{0}: Die Seite verweigert den Upload (403, nicht von der App; Cloudflare Access oder Firewall?), neuer Versuch in 60 s: {1}" -f $scan.Art, $fehler)
         $ok = $false
       } elseif ($code -eq 400 -or $code -eq 413) {
         # Die Seite lehnt diesen Scan ab; ein neuer Versuch ändert daran nichts. Einmal melden, dann erledigt.
@@ -213,7 +213,7 @@ $MarktPlatzhalter = 'placeholder'
 $MarktTakt = 10          # Minuten zwischen zwei Abfragen (mit ETag; ändert sich nichts, kommt nur „unverändert“)
 $MarktPauseNetz = 10     # Minuten nach einem Netzfehler (Server nicht erreichbar)
 $MarktPauseFehler = 60   # Minuten nach einer Fehlerantwort (4xx/5xx) oder einer verworfenen Datei
-$MarktPauseAus = 360     # Minuten, wenn der Server keine Marktdaten anbietet (404/501, z. B. bei Cloudflare)
+$MarktPauseAus = 360     # Minuten, wenn der Server keine Marktdaten anbietet (404/501)
 $MarktPauseSchreiben = 15
 
 # Die ganze Datei als ein Muster, streng nach dem Vertrag. Data.lua ist Lua-Code, den das Spiel beim Login ausführt;
@@ -367,7 +367,7 @@ function Update-Marktdaten($config) {
   }
   if ($r.Status -eq 304) { $script:MarktLetzteMeldung = ""; return @{ Ok = $true; Minuten = $MarktTakt } }
   if ($r.Status -eq 404 -or $r.Status -eq 501) {
-    Write-MarktMeldung ("Marktdaten: auf diesem Server nicht verfügbar (HTTP {0}; bei Cloudflare aus, siehe docs/eigener-server.md); neuer Versuch in {1} Std." -f $r.Status, ($MarktPauseAus / 60))
+    Write-MarktMeldung ("Marktdaten: auf diesem Server nicht verfügbar (HTTP {0}; Adresse in config.json prüfen); neuer Versuch in {1} Std." -f $r.Status, ($MarktPauseAus / 60))
     return @{ Ok = $false; Minuten = $MarktPauseAus }
   }
   if ($r.Status -ne 200) {

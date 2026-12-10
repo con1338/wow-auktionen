@@ -1,9 +1,8 @@
 // Die Daten fürs Addon: EldoUI_MarketData/Data.lua nach dem Vertrag von conUI (Format 1, byte-genau nach
 // „Byte-exact rules“ in docs/wiki/auction-market-data.md im conUI-Repo, Commit f53674b; Beispiel dort
-// tools/marketdata/fixtures/example.lua = tests/fixtures/marketdata-example.lua). Der Server rendert die fertige Datei; der Uploader auf dem PC
-// lädt sie herunter, prüft sie Zeile für Zeile streng gegen diesen Aufbau (sie ist Lua-Code, den das Spiel ausführt)
-// und schreibt sie nur dann. Benutzt von src/worker.js (GET /api/addon-data); dort nur an, wo ADDON_DATA=1 gesetzt
-// ist (der eigene Server setzt es selbst, bei Cloudflare ist es aus, siehe unten „Kosten“).
+// tools/marketdata/fixtures/example.lua = tests/fixtures/marketdata-example.lua). Der Server rendert die fertige
+// Datei; der Uploader auf dem PC lädt sie herunter, prüft sie Zeile für Zeile streng gegen diesen Aufbau (sie ist
+// Lua-Code, den das Spiel ausführt) und schreibt sie nur dann. Benutzt von src/worker.js (GET /api/addon-data).
 //
 // Hausschlüssel: Nur Schlüssel nach ADDON_KEY kommen in die Datei („Region-PvE - Horde“: Buchstaben, Ziffern,
 // Leerzeichen, . _ ' -, dann „ - Fraktion“). Der Uploader nimmt nur solche an, damit in einem Schlüssel nie Lua-Code
@@ -23,9 +22,7 @@
 // im Speicher, bis ein neuer Scan da ist; ein Abruf mit passendem ETag kostet eine kleine Abfrage.
 // Gemessen (3 Häuser × 6.500 Gegenstände, node:sqlite): 14 Tage daily (273.000 Zeilen) 0,2 s und 31 MB Heap, 183 Tage
 // (3,6 Mio. Zeilen) 0,3 s und 31 MB. Ein Index auf daily(day) macht es langsamer (GROUP BY muss dann sortieren), ein
-// abdeckender kaum schneller bei +60 % Dateigröße; darum keiner. Bei D1 zählten aber alle 3,6 Mio. Zeilen als
-// Lesezeilen (Free: 5 Mio. am Tag), und die Rechenzeit liegt weit über den 10 ms des Free-Plans: Darum ist der
-// Endpunkt bei Cloudflare aus (ADDON_DATA, src/worker.js).
+// abdeckender kaum schneller bei +60 % Dateigröße; darum keiner.
 
 export const ADDON_VERSION = 1;
 export const ADDON_DAYS = 14;

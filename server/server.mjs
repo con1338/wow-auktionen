@@ -1,16 +1,15 @@
 #!/usr/bin/env node
-// Die Auktionshaus-Seite auf einem eigenen Server (z. B. ein LXC auf Proxmox), ohne Cloudflare:
-// node:http liefert public/ mit den Headern aus public/_headers aus, /api/* beantwortet derselbe
-// src/worker.js wie bei Cloudflare, mit SQLite (node:sqlite) statt D1. Keine Abhängigkeiten, Node 22.13+.
+// Der Server der Auktionshaus-Seite (z. B. in einem LXC auf Proxmox, davor ein Cloudflare Tunnel): node:http liefert
+// public/ mit den Headern aus public/_headers aus, /api/* beantwortet src/worker.js mit SQLite (node:sqlite,
+// server/d1.mjs). Keine Abhängigkeiten, Node 22.13+.
 //
 // Umgebung (siehe docs/eigener-server.md):
-//   AH_TOKEN, LESE_TOKENS          wie beim Worker
+//   AH_TOKEN, LESE_TOKENS          voller Zugang und Lesezugänge (siehe src/worker.js)
 //   HOST, PORT                     Standard 127.0.0.1 und 8787 (davor z. B. ein Cloudflare Tunnel)
 //   DB_PATH                        Standard /var/lib/wow-auktionen/auktionen.db
 //   KEEP_SCAN_DAYS, KEEP_DAILY_DAYS  Standard 30 und 183
 //   TRUST_PROXY=1                  X-Forwarded-Proto: https gilt (Secure-Cookie); nur hinter einem Proxy setzen
-//   MAX_BODY_MB                    größte Anfrage, Standard 8 (der Worker selbst nimmt Scans bis 5 MB)
-//   ADDON_DATA                     Standard 1: GET /api/addon-data (Data.lua fürs Addon) an; 0 schaltet es aus
+//   MAX_BODY_MB                    größte Anfrage, Standard 8 (src/worker.js selbst nimmt Scans bis 5 MB)
 
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
@@ -29,7 +28,7 @@ const TYPES = {
   ".txt": "text/plain; charset=utf-8", ".webmanifest": "application/manifest+json",
 };
 
-// public/_headers im Format von Cloudflare: eine Zeile mit dem Pfad (/* oder genau), darunter eingerückt "Name: Wert".
+// public/_headers: eine Zeile mit dem Pfad (/* oder genau), darunter eingerückt "Name: Wert".
 export function parseHeaders(text) {
   const rules = [];
   let current = null;
@@ -63,21 +62,20 @@ export function settings(env = process.env) {
     dbPath: env.DB_PATH || "/var/lib/wow-auktionen/auktionen.db",
     trustProxy: env.TRUST_PROXY === "1",
     maxBody: num(env.MAX_BODY_MB, 8) * 1024 * 1024,
-    // Was der Worker aus env liest. KEEP_DAILY_DAYS hat hier einen Standard, bei Cloudflare nicht.
+    // Was src/worker.js aus env liest (Standards dort: 30 und 183 Tage).
     workerEnv: {
       AH_TOKEN: env.AH_TOKEN,
       LESE_TOKENS: env.LESE_TOKENS,
-      KEEP_SCAN_DAYS: env.KEEP_SCAN_DAYS || "30",
-      KEEP_DAILY_DAYS: env.KEEP_DAILY_DAYS || "183",
-      ADDON_DATA: env.ADDON_DATA === "0" ? "0" : "1",
+      KEEP_SCAN_DAYS: env.KEEP_SCAN_DAYS,
+      KEEP_DAILY_DAYS: env.KEEP_DAILY_DAYS,
     },
   };
 }
 
-// Baut den Server. db ist eine D1-Nachbildung (oder ihr Pfad); publicDir der Ordner der Seiten.
+// Baut den Server. db ist die Datenbank-Schicht (server/d1.mjs) oder ihr Pfad; publicDir der Ordner der Seiten.
 export function buildServer({ db, publicDir = join(ROOT, "public"), workerEnv = {}, trustProxy = false, maxBody = 8 * 1024 * 1024 }) {
   const d1 = typeof db === "string" ? new D1(db) : db;
-  const env = { ADDON_DATA: "1", ...workerEnv, DB: d1 };
+  const env = { ...workerEnv, DB: d1 };
   const pub = resolve(publicDir);
   let rules = [];
   try { rules = parseHeaders(readFileSync(join(pub, "_headers"), "utf8")); } catch { /* ohne _headers */ }
@@ -166,7 +164,7 @@ export function buildServer({ db, publicDir = join(ROOT, "public"), workerEnv = 
         flush() { ended = true; },
       }));
     }
-    // Wie bei Cloudflare: https nur, wenn der Proxy davor es sagt und wir ihm trauen. Daran hängt das Secure-Cookie.
+    // https nur, wenn der Proxy davor es sagt und wir ihm trauen. Daran hängt das Secure-Cookie.
     const proto = trustProxy && String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() === "https" ? "https" : "http";
     const host = /^[A-Za-z0-9.\-:[\]]{1,255}$/.test(req.headers.host || "") ? req.headers.host : "localhost";
     const headers = new Headers();

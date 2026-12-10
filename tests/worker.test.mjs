@@ -1,10 +1,8 @@
-// Tests für den Worker: die Prüfung eines Scans, der Berliner Tag, und ein Durchlauf gegen
-// „wrangler dev“ mit einer frischen lokalen D1-Datenbank (Upload, doppelte Scans, Tageszeilen,
+// Tests für die App-Logik (src/worker.js): die Prüfung eines Scans, der Berliner Tag, und ein Durchlauf gegen den
+// Node-Server (server/server.mjs) mit einer frischen SQLite-Datenbank (Upload, doppelte Scans, Tageszeilen,
 // Suche, Gegenstand, Scans, Anmeldung, Aufräumen). Ist PowerShell da (pwsh, auch unter Linux, oder Windows
 // PowerShell), schickt danach der echte Uploader (uploader/ah-uploader.ps1 -Einmal) einen Scan aus einer
 // nachgebauten EldoUI.lua und schreibt die Data.lua; sonst werden diese Tests übersprungen.
-// tests/server.test.mjs lässt dieselben Fälle gegen den eigenen Node-Server (server/server.mjs) laufen
-// (WORKER_RUNTIME=node): derselbe Worker, SQLite statt D1.
 //   npm test
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -18,20 +16,17 @@ import { umrechnen, hochladen } from "../scripts/blizzard-abruf.mjs";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const TMP = join(ROOT, "tests", "tmp");
 const TOKEN = "test-token-0123456789-abcdefghij";
-// Lesezugänge für wrangler dev: zwei gültige, davor ein kaputter Eintrag und einer mit zu kurzem Token.
+// Lesezugänge für den Server: zwei gültige, davor ein kaputter Eintrag und einer mit zu kurzem Token.
 const FRIEND = "freund-token-0123456789-abcdefghij", SECOND = "zweiter-token-0123456789-abcdefghij";
 const READERS = `kaputt,Kurz:zu-kurz,Freund:${FRIEND},Zweiter:${SECOND}`;
-const RUNTIME = process.env.WORKER_RUNTIME === "node" ? "node" : "wrangler";
-const PORT = 8790 + Math.floor(Math.random() * 100);
-let BASE = `http://127.0.0.1:${PORT}`;
+let BASE = "";
 
 // PowerShell für die Uploader-Tests: pwsh (Windows, Linux, macOS) oder Windows PowerShell; null, wenn keins da ist.
 const PWSH = ["pwsh", "powershell.exe"].find((exe) => {
   const r = spawnSync(exe, ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], { stdio: "ignore", timeout: 60000 });
   return !r.error && r.status === 0;
 }) ?? null;
-// Startet ein PowerShell-Skript asynchron: Beim Node-Server (WORKER_RUNTIME=node) läuft der Server in diesem Prozess,
-// spawnSync blockierte ihn.
+// Startet ein PowerShell-Skript asynchron: Der Server läuft in diesem Prozess, spawnSync blockierte ihn.
 function runPwsh(file, args = []) {
   return new Promise((ok, fail) => {
     const p = spawn(PWSH, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file, ...args], { stdio: ["ignore", "pipe", "pipe"] });
@@ -191,49 +186,23 @@ test("without the AH_TOKEN secret the API stays closed", async () => {
 });
 
 // ---------------------------------------------------------------------------
-// Gegen wrangler dev
+// Gegen den Node-Server
 // ---------------------------------------------------------------------------
-let dev, nodeServer;
+let nodeServer;
+const DBDIR = join(TMP, "server-" + process.pid);
 before(async () => {
-  if (RUNTIME === "node") {
-    // Ohne KEEP_DAILY_DAYS wie bei wrangler dev: dieselben Fälle, dieselben Erwartungen.
-    const { buildServer } = await import("../server/server.mjs");
-    const dir = join(TMP, "node-" + process.pid);
-    rmSync(dir, { recursive: true, force: true });
-    mkdirSync(dir, { recursive: true });
-    nodeServer = buildServer({ db: join(dir, "test.db"), workerEnv: { AH_TOKEN: TOKEN, LESE_TOKENS: READERS } });
-    await new Promise((r) => nodeServer.listen(0, "127.0.0.1", r));
-    BASE = `http://127.0.0.1:${nodeServer.address().port}`;
-    return;
-  }
-  rmSync(join(TMP, "state"), { recursive: true, force: true });
-  mkdirSync(TMP, { recursive: true });
-  const bin = join(ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
-  dev = spawn(process.execPath, [bin, "dev", "--port", String(PORT), "--ip", "127.0.0.1", "--persist-to", join(TMP, "state"),
-    "--var", `AH_TOKEN:${TOKEN}`, "--var", `LESE_TOKENS:${READERS}`, "--var", "ADDON_DATA:1", "--log-level", "warn", "--show-interactive-dev-session=false"], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
-  let out = "";
-  dev.stdout.on("data", (d) => { out += d; });
-  dev.stderr.on("data", (d) => { out += d; });
-  const until = Date.now() + 60000;
-  while (Date.now() < until) {
-    try {
-      const res = await fetch(BASE + "/api/status");
-      if (res.status === 401) return;
-    } catch { /* noch nicht bereit */ }
-    await new Promise((r) => setTimeout(r, 300));
-  }
-  throw new Error("wrangler dev startet nicht:\n" + out);
+  const { buildServer } = await import("../server/server.mjs");
+  rmSync(DBDIR, { recursive: true, force: true });
+  mkdirSync(DBDIR, { recursive: true });
+  nodeServer = buildServer({ db: join(DBDIR, "test.db"), workerEnv: { AH_TOKEN: TOKEN, LESE_TOKENS: READERS } });
+  await new Promise((r) => nodeServer.listen(0, "127.0.0.1", r));
+  BASE = `http://127.0.0.1:${nodeServer.address().port}`;
 });
 
 after(async () => {
-  if (nodeServer) {
-    nodeServer.closeAllConnections();
-    await new Promise((r) => nodeServer.close(r));
-    rmSync(join(TMP, "node-" + process.pid), { recursive: true, force: true });
-  }
-  if (!dev) return;
-  if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(dev.pid), "/T", "/F"], { stdio: "ignore" });
-  else dev.kill();
+  nodeServer.closeAllConnections();
+  await new Promise((r) => nodeServer.close(r));
+  rmSync(DBDIR, { recursive: true, force: true });
 });
 
 const auth = { Authorization: `Bearer ${TOKEN}` };
@@ -247,7 +216,7 @@ async function call(path, { method = "GET", body, headers = auth } = {}) {
 }
 const upload = (s) => call("/api/upload", { method: "POST", body: s });
 
-test("dev: closed without the token, wrong token, broken scans", async () => {
+test("server: closed without the token, wrong token, broken scans", async () => {
   assert.equal((await call("/api/status", { headers: {} })).status, 401);
   assert.equal((await call("/api/status", { headers: { Authorization: "Bearer falsch-falsch-falsch-falsch" } })).status, 401);
   assert.equal((await call("/api/upload", { method: "POST", body: "{kaputt", headers: auth })).status, 400);
@@ -260,7 +229,7 @@ test("dev: closed without the token, wrong token, broken scans", async () => {
   assert.match(await page.text(), /Auktionshaus/);
 });
 
-test("dev: scans, days, search, item, both houses", async () => {
+test("server: scans, days, search, item, both houses", async () => {
   const t10 = D + 10 * 3600, t14 = D + 14 * 3600, t18 = D + 18 * 3600, t08 = D + 8 * 3600;
   let r = await upload(snap(N, "Neutral", t10, [[2589, "Leinenstoff", 1, 40, 30, 3], [9999, null, null, 500, 1, 1]], 4));
   assert.equal(r.status, 200, r.text);
@@ -334,7 +303,7 @@ test("dev: scans, days, search, item, both houses", async () => {
   assert.equal((await call(`/api/scan?house=${neutral}&before=${D}`)).status, 404);
 });
 
-test("dev: login in the browser with the token, logout", async () => {
+test("server: login in the browser with the token, logout", async () => {
   const wrong = await call("/api/login", { method: "POST", body: { token: "falsch" }, headers: {} });
   assert.equal(wrong.status, 403);
   const ok = await call("/api/login", { method: "POST", body: { token: TOKEN }, headers: {} });
@@ -349,7 +318,7 @@ test("dev: login in the browser with the token, logout", async () => {
   assert.match(out.headers.get("set-cookie"), /Max-Age=0/);
 });
 
-test("dev: friends with a read token read everything and upload nothing", async () => {
+test("server: friends with a read token read everything and upload nothing", async () => {
   const ok = await call("/api/login", { method: "POST", body: { token: FRIEND }, headers: {} });
   assert.equal(ok.status, 200, ok.text);
   assert.equal(ok.data.access, "read");
@@ -374,7 +343,7 @@ test("dev: friends with a read token read everything and upload nothing", async 
   assert.equal((await call("/api/scan?house=1", { headers: cookie })).status, 200);
 });
 
-test("dev: scans older than 30 days (KEEP_SCAN_DAYS) leave, the days stay", async () => {
+test("server: scans older than 30 days (KEEP_SCAN_DAYS) leave, the days stay", async () => {
   const later = D + 32 * 86400;
   const r = await upload(snap(N, "Neutral", later, [[2589, "Leinenstoff", 1, 70, 3, 1]]));
   assert.ok(r.data.written.removedScans >= 4, JSON.stringify(r.data));
@@ -385,7 +354,7 @@ test("dev: scans older than 30 days (KEEP_SCAN_DAYS) leave, the days stay", asyn
   assert.equal(item.data.days.filter((d) => d[0] === r.data.house).length, 3, "the daily rows stay");
 });
 
-test("dev: a full-size scan (7,000 items) in one upload", async () => {
+test("server: a full-size scan (7,000 items) in one upload", async () => {
   const items = [];
   for (let i = 0; i < 7000; i++) items.push([100000 + i, "Gegenstand mit einem längeren Namen " + i, i % 6, 1000 + i * 7, 1 + (i % 40), 1 + (i % 5)]);
   const at = D + 40 * 86400;
@@ -403,7 +372,7 @@ test("dev: a full-size scan (7,000 items) in one upload", async () => {
   assert.deepEqual([horde.at, horde.present, one.data.days.at(-1)[6]], [at + 900, 1, at]);
 });
 
-test("dev: a scan from the Blizzard API (scripts/blizzard-abruf.mjs) goes in like a game scan", async () => {
+test("server: a scan from the Blizzard API (scripts/blizzard-abruf.mjs) goes in like a game scan", async () => {
   const fixture = JSON.parse(readFileSync(join(ROOT, "tests", "fixtures", "blizzard-117.json"), "utf8"));
   const house = "Region-API - Neutral", at = D + 42 * 86400;
   const scan = umrechnen({ auctions: fixture.auctions, commodities: fixture.commodities, house, kind: "Neutral", at });
@@ -427,7 +396,7 @@ test("dev: a scan from the Blizzard API (scripts/blizzard-abruf.mjs) goes in lik
   assert.equal(back.text, JSON.stringify(marked), "stored byte for byte");
 });
 
-test("dev: names from Blizzard fill only gaps, game names win, nothing is written twice", async () => {
+test("server: names from Blizzard fill only gaps, game names win, nothing is written twice", async () => {
   // Nach dem API-Scan oben hat 1080 keinen Namen, 2589 (Leinenstoff) einen aus einem Spiel-Scan.
   const missing = await call("/api/names?missing=1");
   assert.equal(missing.status, 200);
@@ -456,7 +425,7 @@ test("dev: names from Blizzard fill only gaps, game names win, nothing is writte
   r = await post([[987654, "Gibt es nicht", 1]]);
   assert.equal(r.data.written, 0);
   assert.equal((await call("/api/item/987654")).status, 404);
-  // Dieselben Namen noch einmal: keine Zeile geschrieben (wichtig für die D1-Grenze).
+  // Dieselben Namen noch einmal: keine Zeile geschrieben.
   r = await post([[1080, "Schwarzes Kristallglas", 2], [2589, "Leinenstoff (API)", 3]]);
   assert.equal(r.data.written, 0);
   assert.ok(!(await call("/api/names?missing=1")).data.ids.includes(1080));
@@ -468,7 +437,7 @@ test("dev: names from Blizzard fill only gaps, game names win, nothing is writte
   assert.equal((await call("/api/item/1080")).data.item.name, "Name aus dem Spiel");
 });
 
-test("dev: the addon data (Data.lua) for full and read access, 304 with the ETag", async () => {
+test("server: the addon data (Data.lua) for full and read access, 304 with the ETag", async () => {
   const res = await fetch(BASE + "/api/addon-data", { headers: auth });
   assert.equal(res.status, 200);
   const text = await res.text();
@@ -481,7 +450,7 @@ test("dev: the addon data (Data.lua) for full and read access, 304 with the ETag
   assert.equal((await fetch(BASE + "/api/addon-data")).status, 401);
 });
 
-test("dev: the uploader sends a scan from an EldoUI.lua and writes Data.lua over conUI's placeholder", { skip: !PWSH && "no PowerShell (pwsh or powershell.exe)" }, async () => {
+test("server: the uploader sends a scan from an EldoUI.lua and writes Data.lua over conUI's placeholder", { skip: !PWSH && "no PowerShell (pwsh or powershell.exe)" }, async () => {
   const wow = join(TMP, "wow");
   const saved = join(wow, "WTF", "Account", "TESTKONTO", "SavedVariables");
   mkdirSync(saved, { recursive: true });

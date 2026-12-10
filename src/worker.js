@@ -1,4 +1,6 @@
-// Worker der Auktionshaus-Seite.
+// Die App-Logik der Auktionshaus-Seite: ein fetch-Handler (Request → Response) für /api/*. Er läuft im
+// Node-Server (server/server.mjs), der auch die Seiten aus public/ ausliefert; env.DB ist die Datenbank-Schicht
+// über SQLite (server/d1.mjs). Die Seiten selbst enthalten keine Daten.
 //   POST /api/upload   ein Vollscan von conUI (Authorization: Bearer <AH_TOKEN>), vom Uploader auf dem PC
 //   POST /api/login    Anmeldung im Browser mit demselben Token oder einem Lese-Token, setzt ein Cookie (ein Jahr)
 //   POST /api/logout
@@ -9,28 +11,22 @@
 //   POST /api/names           Namen von Blizzards API {"items": [[ID, Name, Qualität], ...]}, nur mit AH_TOKEN;
 //                             füllt nur Lücken, Namen aus Spiel-Scans gehen vor
 //   GET  /api/addon-data      die fertige Data.lua fürs Addon EldoUI_MarketData, Format 1 nach dem Vertrag von conUI
-//                             (ETag, 304; src/addon.js). Nur mit ADDON_DATA=1 (der eigene Server setzt es); bei
-//                             Cloudflare sonst 501, denn ein Aufbau liest ganz daily (D1-Lesezeilen, CPU-Grenze).
+//                             (ETag, 304; src/addon.js)
 //   GET  /api/item/2589
 //   GET  /api/scan?house=1[&before=<Unix-Zeit>]   der ganze Scan als JSON, wie conUI ihn schrieb
-// Die Seiten selbst (public/) liefert Cloudflare ohne diesen Worker aus; sie enthalten keine Daten.
 //
-// Zugänge: AH_TOKEN darf alles. Das optionale Secret LESE_TOKENS ("Name:Token", getrennt durch Komma oder
+// Zugänge: AH_TOKEN darf alles. Die optionale Variable LESE_TOKENS ("Name:Token", getrennt durch Komma oder
 // Zeilenumbruch) gibt Freunden einen Lesezugang: alle GET-Endpunkte, aber kein Upload. Das Cookie eines
 // Lesezugangs hängt an dessen Token; wer seinen Eintrag aus LESE_TOKENS löscht, ist sofort abgemeldet.
 //
-// D1 (Free: 100.000 geschriebene Zeilen am Tag): pro Scan eine Zeile in scans (der Text, KEEP_SCAN_DAYS lang)
-// und pro Gegenstand, Haus und Tag eine Zeile in daily, die spätere Scans desselben Tages nur ändern,
-// wenn sich etwas geändert hat. Ein Vollscan mit 7.000 Gegenständen schreibt also höchstens ~7.000 Zeilen.
+// Daten: pro Scan eine Zeile in scans (der Text, KEEP_SCAN_DAYS lang) und pro Gegenstand, Haus und Tag eine
+// Zeile in daily, die spätere Scans desselben Tages nur ändern, wenn sich etwas geändert hat. Ein Vollscan mit
+// 7.000 Gegenständen schreibt also höchstens ~7.000 Zeilen.
 //
-// Derselbe Code läuft auch auf einem eigenen Server (server/server.mjs, SQLite statt D1).
 // Aufbewahrung, per Umgebung einstellbar:
 //   KEEP_SCAN_DAYS   rohe Scans, Standard 30 Tage (gezählt ab dem neuesten Scan des Hauses)
-//   KEEP_DAILY_DAYS  Tageszeilen; ohne die Variable bleiben sie für immer (so bei Cloudflare). Gesetzt löscht
-//                    der erste Upload jedes Berliner Tages einmal alles, was älter ist. Der eigene Server
-//                    setzt 183 (6 Monate), wenn nichts anderes angegeben ist. Bei D1 liest das Löschen die
-//                    ganze Tabelle daily (kein Index auf day, der jede Schreibzeile verteuern würde): einmal am
-//                    Tag so viele Lesezeilen, wie daily Zeilen hat (Free-Plan: 5 Mio. am Tag).
+//   KEEP_DAILY_DAYS  Tageszeilen, Standard 183 Tage (6 Monate). Der erste Upload jedes Berliner Tages löscht
+//                    einmal alles, was älter ist (liest dabei einmal ganz daily; kein Index auf day).
 
 import { addonStamp, addonEtag, buildAddonData, renderAddonLua } from "./addon.js";
 
@@ -47,6 +43,7 @@ export const SCHEMA = [
 ];
 
 const KEEP_SCAN_DAYS = 30;
+const KEEP_DAILY_DAYS = 183;
 // Eine Zahl von Tagen aus der Umgebung (ganz, mindestens 1), sonst fallback.
 export function daysOf(value, fallback) {
   const n = typeof value === "number" ? value : typeof value === "string" && /^\s*\d+\s*$/.test(value) ? Number(value) : NaN;
@@ -153,8 +150,8 @@ export function parseReaderTokens(text, fullToken = null) {
 }
 export const readerTokens = (text, fullToken = null) => parseReaderTokens(text, fullToken).list;
 
-// Die Cookie-Werte der Lesezugänge, einmal je Isolate und Inhalt von LESE_TOKENS (und AH_TOKEN) berechnet
-// (10 ms CPU im Free-Plan). Ungültige Einträge meldet dieselbe Berechnung einmal in den Worker-Logs.
+// Die Cookie-Werte der Lesezugänge, einmal je Prozess und Inhalt von LESE_TOKENS (und AH_TOKEN) berechnet
+// (HMAC je Anfrage wäre unnötige Arbeit). Ungültige Einträge meldet dieselbe Berechnung einmal im Log.
 let readerCache = { source: null, list: [] };
 async function readersOf(env) {
   const text = typeof env.LESE_TOKENS === "string" ? env.LESE_TOKENS : "";
@@ -243,11 +240,10 @@ async function upload(request, env) {
   const db = env.DB;
   const day = berlinDay(snap.at);
   const keepScans = daysOf(env.KEEP_SCAN_DAYS, KEEP_SCAN_DAYS);
-  // daily aufräumen: höchstens einmal je Berliner Tag (ein Merkzettel in meta), und nur mit KEEP_DAILY_DAYS.
-  // Bei D1 kostet das einmal am Tag so viele geschriebene Zeilen, wie an einem Tag dazukamen.
+  // daily aufräumen: höchstens einmal je Berliner Tag (ein Merkzettel in meta).
   // „Heute“ höchstens einen Tag nach dem Scan: Geht die Uhr des Servers vor, löscht ein Upload sonst alles.
   // Ein Merkzettel weit in der Zukunft (von so einer Uhr) gilt nicht, sonst würde nie mehr aufgeräumt.
-  const keepDaily = daysOf(env.KEEP_DAILY_DAYS, null);
+  const keepDaily = daysOf(env.KEEP_DAILY_DAYS, KEEP_DAILY_DAYS);
   const clockDay = berlinDay(Math.floor(Date.now() / 1000));
   const today = Math.min(clockDay, day + 1);
   let cleanDaily = [];
@@ -262,7 +258,7 @@ async function upload(request, env) {
     }
   }
   const houseOf = (param) => `(SELECT id FROM houses WHERE key = ${param})`;
-  // Alles in einem Batch, und der ist bei D1 eine Transaktion: schlägt ein Teil fehl, steht auch der Scan
+  // Alles in einem Batch, und der ist eine Transaktion: schlägt ein Teil fehl, steht auch der Scan
   // nicht in scans, und der nächste Versuch des Uploaders schreibt ihn ganz. Kommt ein Scan ein zweites Mal,
   // laufen die Tageszeilen trotzdem durch; sie ändern dann nichts und schreiben keine Zeile.
   const done = await db.batch([
@@ -378,11 +374,7 @@ async function namesUpload(request, env) {
 // Die Data.lua fürs Addon. Gebaut wird nur, wenn ein neuer Scan da ist; sonst kommt sie aus dem Speicher, und ein
 // passendes If-None-Match bekommt 304 ohne Körper. Derselbe ETag steht in der ersten Zeile der Datei.
 const addonCache = new WeakMap();
-export const addonDataOn = (env) => env.ADDON_DATA === "1";
 async function addonData(request, env) {
-  if (!addonDataOn(env)) {
-    return fail(501, "Die Marktdaten fürs Addon gibt es auf diesem Server nicht (nur auf dem eigenen Server, ADDON_DATA=1).");
-  }
   const tag = addonEtag(await addonStamp(env.DB));
   const etag = `"${tag}"`;
   const headers = { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, no-cache", ETag: etag };
@@ -428,7 +420,7 @@ async function scan(env, url) {
 
 async function login(request, env) {
   const token = tokenOf(env);
-  if (!token) return fail(503, "Auf dem Worker fehlt das Secret AH_TOKEN (mindestens 20 Zeichen).");
+  if (!token) return fail(503, "Auf dem Server fehlt AH_TOKEN (mindestens 20 Zeichen).");
   let given = "";
   try {
     given = String((await request.json()).token || "").trim();
@@ -458,7 +450,7 @@ export default {
       if (path === "/api/logout" && request.method === "POST") {
         return json({ ok: true }, 200, { "Set-Cookie": `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
       }
-      if (!tokenOf(env)) return fail(503, "Auf dem Worker fehlt das Secret AH_TOKEN (mindestens 20 Zeichen).");
+      if (!tokenOf(env)) return fail(503, "Auf dem Server fehlt AH_TOKEN (mindestens 20 Zeichen).");
       const who = await access(request, env);
       if (!who) return fail(401, "Bitte anmelden.");
       if (path === "/api/upload" && who !== "full") return fail(403, "Mit einem Lesezugang kann man nichts hochladen.");
@@ -477,7 +469,7 @@ export default {
       return fail(404, "Unbekannter Pfad");
     } catch (err) {
       console.error(err);
-      return fail(500, "Fehler im Worker: " + (err && err.message ? err.message : String(err)));
+      return fail(500, "Fehler im Server: " + (err && err.message ? err.message : String(err)));
     }
   },
 };

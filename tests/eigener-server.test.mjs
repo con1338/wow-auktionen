@@ -1,6 +1,6 @@
-// Tests für den eigenen Server: die D1-Nachbildung (server/d1.mjs), die statischen Dateien mit den Headern
+// Tests für den Server: die Datenbank-Schicht (server/d1.mjs), die statischen Dateien mit den Headern
 // aus public/_headers, die Body-Grenze, TRUST_PROXY und das Aufräumen (KEEP_SCAN_DAYS, KEEP_DAILY_DAYS).
-// Die Worker-Fälle selbst laufen in tests/server.test.mjs gegen diesen Server.
+// Die Fälle der App-Logik selbst laufen in tests/worker.test.mjs gegen diesen Server.
 //   npm test
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -18,12 +18,12 @@ const TOKEN = "test-token-0123456789-abcdefghij";
 const DIR = mkdtempSync(join(tmpdir(), "eigener-server-"));
 after(() => rmSync(DIR, { recursive: true, force: true }));
 
-test("D1 copy: bind, all, first, run, batch as one transaction", async () => {
+test("database layer: bind, all, first, run, batch as one transaction", async () => {
   const db = new D1(join(DIR, "d1.db"));
   await db.exec("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT, c INTEGER)");
   const ins = await db.prepare("INSERT INTO t (a, b, c) VALUES (?1, ?2, ?3)").bind(1, "x", 3000000000).run();
   assert.deepEqual([ins.success, ins.meta.changes, ins.meta.last_row_id], [true, 1, 1]);
-  // Ganze Zahlen wie bei D1 als INTEGER, nicht als REAL.
+  // Ganze Zahlen als INTEGER, nicht als REAL.
   assert.equal(await db.prepare("SELECT typeof(?1) AS t").bind(5).first("t"), "integer");
   assert.equal(await db.prepare("SELECT typeof(?1) AS t").bind(2.5).first("t"), "real");
   const all = await db.prepare("SELECT a, b, c FROM t WHERE a = ?1").bind(1).all();
@@ -47,26 +47,10 @@ test("D1 copy: bind, all, first, run, batch as one transaction", async () => {
 test("settings: defaults for the container, overridable by environment", () => {
   const s = settings({ AH_TOKEN: TOKEN });
   assert.deepEqual([s.host, s.port, s.dbPath, s.trustProxy, s.maxBody], ["127.0.0.1", 8787, "/var/lib/wow-auktionen/auktionen.db", false, 8 * 1024 * 1024]);
-  assert.deepEqual([s.workerEnv.KEEP_SCAN_DAYS, s.workerEnv.KEEP_DAILY_DAYS], ["30", "183"]);
+  assert.deepEqual([s.workerEnv.KEEP_SCAN_DAYS, s.workerEnv.KEEP_DAILY_DAYS], [undefined, undefined], "defaults in src/worker.js");
   const o = settings({ HOST: "0.0.0.0", PORT: "9000", DB_PATH: "/x.db", TRUST_PROXY: "1", MAX_BODY_MB: "2", KEEP_DAILY_DAYS: "30" });
   assert.deepEqual([o.host, o.port, o.dbPath, o.trustProxy, o.maxBody, o.workerEnv.KEEP_DAILY_DAYS], ["0.0.0.0", 9000, "/x.db", true, 2 * 1024 * 1024, "30"]);
   assert.equal(settings({ TRUST_PROXY: "true" }).trustProxy, false, "only exactly 1");
-});
-
-test("addon data: on by default on the own server, ADDON_DATA=0 turns it off", async () => {
-  assert.equal(settings({}).workerEnv.ADDON_DATA, "1");
-  assert.equal(settings({ ADDON_DATA: "0" }).workerEnv.ADDON_DATA, "0");
-  const path = join(DIR, "addon-index.db");
-  for (const [workerEnv, status] of [[{ AH_TOKEN: TOKEN }, 200], [{ AH_TOKEN: TOKEN, ADDON_DATA: "0" }, 501]]) {
-    const s = buildServer({ db: path, workerEnv });
-    await new Promise((ok) => s.listen(0, "127.0.0.1", ok));
-    try {
-      const res = await fetch(`http://127.0.0.1:${s.address().port}/api/addon-data`, { headers: { Authorization: `Bearer ${TOKEN}` } });
-      assert.equal(res.status, status);
-    } finally {
-      await new Promise((ok) => s.close(ok));
-    }
-  }
 });
 
 // ---------------------------------------------------------------------------
@@ -155,7 +139,7 @@ test("TRUST_PROXY: X-Forwarded-Proto https gives the Secure cookie, only when tr
 });
 
 // ---------------------------------------------------------------------------
-// Aufräumen (direkt über worker.fetch mit der Nachbildung)
+// Aufräumen (direkt über worker.fetch mit der Datenbank-Schicht)
 // ---------------------------------------------------------------------------
 test("retention: KEEP_SCAN_DAYS for raw scans, KEEP_DAILY_DAYS once per Berlin day", async () => {
   const db = new D1(join(DIR, "keep.db"));
@@ -171,17 +155,23 @@ test("retention: KEEP_SCAN_DAYS for raw scans, KEEP_DAILY_DAYS once per Berlin d
     return (await res.json()).written;
   };
   const count = async (sql) => (await db.prepare(sql).first("n"));
-  // Ohne KEEP_DAILY_DAYS (Cloudflare-Standard) bleibt alles, Scans 30 Tage.
-  assert.equal((await send(now - 40 * 86400, env())).removedDays, undefined);
+  // Ohne Angaben: Scans 30 Tage, Tageszeilen 183 Tage. „Heute“ ist beim Aufräumen höchstens der Tag des Scans + 1;
+  // vor dem ersten Upload liegen Zeilen 184 und 183 Tage davor: die erste geht, die zweite bleibt.
+  const t40 = Math.min(today, berlinDay(now - 40 * 86400) + 1);
+  await db.prepare("INSERT INTO daily VALUES (777, 1, ?1, 1, 1, 1, 1, 1), (778, 1, ?2, 1, 1, 1, 1, 1)").bind(t40 - 184, t40 - 183).run();
+  assert.equal((await send(now - 40 * 86400, env())).removedDays, 1);
+  assert.equal(await count("SELECT count(*) AS n FROM daily WHERE item IN (777, 778)"), 1);
   await send(now - 10 * 86400, env());
   assert.equal((await send(now - 3600, env())).removedScans, 1, "older than 30 days before the newest");
   assert.equal(await count("SELECT count(*) AS n FROM scans"), 2);
   assert.equal(await count("SELECT count(*) AS n FROM daily"), 3);
   // KEEP_SCAN_DAYS=5: der Scan von vor 10 Tagen geht.
   assert.equal((await send(now - 1800, env({ KEEP_SCAN_DAYS: "5" }))).removedScans, 1);
-  // KEEP_DAILY_DAYS=7: der erste Upload des Tages löscht die Tage vor today - 7, einmal.
+  // KEEP_DAILY_DAYS=7: der erste Upload des Tages löscht die Tage vor today - 7, einmal. (Der Merkzettel von oben
+  // gilt für den Tag vor 39 Tagen; der nächste Upload räumte also ohnehin auf. Hier ausdrücklich frisch.)
+  await db.exec("DELETE FROM meta");
   const first = await send(now - 1200, env({ KEEP_DAILY_DAYS: "7" }));
-  assert.equal(first.removedDays, 2, "the days 40 and 10 days ago");
+  assert.equal(first.removedDays, 2, "the days 40 and 10 days ago (the row 183 days before went with the upload 10 days ago)");
   assert.equal(await count("SELECT min(day) AS n FROM daily"), today - (berlinDay(now - 1200) === today ? 0 : 1));
   assert.equal(await count("SELECT value AS n FROM meta WHERE key = 'daily_cleaned'"), today);
   const second = await send(now - 20 * 86400, env({ KEEP_DAILY_DAYS: "7" }), 2590);
@@ -199,98 +189,6 @@ test("daysOf and long read tokens", () => {
     [30, 7, 9, 9, null, null, 2]);
   const long = "a".repeat(513);
   assert.deepEqual(parseReaderTokens(`Lang:${long},Ok:${"b".repeat(512)}`), { list: [{ name: "Ok", token: "b".repeat(512) }], skipped: { "Token über 512 Zeichen": 1 } });
-});
-
-test("D1 export: scripts/d1-import.mjs plays it into SQLite, the server answers from it", async () => {
-  const { importDump } = await import("../scripts/d1-import.mjs");
-  // Aufbau wie „wrangler d1 export“ (gesehen mit wrangler 4.172.1), gekürzt.
-  const scan = JSON.stringify({ v: 1, house: "Region-PvE - Horde", kind: "Horde", at: 1796910000, listings: 1, items: [[2589, "Leinenstoff", 1, 25, 40, 3]] });
-  const dump = [
-    "PRAGMA defer_foreign_keys=TRUE;",
-    ...SCHEMA.map((sql) => sql.replace("IF NOT EXISTS ", "").replace(/\s+/g, " ") + ";"),
-    `INSERT INTO "houses" ("id","key","kind") VALUES(1,'Region-PvE - Horde','Horde');`,
-    `INSERT INTO "items" ("id","name","quality") VALUES(2589,'Leinenstoff',1);`,
-    `INSERT INTO "items" ("id","name","quality") VALUES(3820,'Würgetang ''groß''',NULL);`,
-    `INSERT INTO "scans" ("id","house","at","listings","items","data") VALUES(1,1,1796910000,1,1,'${scan.replace(/'/g, "''")}');`,
-    `INSERT INTO "daily" ("item","house","day","low","last","units","offers","seen") VALUES(2589,1,20797,25,25,40,3,1796910000);`,
-    // Interne Tabellen von D1, auch über mehrere Zeilen und hinter einem Kommentar: fallen ganz weg.
-    `-- intern\nCREATE TABLE _cf_KV (\n  key TEXT PRIMARY KEY,\n  value BLOB\n);`,
-    `INSERT INTO "_cf_KV" ("key","value") VALUES('x','y');`,
-  ].join("\n");
-  const path = join(DIR, "import.db");
-  const r = await importDump(dump, path);
-  assert.deepEqual(r.counts, { houses: 1, items: 2, scans: 1, daily: 1, meta: 0 });
-  assert.equal(r.integrity, "ok");
-  const { DatabaseSync } = await import("node:sqlite");
-  const raw = new DatabaseSync(path);
-  assert.equal(raw.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name LIKE '_cf_%'").get().n, 0, "no _cf_ table");
-  raw.close();
-  await assert.rejects(importDump(dump, path), /enthält schon Daten/, "never over existing data");
-  const s = buildServer({ db: path, workerEnv: { AH_TOKEN: TOKEN } });
-  await new Promise((ok) => s.listen(0, "127.0.0.1", ok));
-  try {
-    const get = async (p) => (await fetch(`http://127.0.0.1:${s.address().port}${p}`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
-    assert.deepEqual((await get("/api/item/2589")).days, [[1, 20797, 25, 25, 40, 3, 1796910000]]);
-    assert.equal((await get("/api/search?q=groß")).items[0].name, "Würgetang 'groß'");
-    assert.equal((await get("/api/scan?house=1")).items[0][1], "Leinenstoff");
-  } finally {
-    s.closeAllConnections();
-    await new Promise((ok) => s.close(ok));
-  }
-});
-
-test("d1-import: one transaction; a cut-off file or a broken statement leaves the database as it was", async () => {
-  const { importDump } = await import("../scripts/d1-import.mjs");
-  const head = [...SCHEMA.map((sql) => sql.replace("IF NOT EXISTS ", "") + ";"),
-    `INSERT INTO "houses" ("id","key","kind") VALUES(1,'Region-PvE - Horde','Horde');`,
-    `INSERT INTO "daily" ("item","house","day","low","last","units","offers","seen") VALUES(2589,1,20797,25,25,40,3,1796910000);`].join("\n");
-  const count = async (path) => {
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(path);
-    try {
-      const has = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'daily'").get().n;
-      return has ? db.prepare("SELECT count(*) AS n FROM daily").get().n : 0;
-    } finally { db.close(); }
-  };
-  // Mitten in einer Anweisung abgeschnitten (z. B. abgebrochene Übertragung).
-  const cut = join(DIR, "cut.db");
-  await assert.rejects(importDump(head + `\nINSERT INTO "items" ("id","name","quality") VALUES(2589,'Leinen`, cut), /mitten in einer Anweisung/);
-  assert.equal(await count(cut), 0, "nothing from before the cut");
-  // Ein Fehler hinter gültigen Zeilen: auch die davor nicht.
-  const broken = join(DIR, "broken.db");
-  await assert.rejects(importDump(head + `\nINSERT INTO "daily" VALUES(1);`, broken));
-  assert.equal(await count(broken), 0, "all or nothing");
-  // Danach geht dieselbe Datei sauber hinein.
-  assert.equal((await importDump(head, broken)).counts.daily, 1);
-});
-
-test("d1-import: the command line takes the file with or without --db (before or after), DB_PATH as default", async () => {
-  const { spawnSync } = await import("node:child_process");
-  const { writeFileSync } = await import("node:fs");
-  const file = join(DIR, "cli.sql");
-  writeFileSync(file, [...SCHEMA.map((sql) => sql + ";"), `INSERT INTO "houses" ("id","key","kind") VALUES(1,'Region-PvE - Horde','Horde');`].join("\n"));
-  const run = (args, env = {}) => spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", join(ROOT, "scripts", "d1-import.mjs"), ...args],
-    { encoding: "utf8", env: { ...process.env, DB_PATH: "", ...env } });
-  const cases = [
-    [[file], { DB_PATH: join(DIR, "cli-env.db") }, "cli-env.db"],
-    [[file, "--db", join(DIR, "cli-after.db")], {}, "cli-after.db"],
-    [["--db", join(DIR, "cli-before.db"), file], {}, "cli-before.db"],
-  ];
-  for (const [args, env, db] of cases) {
-    const r = run(args, env);
-    assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.match(r.stdout, new RegExp(db.replace(".", "\\.") + ": \\d+ Anweisungen eingespielt"));
-    assert.match(r.stdout, /houses\s+1 Zeilen/);
-    assert.match(r.stdout, /Prüfung: ok/);
-  }
-  assert.equal(run([]).status, 2);
-  assert.equal(run([file, "--db"]).status, 2);
-  assert.equal(run([file, "zweite.sql"]).status, 2);
-  const missing = run([join(DIR, "gibt-es-nicht.sql"), "--db", join(DIR, "x.db")]);
-  assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /gibt es nicht/);
-  const { parseArgs, DEFAULT_DB } = await import("../scripts/d1-import.mjs");
-  assert.deepEqual(parseArgs(["d1.sql"], {}), { file: "d1.sql", db: DEFAULT_DB });
 });
 
 // ---------------------------------------------------------------------------
@@ -380,7 +278,7 @@ test("host header: odd values do not break the API; time limits are set", async 
   assert.ok(server.requestTimeout > 0 && server.requestTimeout <= 120_000, String(server.requestTimeout));
 });
 
-test("D1 copy: integers beyond 2^53 are read as numbers, not a crash", async () => {
+test("database layer: integers beyond 2^53 are read as numbers, not a crash", async () => {
   const path = join(DIR, "gross.db");
   const db = new D1(path);
   await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
@@ -432,56 +330,6 @@ test("retention: exactly at the edge, and a clock running 400 days ahead deletes
   assert.equal((await send(now - 20, 3)).removedDays, 1);
   assert.equal(await db.prepare("SELECT value FROM meta WHERE key = 'daily_cleaned'").first("value"), today);
   db.close();
-});
-
-test("d1-import: after the names from Blizzard, the export merges into items (game names win, NULL keeps)", async () => {
-  const { importDump } = await import("../scripts/d1-import.mjs");
-  const path = join(DIR, "nach-namen.db");
-  const db = new D1(path);
-  await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
-  await db.exec("INSERT INTO items (id, name, quality) VALUES (2589, 'Leinenstoff (API)', 1), (1080, 'Kristallglas', 2)");
-  db.close();
-  const dump = [...SCHEMA.map((sql) => sql.replace("IF NOT EXISTS ", "") + ";"),
-    `INSERT INTO "items" ("id","name","quality") VALUES(2589,'Leinenstoff',1);`,
-    `INSERT INTO "items" ("id","name","quality") VALUES(1080,NULL,NULL);`,
-    `INSERT INTO "items" ("id","name","quality") VALUES(3820,'Würgetang',1);`,
-    `INSERT INTO "houses" ("id","key","kind") VALUES(1,'Region-PvE - Horde','Horde');`,
-    `INSERT INTO "scans" ("id","house","at","listings","items","data") VALUES(1,1,1796910000,1,1,'{}');`,
-    `INSERT INTO "daily" ("item","house","day","low","last","units","offers","seen") VALUES(2589,1,20797,25,25,40,3,1796910000);`].join("\n");
-  const r = await importDump(dump, path);
-  assert.equal(r.counts.items, 3);
-  const { DatabaseSync } = await import("node:sqlite");
-  const raw = new DatabaseSync(path);
-  assert.deepEqual(raw.prepare("SELECT id, name, quality FROM items ORDER BY id").all().map((x) => [x.id, x.name, x.quality]),
-    [[1080, "Kristallglas", 2], [2589, "Leinenstoff", 1], [3820, "Würgetang", 1]]);
-  raw.close();
-});
-
-test("d1-import: a file cut exactly at a line ending is caught (tables missing or empty), nothing is kept", async () => {
-  const { importDump } = await import("../scripts/d1-import.mjs");
-  const lines = [...SCHEMA.map((sql) => sql.replace("IF NOT EXISTS ", "").replace(/\s+/g, " ") + ";"),
-    `INSERT INTO "houses" ("id","key","kind") VALUES(1,'Region-PvE - Horde','Horde');`,
-    `INSERT INTO "items" ("id","name","quality") VALUES(2589,'Leinenstoff',1);`,
-    `INSERT INTO "scans" ("id","house","at","listings","items","data") VALUES(1,1,1796910000,1,1,'{}');`,
-    `INSERT INTO "daily" ("item","house","day","low","last","units","offers","seen") VALUES(2589,1,20797,25,25,40,3,1796910000);`];
-  // Im echten Export folgen auf jedes CREATE TABLE direkt seine Zeilen (houses, items, scans, daily, meta).
-  // Die Fälle unten schneiden nach den Zeilen von items bzw. scans ab.
-  const schema = lines.slice(0, SCHEMA.length);
-  const cases = [
-    [[schema[0], schema[1], lines[SCHEMA.length], lines[SCHEMA.length + 1]], /Tabelle scans fehlt/],
-    [[...schema, lines[SCHEMA.length], lines[SCHEMA.length + 1]], /items hat Zeilen, scans keine/],
-    [[...schema, ...lines.slice(SCHEMA.length, SCHEMA.length + 3)], /scans hat Zeilen, daily keine/],
-  ];
-  for (const [i, [part, why]] of cases.entries()) {
-    const path = join(DIR, `kurz-${i}.db`);
-    await assert.rejects(importDump(part.join("\n") + "\n", path), why);
-    const { DatabaseSync } = await import("node:sqlite");
-    const raw = new DatabaseSync(path);
-    assert.equal(raw.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table'").get().n, 0, "rolled back, not even the tables");
-    raw.close();
-  }
-  const ok = await importDump(lines.join("\n"), join(DIR, "kurz-ok.db"));
-  assert.deepEqual(ok.counts, { houses: 1, items: 1, scans: 1, daily: 1, meta: 0 });
 });
 
 test("body limit: an announced Content-Length over the limit gets 413 before any body arrives", async () => {

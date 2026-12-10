@@ -1,6 +1,6 @@
 // Tests für scripts/blizzard-abruf.mjs: die Umrechnung einer echten (gekürzten) API-Antwort in conUI's
 // Format, die Auswahl der Häuser und ein Durchlauf von main() gegen ein nachgebautes fetch.
-// Der Upload an den Worker wird in worker.test.mjs gegen wrangler dev geprüft.
+// Der Upload an den Server wird in worker.test.mjs geprüft.
 //   npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -231,7 +231,7 @@ test("--upload: a broken address stops before any download", async (t) => {
   const calls = t.mock.method(globalThis, "fetch", async () => { throw new Error("kein Netz im Test"); });
   process.env.AH_TOKEN = "x".repeat(24);
   try {
-    for (const url of ["wow-auktionen.example.workers.dev", "ftp://example.org"]) {
+    for (const url of ["auktionen.example.org", "ftp://example.org"]) {
       await assert.rejects(main(["--upload", url]), /--upload: .*https:\/\//);
     }
   } finally {

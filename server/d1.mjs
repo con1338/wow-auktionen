@@ -1,13 +1,14 @@
-// Eine kleine Nachbildung von Cloudflare D1 über node:sqlite, nur mit dem, was src/worker.js braucht:
+// Die Datenbank-Schicht über node:sqlite, mit genau der Schnittstelle, die src/worker.js nutzt (die Form stammt von
+// Cloudflare D1, wo die Seite früher lief; daher der Name):
 //   db.prepare(sql).bind(...).all() / .first() / .run()
 //   db.batch([...])  alle Anweisungen in einer Transaktion, Ergebnisse mit results und meta.changes
 //   db.exec(sql)
-// Wie bei D1 sind ganze Zahlen INTEGER (node:sqlite bände sie sonst als REAL), und Zeilen sind einfache Objekte.
+// Ganze Zahlen werden als INTEGER gebunden (node:sqlite bände sie sonst als REAL), und Zeilen sind einfache Objekte.
 
 import { DatabaseSync } from "node:sqlite";
 
-// Ganze Zahlen über 2^53 kann node:sqlite nicht als number lesen (ERR_OUT_OF_RANGE). D1 liefert sie als
-// (gerundete) Zahl; so auch hier: als BigInt lesen und in number umwandeln.
+// Ganze Zahlen über 2^53 kann node:sqlite nicht als number lesen (ERR_OUT_OF_RANGE). Darum als BigInt lesen und
+// in eine (gerundete) number umwandeln.
 const readValue = (v) => (typeof v === "bigint" ? Number(v) : v);
 const readRow = (row) => {
   const out = {};
