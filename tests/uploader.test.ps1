@@ -1,9 +1,12 @@
-﻿# Tests für das Lesen der SavedVariables im Uploader (ah-uploader.ps1), ohne Netz.
+﻿# Tests für den Uploader (ah-uploader.ps1), ohne Netz. Läuft mit Windows PowerShell 5.1 und mit pwsh (auch Linux).
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\uploader.test.ps1
+#   pwsh -NoProfile -File tests/uploader.test.ps1
 # Prüft: Lua-Strings wie WoW sie schreibt (\" \\ \n \ddd, Umlaute roh), LF und CRLF, der Block steht
-# zwischen anderen Variablen, mehrere Häuser, kein Block, ein abgeschnittener Block.
+# zwischen anderen Variablen, mehrere Häuser, kein Block, ein abgeschnittener Block; das Protokoll ohne Kontoordner;
+# die Adresse (nur https); die Prüfung der Data.lua (Beispiel und Renderer-Datei angenommen, jede Datei in
+# tests/fixtures/marketdata-bad abgelehnt); atomares Schreiben; Update-Marktdaten mit nachgebautem Abruf.
 $ErrorActionPreference = "Stop"
-. (Join-Path $PSScriptRoot "..\uploader\ah-uploader.ps1")
+. ([System.IO.Path]::Combine($PSScriptRoot, "..", "uploader", "ah-uploader.ps1"))
 
 $script:passed = 0
 $script:failed = 0
@@ -75,6 +78,138 @@ try {
   Check "log: the path stays readable" ($logText -match 'Account\\<Konto>\\SavedVariables' -and $logText -match 'Account\\\*\\SavedVariables') $logText
 } finally {
   Remove-Item $Protokoll -ErrorAction SilentlyContinue
+}
+
+# ---------------------------------------------------------------------------
+# Adresse: nur https, http nur für localhost
+# ---------------------------------------------------------------------------
+foreach ($u in "https://auktionen.example.org", "https://x.test/", "http://127.0.0.1:8787", "http://localhost", "http://localhost:8787/") {
+  Check "address ok: $u" (Test-Adresse $u)
+}
+foreach ($u in "", "http://auktionen.example.org", "http://localhost.evil.org", "http://127.0.0.1.evil.org", "ftp://x", "https://", "auktionen.example.org") {
+  Check "address refused: $u" (-not (Test-Adresse $u))
+}
+
+# ---------------------------------------------------------------------------
+# Data.lua prüfen
+# ---------------------------------------------------------------------------
+$fixtures = [System.IO.Path]::Combine($PSScriptRoot, "fixtures")
+foreach ($name in "marketdata-example.lua", "marketdata-render.lua") {
+  $why = Test-Marktdaten ([System.IO.File]::ReadAllBytes([System.IO.Path]::Combine($fixtures, $name)))
+  Check "market data accepted: $name" ($null -eq $why) $why
+}
+$badDir = [System.IO.Path]::Combine($fixtures, "marketdata-bad")
+$bad = @(Get-ChildItem -LiteralPath $badDir -Filter "*.lua")
+Check "market data: the bad files are there" ($bad.Count -ge 25) $bad.Count
+foreach ($f in $bad) {
+  $why = Test-Marktdaten ([System.IO.File]::ReadAllBytes($f.FullName))
+  Check "market data refused: $($f.Name)" ($null -ne $why)
+}
+Check "market data refused: empty" ($null -ne (Test-Marktdaten ([byte[]]@())))
+Check "etag: from the head" ((Get-MarktEtag "-- EldoUI_MarketData 1 md1-14-7`nx") -eq "md1-14-7")
+Check "etag: not the placeholder" ($null -eq (Get-MarktEtag "-- EldoUI_MarketData 1 placeholder`nx"))
+
+# ---------------------------------------------------------------------------
+# Atomar schreiben und Update-Marktdaten (Abruf nachgebaut)
+# ---------------------------------------------------------------------------
+$tmpRoot = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "ah-uploader-markt-" + [guid]::NewGuid())
+$Protokoll = [System.IO.Path]::Combine($tmpRoot, "uploader.log")
+$ascii = New-Object System.Text.ASCIIEncoding
+$example = [System.IO.File]::ReadAllBytes([System.IO.Path]::Combine($fixtures, "marketdata-example.lua"))
+$render = [System.IO.File]::ReadAllBytes([System.IO.Path]::Combine($fixtures, "marketdata-render.lua"))
+$placeholder = $ascii.GetBytes("-- EldoUI_MarketData 1 placeholder`nEldoUI_MarketData = nil`n-- end`n")
+function Read-Text([string]$path) { return [System.IO.File]::ReadAllText($path) }
+function Log-Count([string]$pattern) {
+  if (-not [System.IO.File]::Exists($Protokoll)) { return 0 }
+  return @([System.IO.File]::ReadAllLines($Protokoll) | Where-Object { $_ -match $pattern }).Count
+}
+
+# Der nachgebaute Abruf: merkt sich den If-None-Match und gibt $script:antwort zurück ("netz" wirft).
+$script:abrufe = New-Object System.Collections.ArrayList
+$script:antwort = $null
+function Get-LetzterAbruf { return $script:abrufe[$script:abrufe.Count - 1] }
+function Get-Marktdaten($config, [string]$etag) {
+  [void]$script:abrufe.Add($etag)
+  if ($script:antwort -eq "netz") { throw "Zeitüberschreitung" }
+  return $script:antwort
+}
+
+try {
+  [void][System.IO.Directory]::CreateDirectory($tmpRoot)
+  # Write-DateiAtomar
+  $file = [System.IO.Path]::Combine($tmpRoot, "Data.lua")
+  Write-DateiAtomar $file $placeholder
+  Check "atomic: first write without a file" ((Read-Text $file) -eq $ascii.GetString($placeholder))
+  Write-DateiAtomar $file $example
+  Check "atomic: replaces the placeholder" ((Read-Text $file) -eq $ascii.GetString($example))
+  Check "atomic: no .neu left" (-not [System.IO.File]::Exists($file + ".neu"))
+  [System.IO.File]::WriteAllText($file + ".neu", "alter Rest von einem Abbruch")
+  Write-DateiAtomar $file $render
+  Check "atomic: replaces an old file despite a leftover .neu" ((Read-Text $file) -eq $ascii.GetString($render))
+  Check "atomic: the leftover .neu is gone" (-not [System.IO.File]::Exists($file + ".neu"))
+  # Ziel ist ein Ordner: Schreiben scheitert, die .neu-Datei wird weggeräumt.
+  $dirTarget = [System.IO.Path]::Combine($tmpRoot, "ordner.lua")
+  [void][System.IO.Directory]::CreateDirectory($dirTarget)
+  $threw = $false
+  try { Write-DateiAtomar $dirTarget $example } catch { $threw = $true }
+  Check "atomic: an error is thrown" $threw
+  Check "atomic: after an error no .neu is left" (-not [System.IO.File]::Exists($dirTarget + ".neu"))
+
+  # Update-Marktdaten
+  $wow = [System.IO.Path]::Combine($tmpRoot, "wow")
+  $config = [pscustomobject]@{ url = "https://x.test"; token = "test-token-0123456789-abcdefghij"; wow = $wow; marktdaten = $true }
+  $r = Update-Marktdaten $config 6>$null
+  Check "update: no folder is fine" ($r.Ok -and $r.Minuten -eq $MarktTakt -and $script:abrufe.Count -eq 0)
+  Check "update: no folder is logged" ((Log-Count "Ordner .*EldoUI_MarketData fehlt") -eq 1)
+  $dir = Get-MarktOrdner $config
+  [void][System.IO.Directory]::CreateDirectory($dir)
+  $data = [System.IO.Path]::Combine($dir, "Data.lua")
+
+  $script:antwort = @{ Status = 200; Bytes = $example }
+  $r = Update-Marktdaten $config 6>$null
+  Check "update: first write without a file" ($r.Ok -and (Read-Text $data) -eq $ascii.GetString($example))
+  Check "update: without a file no If-None-Match" ([string]::IsNullOrEmpty((Get-LetzterAbruf)))
+
+  [System.IO.File]::WriteAllBytes($data, $placeholder)
+  $script:antwort = @{ Status = 200; Bytes = $render }
+  $r = Update-Marktdaten $config 6>$null
+  Check "update: replaces the placeholder" ($r.Ok -and (Read-Text $data) -eq $ascii.GetString($render))
+  Check "update: for the placeholder no If-None-Match" ([string]::IsNullOrEmpty((Get-LetzterAbruf)))
+
+  $script:antwort = @{ Status = 200; Bytes = $example }
+  $r = Update-Marktdaten $config 6>$null
+  Check "update: replaces an old file" ($r.Ok -and (Read-Text $data) -eq $ascii.GetString($example))
+  Check "update: sends the ETag of the file" ((Get-LetzterAbruf) -eq '"md1-14-42"') (Get-LetzterAbruf)
+
+  $before = [System.IO.File]::GetLastWriteTimeUtc($data)
+  Start-Sleep -Milliseconds 50
+  $script:antwort = @{ Status = 304 }
+  $r = Update-Marktdaten $config 6>$null
+  Check "update: 304 writes nothing" ($r.Ok -and $r.Minuten -eq $MarktTakt -and [System.IO.File]::GetLastWriteTimeUtc($data) -eq $before -and (Read-Text $data) -eq $ascii.GetString($example))
+  Check "update: 304 sends the ETag" ((Get-LetzterAbruf) -eq '"example"') (Get-LetzterAbruf)
+
+  foreach ($f in $bad) {
+    $script:antwort = @{ Status = 200; Bytes = [System.IO.File]::ReadAllBytes($f.FullName) }
+    $r = Update-Marktdaten $config 6>$null
+    Check "update: a broken answer replaces nothing ($($f.Name))" (-not $r.Ok -and $r.Minuten -eq $MarktPauseFehler -and (Read-Text $data) -eq $ascii.GetString($example) -and -not [System.IO.File]::Exists($data + ".neu"))
+  }
+
+  $script:antwort = @{ Status = 501 }
+  $r1 = Update-Marktdaten $config 6>$null
+  $r2 = Update-Marktdaten $config 6>$null
+  Check "update: 501 means a long pause" (-not $r1.Ok -and $r1.Minuten -eq $MarktPauseAus -and $r2.Minuten -eq $MarktPauseAus)
+  Check "update: 'not available' logged once" ((Log-Count "nicht verfügbar") -eq 1) (Log-Count "nicht verfügbar")
+  $script:antwort = @{ Status = 404 }
+  Check "update: 404 like 501" ((Update-Marktdaten $config 6>$null).Minuten -eq $MarktPauseAus)
+  $script:antwort = @{ Status = 500 }
+  Check "update: 500 waits an hour" ((Update-Marktdaten $config 6>$null).Minuten -eq $MarktPauseFehler)
+  $script:antwort = @{ Status = 403 }
+  Check "update: 403 waits an hour" ((Update-Marktdaten $config 6>$null).Minuten -eq $MarktPauseFehler)
+  $script:antwort = "netz"
+  $r = Update-Marktdaten $config 6>$null
+  Check "update: a network error keeps the file" (-not $r.Ok -and $r.Minuten -eq $MarktPauseNetz -and (Read-Text $data) -eq $ascii.GetString($example))
+} finally {
+  Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host ("Uploader: {0} passed, {1} failed" -f $script:passed, $script:failed)

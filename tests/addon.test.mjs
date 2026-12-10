@@ -1,18 +1,20 @@
 // Tests für die Addon-Daten (src/addon.js, GET /api/addon-data) nach dem Vertrag von conUI (Format 1,
 // docs/wiki/auction-market-data.md im conUI-Repo): ein Prüfer für die Datei (Kopf- und Endzeile, Häuser, Zeilen,
-// Zeichensatz), angewendet auf eine Beispieldatei aus conUI's make_sample.py (tests/fixtures/marketdata-sample.lua)
-// und auf unsere Ausgabe; die Tage in UTC (auch 22–24 Uhr UTC, wenn Berlin schon den nächsten Tag hat); Rechte,
+// Zeichensatz, Hausschlüssel), angewendet auf die Beispieldatei des Vertrags, eine Renderer-Ausgabe mit Randfällen
+// und unsere Ausgabe aus der Datenbank; die Angriffs- und Formfehler-Dateien in tests/fixtures/marketdata-bad (dieselben
+// prüft tests/uploader.test.ps1 gegen den Uploader) muss er ablehnen; die Tage in UTC (auch 22–24 Uhr UTC, wenn Berlin schon den nächsten Tag hat); Rechte,
 // ETag/304 und Cache. Ohne Netz.
 //   npm test
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { D1 } from "../server/d1.mjs";
 import worker, { SCHEMA, berlinDay } from "../src/worker.js";
-import { buildAddonData, renderAddonLua, itemLine, luaString, addonEtag, byteCompare } from "../src/addon.js";
+import { buildAddonData, renderAddonLua, itemLine, luaString, addonEtag, byteCompare, ADDON_KEY } from "../src/addon.js";
+import { renderFixture, badFiles } from "./fixtures/make-marketdata.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TOKEN = "test-token-0123456789-abcdefghij", FRIEND = "freund-token-0123456789-abcdefghij";
@@ -24,12 +26,12 @@ after(() => rmSync(DIR, { recursive: true, force: true }));
 // ---------------------------------------------------------------------------
 // Gibt { etag, made, days, houses: [{ key, at, day, items, lines: [[id, price, units, offers, d...]] }] } zurück
 // oder wirft mit dem Grund.
-// strict: auch „d0 enthält den letzten Scan“ (d0 da und ≤ Preis, wenn es einen Preis gibt). Gilt für unsere
-// Ausgabe; conUI's make_sample.py hält das (Stand f53674b) nicht ein.
-function checkContract(text, { strict = true } = {}) {
+// strict: auch „d0 enthält den letzten Scan“ (d0 da und ≤ Preis, wenn es einen Preis gibt).
+// Ein Buffer wird als latin1 gelesen (jedes Byte ein Zeichen), damit auch BOM und UTF-8 auffallen.
+function checkContract(input, { strict = true } = {}) {
+  const text = Buffer.isBuffer(input) ? input.toString("latin1") : input;
   assert.ok(text.endsWith("\n"), "ends with a line break");
-  assert.match(text, /^[\x00-\x7f]*$/, "ASCII only (no BOM)");
-  assert.ok(!text.includes("\r"), "LF only");
+  assert.match(text, /^[\t\n\x20-\x7e]*$/, "printable ASCII, tab and LF only (no BOM, no NUL, no CR)");
   const all = text.slice(0, -1).split("\n");
   const head = all[0].match(/^-- EldoUI_MarketData 1 ([A-Za-z0-9._-]+)$/);
   assert.ok(head, "first line: " + all[0]);
@@ -39,21 +41,22 @@ function checkContract(text, { strict = true } = {}) {
   const top = body.match(/^EldoUI_MarketData = \{\n\tversion = 1,\n\tmade = (\d+),\n\tdays = (\d+),\n\thouses = \{\n/);
   assert.ok(top, "table head");
   const days = Number(top[2]);
+  assert.equal(days, 14);
   let rest = body.slice(top[0].length);
   const houses = [];
   for (;;) {
-    const h = rest.match(/^\t\t\{ key = "((?:[^"\\\n]|\\.)*)", at = (0|[1-9]\d*), day = (0|[1-9]\d*), items = (0|[1-9]\d*), data = \[\[\n([0-9,\n]*)\]\] \},\n/);
+    const h = rest.match(/^\t\t\{ key = "([^"\\\n]*)", at = (0|[1-9]\d*), day = (0|[1-9]\d*), items = (0|[1-9]\d*), data = \[\[\n([0-9,\n]*)\]\] \},\n/);
     if (!h) break;
     const [, key, at, day, items, data] = h;
     assert.equal(Number(day), Math.floor(Number(at) / 86400), "day = floor(at / 86400)");
     if (houses.length) assert.ok(byteCompare(houses.at(-1).key, key) < 0, "houses sorted by key, each once");
-    assert.match(key, / - (Alliance|Horde|Neutral)$/, key);
+    assert.match(key, ADDON_KEY, key);
     assert.ok(data === "" || data.endsWith("\n"), "each line ends with a line break");
     const lines = data === "" ? [] : data.slice(0, -1).split("\n");
     assert.equal(lines.length, Number(items), `items = ${items} for ${key}`);
     let last = 0;
     const parsed = lines.map((line) => {
-      assert.match(line, /^\d+,\d*,\d*,\d*(,\d*)*$/, line);
+      assert.match(line, /^[0-9]+,[0-9]*,[0-9]*,[0-9]*(,[0-9]*)*$/, line);
       assert.ok(line.length <= 200, "at most 200 characters");
       const f = line.split(",");
       for (const x of f) assert.match(x, /^(0|[1-9]\d*)?$/, "decimal without leading zeros: " + line);
@@ -75,17 +78,19 @@ function checkContract(text, { strict = true } = {}) {
   return { etag: head[1], made: Number(top[1]), days, houses };
 }
 
-test("contract check: conUI's sample (make_sample.py) passes, broken files do not", () => {
-  const sample = readFileSync(join(HERE, "fixtures", "marketdata-sample.lua"), "utf8");
-  const r = checkContract(sample, { strict: false });
-  assert.equal(r.houses.length, 3);
-  assert.equal(r.days, 14);
-  for (const broken of [
-    sample.replace("-- end\n", ""),
-    sample.replace("-- EldoUI_MarketData 1 sample-3", "-- EldoUI_MarketData 1 placeholder"),
-    sample.replace("4973,8405", "4973,8405.5"),
-    sample.replace("items = 6", "items = 7"),
-  ]) assert.throws(() => checkContract(broken, { strict: false }));
+test("contract check: the renderer fixture passes, every file in marketdata-bad does not; the files match the generator", () => {
+  const render = readFileSync(join(HERE, "fixtures", "marketdata-render.lua"));
+  assert.equal(Buffer.compare(Buffer.from(renderFixture(), "latin1"), render), 0, "marketdata-render.lua is up to date");
+  const r = checkContract(render);
+  assert.deepEqual(r.houses.map((h) => h.items), [3, 0, 1]);
+  const bad = badFiles();
+  const dir = join(HERE, "fixtures", "marketdata-bad");
+  assert.deepEqual(readdirSync(dir).sort(), Object.keys(bad).map((n) => n + ".lua").sort(), "node tests/fixtures/make-marketdata.mjs");
+  for (const [name, bytes] of Object.entries(bad)) {
+    assert.equal(Buffer.compare(readFileSync(join(dir, name + ".lua")), bytes), 0, name + ".lua is up to date");
+    assert.throws(() => checkContract(bytes), undefined, name);
+  }
+  assert.ok(Object.keys(bad).length >= 25);
 });
 
 test("renderAddonLua: the contract's example (example.lua) byte for byte", () => {
@@ -100,7 +105,7 @@ test("renderAddonLua: the contract's example (example.lua) byte for byte", () =>
   ] }, "example");
   assert.equal(Buffer.compare(Buffer.from(lua, "utf8"), fixture), 0, "\n" + lua);
   checkContract(lua);
-  checkContract(fixture.toString("utf8"));
+  checkContract(fixture);
 });
 
 // ---------------------------------------------------------------------------
@@ -186,9 +191,8 @@ test("renderAddonLua: the file follows the contract (head, end, houses, lines, c
   assert.deepEqual(r.houses.map((h) => [h.key, h.items]), [["Region-PvE - Horde", 3], ["Region-PvE - Neutral", 1]]);
   assert.deepEqual(r.houses[0].lines[0], [2589, 40, 30, 3, 40, null, 38]);
   assert.doesNotMatch(lua, /Leinenstoff/, "no names");
-  // Ein Haus ohne Zeilen und ein Schlüssel mit Sonderzeichen.
-  const odd = renderAddonLua({ made: 1, days: 14, houses: [{ key: 'Region-"X"\\ - Horde', at: 1, day: 0, items: [] }] }, "t");
-  assert.equal(checkContract(odd).houses[0].key, 'Region-\\"X\\"\\\\ - Horde');
+  // Ein Schlüssel außerhalb von ADDON_KEY kommt nie in die Datei.
+  assert.throws(() => renderAddonLua({ made: 1, days: 14, houses: [{ key: 'Region-"X" - Horde', at: 1, day: 0, items: [] }] }, "t"), /Hausschl/);
   assert.equal(luaString("Région"), '"R\\195\\169gion"', "ASCII only: UTF-8 bytes as \\ddd");
   assert.throws(() => renderAddonLua({ made: 1, days: 14, houses: [] }, '"md1"'), /Tag/);
   assert.equal(luaString("a\nb"), '"a\\010b"');
@@ -202,7 +206,7 @@ test("renderAddonLua: the file follows the contract (head, end, houses, lines, c
 // ---------------------------------------------------------------------------
 test("GET /api/addon-data: full and read access (bearer and cookie), 401 without; ETag in the head and for 304; new scans only", async () => {
   const db = await sampleDb("endpunkt.db");
-  const env = { AH_TOKEN: TOKEN, LESE_TOKENS: `Freund:${FRIEND}`, DB: db };
+  const env = { AH_TOKEN: TOKEN, LESE_TOKENS: `Freund:${FRIEND}`, DB: db, ADDON_DATA: "1" };
   const get = (headers = {}) => worker.fetch(new Request("https://x.test/api/addon-data", { headers }), env);
   assert.equal((await get()).status, 401);
   const full = await get({ Authorization: `Bearer ${TOKEN}` });
@@ -234,8 +238,28 @@ test("GET /api/addon-data: full and read access (bearer and cookie), 401 without
 
 test("GET /api/addon-data on an empty database: a valid file without houses", async () => {
   const db = await freshDb("leer.db");
-  const res = await worker.fetch(new Request("https://x.test/api/addon-data", { headers: { Authorization: `Bearer ${TOKEN}` } }), { AH_TOKEN: TOKEN, DB: db });
+  const res = await worker.fetch(new Request("https://x.test/api/addon-data", { headers: { Authorization: `Bearer ${TOKEN}` } }), { AH_TOKEN: TOKEN, DB: db, ADDON_DATA: "1" });
   assert.equal(res.status, 200);
   assert.deepEqual(checkContract(await res.text()).houses, []);
+  db.close();
+});
+
+test("GET /api/addon-data is off without ADDON_DATA=1 (Cloudflare): 501 with a text, before any database read", async () => {
+  const db = { prepare() { throw new Error("no database read"); }, batch() { throw new Error("no database read"); } };
+  for (const ADDON_DATA of [undefined, "0", "ja"]) {
+    const res = await worker.fetch(new Request("https://x.test/api/addon-data", { headers: { Authorization: `Bearer ${TOKEN}` } }), { AH_TOKEN: TOKEN, DB: db, ADDON_DATA });
+    assert.equal(res.status, 501, String(ADDON_DATA));
+    assert.match((await res.json()).error, /nicht/);
+  }
+});
+
+test("buildAddonData: a house whose key does not fit ADDON_KEY is left out, the others stay", async () => {
+  const db = await freshDb("schluessel.db");
+  const bad = 'Region" .. os.exit() .. " - Horde';
+  await db.prepare("INSERT INTO houses (id, key, kind) VALUES (1, ?1, 'Horde'), (2, 'Région - Horde', 'Horde'), (3, 'Region-PvE - Neutral', 'Neutral')").bind(bad).run();
+  for (const [house, key] of [[1, bad], [2, "Région - Horde"], [3, "Region-PvE - Neutral"]]) await insertScan(db, house, key, "Horde", AT, [[2589, null, null, 40, 1, 1]]);
+  const d = await buildAddonData(db, { now: AT });
+  assert.deepEqual(d.houses.map((h) => h.key), ["Region-PvE - Neutral"]);
+  checkContract(renderAddonLua(d, "t"));
   db.close();
 });

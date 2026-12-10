@@ -222,7 +222,10 @@ Der Server rendert `EldoUI_MarketData/Data.lua` nach dem Vertrag von conUI (Form
 - **Tage:** `daily` speichert Berliner Kalendertage als Tage seit 1970; dieselbe Zahl ist der UTC-Tag desselben Datums, so wird abgebildet (1–2 Stunden Verschiebung). Zwischen 22 und 24 Uhr UTC hat Berlin schon den nächsten Tag; diese Zeile (`day + 1`) stammt aus Scans im UTC-Tag `day` und geht in `d0` ein (das Kleinere). Kein `dK` zeigt nach `day`. Aus den rohen Scans neu zu rechnen wäre genauer, hieße aber bis zu 1.000 Scans à 200 KB je Aufbau (bei Cloudflare unmöglich).
 - **ETag** `md1-14-<neuester Scan>`, auch in der ersten Zeile der Datei. Namen ändern die Datei nicht. Der Server hält die fertige Datei im Speicher, bis ein neuer Scan kommt; `If-None-Match` gibt 304.
 - **Gemessen** mit echten Daten (frische Datenbank, 3 Häuser, ein Tag `daily`): siehe Bericht zum Commit; die Datei für 3 Häuser mit 14 vollen Tagen schätzt conUI auf etwa 1,6 MB.
-- Rechte: voller Zugang und Lesezugang (Bearer und Cookie), ohne Anmeldung 401. Bei Cloudflare liest ein Aufbau einmal `daily` (Lesezeilen) und braucht mehr als die 10 ms CPU des Free-Plans; gedacht ist der Endpunkt für den eigenen Server.
+- **Hausschlüssel** nur nach `^[A-Za-z0-9 ._'-]+ - (Alliance|Horde|Neutral)$` (wie `Region-PvE - Horde`). Andere lässt der Server weg, statt sie zu escapen: Der Uploader prüft die Datei streng (sie ist Lua-Code) und lehnte sonst die ganze Datei ab.
+- Rechte: voller Zugang und Lesezugang (Bearer und Cookie), ohne Anmeldung 401.
+- **Nur auf dem eigenen Server** (`ADDON_DATA=1`, setzt server/server.mjs von selbst). Bei Cloudflare 501: Ein Aufbau liest einmal ganz `daily` (bei 183 Tagen 3,6 Mio. Lesezeilen) und braucht weit mehr als die 10 ms CPU des Free-Plans.
+- **Aufbau** (3 Häuser × 6.500 Gegenstände, node:sqlite): 14 Tage `daily` 0,2 s, 183 Tage 0,3 s, je 31 MB Heap; `daily` kommt zusammengefasst je Gegenstand und Haus (`group_concat`), ein Vierzehntel der Zeilenobjekte. Ein Index auf `daily(day)` macht es langsamer (GROUP BY muss dann sortieren), darum keiner.
 
 ## Offen
 

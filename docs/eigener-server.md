@@ -335,7 +335,9 @@ Uploader auf die neue Adresse umstellen (die URL in `uploader\config.json` zeigt
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Url https://auktionen.<deine-domain>
 ```
 
-Der Token in `uploader\config.json` muss dem `AH_TOKEN` im Container entsprechen (derselbe wie bisher, dann passt es). Mit Cloudflare Access braucht der Uploader eine *Bypass*-Regel für `/api/upload` und `/api/addon-data`.
+Der Token in `uploader\config.json` muss dem `AH_TOKEN` im Container entsprechen (derselbe wie bisher, dann passt es). Die Adresse muss `https://` sein (`http://` nimmt der Uploader nur für localhost an). Mit Cloudflare Access braucht der Uploader eine *Bypass*-Regel für `/api/upload` und `/api/addon-data`; ohne sie antwortet Access mit 403 bzw. einer Weiterleitung, der Uploader meldet das und versucht es später erneut (Scans gehen dabei nicht verloren).
+
+Wichtig: Erst umstellen, dann den Uploader aktualisieren. Die Cloudflare-Seite (`*.workers.dev`) bietet keine Marktdaten an (501): Der Uploader meldet dann einmal „auf diesem Server nicht verfügbar“ und fragt nur alle 6 Stunden wieder, aber erst der eigene Server liefert die Datei. Dort ist der Endpunkt von selbst an (`ADDON_DATA=0` in `/etc/wow-auktionen.env` schaltet ihn ab).
 
 Läuft der Uploader schon (Autostart), danach einmal neu einrichten, damit die neue Fassung startet:
 
@@ -343,7 +345,7 @@ Läuft der Uploader schon (Autostart), danach einmal neu einrichten, damit die n
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Autostart
 ```
 
-Im Protokoll (`uploader\uploader.log`) steht dann „Marktdaten: Data.lua geschrieben (… KB)“. Fehlt der Ordner `EldoUI_MarketData` (er kommt mit conUI), steht dort einmal ein Hinweis, bis er da ist. Die Marktdaten lassen sich mit `einrichten.ps1 -Marktdaten aus` abschalten.
+Im Protokoll (`uploader\uploader.log`) steht dann „Marktdaten: Data.lua geschrieben (… KB)“. „Antwort verworfen (…)“ heißt: Die Datei entsprach nicht dem Vertrag und wurde nicht geschrieben (die alte bleibt); dann ist der Server-Stand älter oder neuer als der Uploader, oder jemand hat die Antwort verfälscht. Fehlt der Ordner `EldoUI_MarketData` (er kommt mit conUI), steht dort einmal ein Hinweis, bis er da ist. Die Marktdaten lassen sich mit `einrichten.ps1 -Marktdaten aus` abschalten.
 
 Wer weder Marktdaten im Addon noch conUI-Scans will, schaltet ganz ab: Autostart entfernen und in conUI Einstellungen › Auktionshaus › *Vollscans für eine Webseite speichern* aus.
 

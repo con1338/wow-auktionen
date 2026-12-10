@@ -67,7 +67,13 @@ if (Test-Path $Konfig) {
   if ($old.PSObject.Properties.Name -contains "marktdaten") { $config.marktdaten = [bool]$old.marktdaten }
 }
 $changed = $false
-if ($Url) { $config.url = $Url.TrimEnd("/"); $changed = $true }
+if ($Url) {
+  # Nur https (die Marktdaten sind Lua-Code fürs Spiel); http nur für localhost. Dieselbe Regel prüft der Uploader.
+  if ($Url -notmatch '^https://[^/\s]+' -and $Url -notmatch '^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/|$)') {
+    throw "-Url: nur https://... (http nur für localhost)."
+  }
+  $config.url = $Url.TrimEnd("/"); $changed = $true
+}
 if ($PSBoundParameters.ContainsKey("Wow")) { $config.wow = $Wow; $changed = $true }
 if ($Marktdaten) { $config.marktdaten = ($Marktdaten -eq "an"); $changed = $true }
 if ($Token) {

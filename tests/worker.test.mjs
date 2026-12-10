@@ -1,7 +1,8 @@
 // Tests für den Worker: die Prüfung eines Scans, der Berliner Tag, und ein Durchlauf gegen
 // „wrangler dev“ mit einer frischen lokalen D1-Datenbank (Upload, doppelte Scans, Tageszeilen,
-// Suche, Gegenstand, Scans, Anmeldung, Aufräumen). Auf Windows schickt danach der echte Uploader
-// (uploader/ah-uploader.ps1 -Einmal) einen Scan aus einer nachgebauten EldoUI.lua.
+// Suche, Gegenstand, Scans, Anmeldung, Aufräumen). Ist PowerShell da (pwsh, auch unter Linux, oder Windows
+// PowerShell), schickt danach der echte Uploader (uploader/ah-uploader.ps1 -Einmal) einen Scan aus einer
+// nachgebauten EldoUI.lua und schreibt die Data.lua; sonst werden diese Tests übersprungen.
 // tests/server.test.mjs lässt dieselben Fälle gegen den eigenen Node-Server (server/server.mjs) laufen
 // (WORKER_RUNTIME=node): derselbe Worker, SQLite statt D1.
 //   npm test
@@ -23,6 +24,24 @@ const READERS = `kaputt,Kurz:zu-kurz,Freund:${FRIEND},Zweiter:${SECOND}`;
 const RUNTIME = process.env.WORKER_RUNTIME === "node" ? "node" : "wrangler";
 const PORT = 8790 + Math.floor(Math.random() * 100);
 let BASE = `http://127.0.0.1:${PORT}`;
+
+// PowerShell für die Uploader-Tests: pwsh (Windows, Linux, macOS) oder Windows PowerShell; null, wenn keins da ist.
+const PWSH = ["pwsh", "powershell.exe"].find((exe) => {
+  const r = spawnSync(exe, ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], { stdio: "ignore", timeout: 60000 });
+  return !r.error && r.status === 0;
+}) ?? null;
+// Startet ein PowerShell-Skript asynchron: Beim Node-Server (WORKER_RUNTIME=node) läuft der Server in diesem Prozess,
+// spawnSync blockierte ihn.
+function runPwsh(file, args = []) {
+  return new Promise((ok, fail) => {
+    const p = spawn(PWSH, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    p.stdout.on("data", (d) => { stdout += d; });
+    p.stderr.on("data", (d) => { stderr += d; });
+    p.on("error", fail);
+    p.on("close", (status) => ok({ status, stdout, stderr }));
+  });
+}
 
 const snap = (house, kind, at, items, listings = items.length) => ({ v: 1, house, kind, at, listings, items });
 const N = "Region-PvE - Neutral", H = "Region-PvE - Horde";
@@ -73,8 +92,8 @@ test("berlinDay: the calendar day in Berlin, also in summer time", () => {
   assert.equal(berlinDay(summer - 1), Date.UTC(2026, 6, 14) / 86400000);
 });
 
-test("uploader: reading SavedVariables (tests/uploader.test.ps1)", { skip: process.platform !== "win32" }, () => {
-  const res = spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(ROOT, "tests", "uploader.test.ps1")], { encoding: "utf8" });
+test("uploader: tests/uploader.test.ps1 (SavedVariables, address, Data.lua check, atomic write, market data)", { skip: !PWSH && "no PowerShell (pwsh or powershell.exe)" }, async () => {
+  const res = await runPwsh(join(ROOT, "tests", "uploader.test.ps1"));
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /0 failed/);
 });
@@ -191,7 +210,7 @@ before(async () => {
   mkdirSync(TMP, { recursive: true });
   const bin = join(ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
   dev = spawn(process.execPath, [bin, "dev", "--port", String(PORT), "--ip", "127.0.0.1", "--persist-to", join(TMP, "state"),
-    "--var", `AH_TOKEN:${TOKEN}`, "--var", `LESE_TOKENS:${READERS}`, "--log-level", "warn", "--show-interactive-dev-session=false"], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+    "--var", `AH_TOKEN:${TOKEN}`, "--var", `LESE_TOKENS:${READERS}`, "--var", "ADDON_DATA:1", "--log-level", "warn", "--show-interactive-dev-session=false"], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   dev.stdout.on("data", (d) => { out += d; });
   dev.stderr.on("data", (d) => { out += d; });
@@ -462,7 +481,7 @@ test("dev: the addon data (Data.lua) for full and read access, 304 with the ETag
   assert.equal((await fetch(BASE + "/api/addon-data")).status, 401);
 });
 
-test("dev: the uploader sends a scan from an EldoUI.lua (Windows)", { skip: process.platform !== "win32" }, async () => {
+test("dev: the uploader sends a scan from an EldoUI.lua and writes Data.lua over conUI's placeholder", { skip: !PWSH && "no PowerShell (pwsh or powershell.exe)" }, async () => {
   const wow = join(TMP, "wow");
   const saved = join(wow, "WTF", "Account", "TESTKONTO", "SavedVariables");
   mkdirSync(saved, { recursive: true });
@@ -477,18 +496,47 @@ test("dev: the uploader sends a scan from an EldoUI.lua (Windows)", { skip: proc
   writeFileSync(config, JSON.stringify({ url: BASE, token: TOKEN, wow }));
   const state = join(TMP, "state.json"), log = join(TMP, "uploader.log");
   rmSync(state, { force: true });
-  const run = () => spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(ROOT, "uploader", "ah-uploader.ps1"),
-    "-Einmal", "-Konfig", config, "-Zustand", state, "-Protokoll", log], { encoding: "utf8" });
-  let res = run();
+  // conUI liefert den Ordner mit dem Platzhalter.
+  const market = join(wow, "Interface", "AddOns", "EldoUI_MarketData");
+  mkdirSync(market, { recursive: true });
+  const dataLua = join(market, "Data.lua");
+  writeFileSync(dataLua, "-- EldoUI_MarketData 1 placeholder\nEldoUI_MarketData = nil\n-- end\n");
+  const run = (cfg = config) => runPwsh(join(ROOT, "uploader", "ah-uploader.ps1"), ["-Einmal", "-Konfig", cfg, "-Zustand", state, "-Protokoll", log]);
+  let res = await run();
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /2 Gegenst/);
   assert.match(res.stdout, /Horde: Scan abgelehnt, wird nicht erneut geschickt: .*Qualit/);
   const item = await call("/api/item/3820");
   assert.equal(item.data.item.name, 'Würgetang "groß"');
-  res = run();
-  assert.equal(res.status, 0);
-  assert.doesNotMatch(res.stdout, /geschickt/, "a sent scan is not sent again");
+  // Data.lua: der Platzhalter ist ersetzt, und zwar genau durch das, was der Server liefert.
+  assert.match(res.stdout, /Data\.lua geschrieben/);
+  const served = await fetch(BASE + "/api/addon-data", { headers: auth });
+  const written = readFileSync(dataLua, "utf8");
+  assert.equal(written, await served.text());
+  assert.ok(written.startsWith(`-- EldoUI_MarketData 1 ${served.headers.get("etag").replace(/"/g, "")}\n`));
+  assert.ok(!existsSync(dataLua + ".neu"));
+  res = await run();
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.doesNotMatch(res.stdout, /geschickt/, "a sent scan is not sent again (and Data.lua is unchanged: 304)");
   assert.doesNotMatch(res.stdout, /abgelehnt/, "a rejected scan is not sent again");
+  // Ein Freund mit Lese-Token: der Upload gibt 403 mit der Meldung des Workers, der Scan gilt als erledigt; die
+  // Marktdaten holt er trotzdem.
+  const friendConfig = join(TMP, "config-freund.json"), friendState = join(TMP, "state-freund.json");
+  writeFileSync(friendConfig, JSON.stringify({ url: BASE, token: FRIEND, wow }));
+  rmSync(friendState, { force: true });
+  rmSync(dataLua);
+  const friendRun = () => runPwsh(join(ROOT, "uploader", "ah-uploader.ps1"), ["-Einmal", "-Konfig", friendConfig, "-Zustand", friendState, "-Protokoll", log]);
+  res = await friendRun();
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /Lesezugang/);
+  assert.equal(readFileSync(dataLua, "utf8"), written);
+  res = await friendRun();
+  assert.doesNotMatch(res.stdout, /Lesezugang/, "not again");
+  // http zu einem fremden Rechner: abgelehnt, bevor etwas geschickt wird.
+  writeFileSync(friendConfig, JSON.stringify({ url: "http://auktionen.example.org", token: FRIEND, wow }));
+  res = await friendRun();
+  assert.notEqual(res.status, 0);
+  assert.match(res.stdout + res.stderr, /https/);
   // Nichts Persönliches: das Protokoll und die Anfrage nennen den Kontoordner nicht.
   assert.ok(existsSync(log));
   assert.doesNotMatch(readFileSync(log, "utf8"), /TESTKONTO/);
