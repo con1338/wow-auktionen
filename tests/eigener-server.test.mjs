@@ -184,3 +184,36 @@ test("daysOf and long read tokens", () => {
   const long = "a".repeat(513);
   assert.deepEqual(parseReaderTokens(`Lang:${long},Ok:${"b".repeat(512)}`), { list: [{ name: "Ok", token: "b".repeat(512) }], skipped: { "Token über 512 Zeichen": 1 } });
 });
+
+test("D1 export: scripts/d1-import.mjs plays it into SQLite, the server answers from it", async () => {
+  const { importDump, prepareSql } = await import("../scripts/d1-import.mjs");
+  // Aufbau wie „wrangler d1 export“ (gesehen mit wrangler 4.172.1), gekürzt.
+  const scan = JSON.stringify({ v: 1, house: "Region-PvE - Horde", kind: "Horde", at: 1796910000, listings: 1, items: [[2589, "Leinenstoff", 1, 25, 40, 3]] });
+  const dump = [
+    "PRAGMA defer_foreign_keys=TRUE;",
+    ...SCHEMA.map((sql) => sql.replace("IF NOT EXISTS ", "").replace(/\s+/g, " ") + ";"),
+    `INSERT INTO "houses" ("id","key","kind") VALUES(1,'Region-PvE - Horde','Horde');`,
+    `INSERT INTO "items" ("id","name","quality") VALUES(2589,'Leinenstoff',1);`,
+    `INSERT INTO "items" ("id","name","quality") VALUES(3820,'Würgetang ''groß''',NULL);`,
+    `INSERT INTO "scans" ("id","house","at","listings","items","data") VALUES(1,1,1796910000,1,1,'${scan.replace(/'/g, "''")}');`,
+    `INSERT INTO "daily" ("item","house","day","low","last","units","offers","seen") VALUES(2589,1,20797,25,25,40,3,1796910000);`,
+    `CREATE TABLE _cf_KV (key TEXT PRIMARY KEY, value BLOB);`,
+    `INSERT INTO "_cf_KV" ("key","value") VALUES('x','y');`,
+  ].join("\n");
+  assert.doesNotMatch(prepareSql(dump), /_cf_/);
+  const path = join(DIR, "import.db");
+  const r = importDump(dump, path);
+  assert.deepEqual(r, { counts: { houses: 1, items: 2, scans: 1, daily: 1, meta: 0 }, integrity: "ok" });
+  assert.throws(() => importDump(dump, path), /enthält schon Daten/, "never over existing data");
+  const s = buildServer({ db: path, workerEnv: { AH_TOKEN: TOKEN } });
+  await new Promise((ok) => s.listen(0, "127.0.0.1", ok));
+  try {
+    const get = async (p) => (await fetch(`http://127.0.0.1:${s.address().port}${p}`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
+    assert.deepEqual((await get("/api/item/2589")).days, [[1, 20797, 25, 25, 40, 3, 1796910000]]);
+    assert.equal((await get("/api/search?q=groß")).items[0].name, "Würgetang 'groß'");
+    assert.equal((await get("/api/scan?house=1")).items[0][1], "Leinenstoff");
+  } finally {
+    s.closeAllConnections();
+    await new Promise((ok) => s.close(ok));
+  }
+});

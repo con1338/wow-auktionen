@@ -4,8 +4,8 @@
 //
 //   node scripts/blizzard-abruf.mjs --out <ordner>            je Haus eine JSON-Datei + Zusammenfassung
 //   node scripts/blizzard-abruf.mjs --upload <worker-url>     jedes Haus an <worker-url>/api/upload (AH_TOKEN)
-//     --upload noch NICHT gegen die echte Seite: Sie vergleicht genau zwei Häuser, und der Worker schreibt
-//     bei stündlichen API-Scans zu viele D1-Zeilen. Das kommt mit dem Worker-/Seiten-PR (docs/blizzard-api.md).
+//     Ziel ist der eigene Server (docs/eigener-server.md), dort stündlich per systemd-Timer. Nicht stündlich
+//     an die Cloudflare-Seite: Dort sprengen stündliche API-Scans die D1-Schreibgrenze des Free-Plans.
 //   weitere Schalter: --region eu  --regelsatz PvE  --haeuser 111:Alliance,114:Horde,117:Neutral
 //
 // Zugang aus der Umgebung: BLIZZARD_CLIENT_ID und BLIZZARD_CLIENT_SECRET (Client-Credentials-Flow).
@@ -228,9 +228,8 @@ function argumente(argv) {
 const HILFE = `Aufruf: node scripts/blizzard-abruf.mjs [--out <ordner>] [--upload <worker-url>]
          [--region eu|us] [--regelsatz ${Object.keys(REGELSAETZE).join("|")}] [--haeuser 111:Alliance,...]
 Umgebung: BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET; für --upload AH_TOKEN.
---upload noch nicht gegen die echte Seite: Sie vergleicht genau zwei Häuser (hier sind es drei), und
-stündliche API-Scans sprengen heute die D1-Schreibgrenze. Erst nach dem Worker-/Seiten-PR, siehe
-docs/blizzard-api.md.`;
+--upload ist für den eigenen Server gedacht (docs/eigener-server.md). Nicht stündlich an die
+Cloudflare-Seite: Dort sprengen stündliche API-Scans die D1-Schreibgrenze des Free-Plans.`;
 
 export async function main(argv = process.argv.slice(2)) {
   const opt = argumente(argv);
