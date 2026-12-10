@@ -1,48 +1,192 @@
 # Eigener Server (LXC auf Proxmox)
 
-Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container auf dem eigenen Proxmox statt bei Cloudflare. Damit fallen die Grenzen des Free-Plans weg (100.000 geschriebene D1-Zeilen am Tag, 500 MB, 10 ms CPU).
+Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container auf dem eigenen Proxmox statt bei Cloudflare. Damit fallen die Grenzen des Free-Plans weg (100.000 geschriebene D1-Zeilen am Tag, 500 MB, 10 ms CPU). Von außen erreichbar ist die Seite über einen Cloudflare Tunnel unter `https://auktionen.<deine-domain>`.
 
-- `server/server.mjs` liefert `public/` aus und beantwortet `/api/*` mit demselben `src/worker.js` wie bei Cloudflare, nur mit SQLite (`node:sqlite`) statt D1. Keine Abhängigkeiten, kein `npm ci` nötig.
+- `server/server.mjs` liefert `public/` aus und beantwortet `/api/*` mit demselben `src/worker.js` wie bei Cloudflare, nur mit SQLite (`node:sqlite`) statt D1. Keine Abhängigkeiten, kein `npm ci`.
 - `scripts/blizzard-abruf.mjs` holt jede Stunde um Minute 45 die drei PvE-Häuser und schickt sie an den Server (`deploy/wow-auktionen-abruf.timer`).
-- Aufbewahrung: rohe Scans 30 Tage (`KEEP_SCAN_DAYS`), also auch der Stundenverlauf der API-Scans; Tageszeilen 183 Tage (`KEEP_DAILY_DAYS`). `daily` wird bei jedem Upload geschrieben (nur geänderte Zeilen), ohne Drossel. Aufgeräumt wird beim ersten Upload jedes Tages.
-- Der Cloudflare-Worker bleibt davon unberührt: Workers Builds deployt `main` weiter. Er kann als Rückfall stehen bleiben.
+- Aufbewahrung: rohe Scans 30 Tage (`KEEP_SCAN_DAYS`), das ist auch der Stundenverlauf; Tageszeilen 183 Tage (`KEEP_DAILY_DAYS`). `daily` wird bei jedem Upload geschrieben (nur geänderte Zeilen), aufgeräumt beim ersten Upload jedes Tages.
+- Der Cloudflare-Worker bleibt unberührt (Workers Builds deployt `main` weiter) und kann als Rückfall stehen bleiben.
 
-**Nicht selbst ausgeführt** (keine passende Umgebung): alles mit `systemctl`/`journalctl`, `runuser`, `cloudflared`, Proxmox (`pct`) und der Export der echten D1 (`--remote`). Die systemd-Dateien sind mit `systemd-analyze verify` geprüft. Server, Abruf mit `--upload` an den Server, Import eines D1-Exports und der Vergleich mit `wrangler dev` (214 Antworten, alle gleich) liefen in einer Linux-Sandbox mit Node 22.
+**Nicht selbst ausgeführt** (keine passende Umgebung): Proxmox, alles mit `apt`, `systemctl`, `journalctl`, `runuser`, `cloudflared` und der Export der echten D1 (`--remote`). Die systemd-Dateien sind mit `systemd-analyze verify` geprüft. Server, Abruf mit `--upload` an den Server, Import eines D1-Exports und der Vergleich mit `wrangler dev` (214 Antworten, alle gleich) liefen in einer Linux-Sandbox mit Node 22.
 
-## Der Container
+## Checkliste
+
+**Teil A: heute Abend, geht schon vor dem Merge**
+
+- [ ] A1 Container in Proxmox anlegen
+- [ ] A2 System aktualisieren, Pakete, automatische Updates
+- [ ] A3 Node.js 24
+- [ ] A4 Benutzer, Datenordner, Repo
+- [ ] A5 Secrets in `/etc/wow-auktionen.env`
+- [ ] A6 cloudflared und Tunnel für `auktionen.<deine-domain>`
+
+**Teil B: nach dem Merge dieses PRs**
+
+- [ ] B1 `git pull`
+- [ ] B2 Server als Dienst starten, lokal prüfen
+- [ ] B3 Daten von Cloudflare umziehen (vor dem ersten Abruf)
+- [ ] B4 Abruf einmal von Hand, dann den Timer einschalten
+- [ ] B5 Seite über die Domain prüfen
+- [ ] B6 Uploader auf dem PC abschalten (oder umstellen), Export in conUI aus
+- [ ] B7 Freunde über `LESE_TOKENS`
+
+**Danach:** [Prüfen](#prüfen) und, wenn nötig, [typische Fehler](#typische-fehler).
+
+---
+
+## Teil A: Container vorbereiten (ohne diesen PR)
+
+### A1 Container anlegen
+
+In Proxmox *Create CT*:
 
 | | |
 |---|---|
-| System | Debian 13, unprivilegiert, Nesting an |
-| Größe | 2 Kerne, 2 GB RAM, 20 GB Disk |
-| Netz, Backups | selbst eingerichtet; nachts über einen externen PBS |
+| Vorlage | Debian 13 standard |
+| Unprivilegiert | ja |
+| Features | Nesting an |
+| CPU / RAM / Swap | 2 Kerne, 2048 MB, 512 MB |
+| Disk | 20 GB |
+| Optionen | *Start at boot* an |
+| Zeitzone | Europe/Berlin (im Assistenten, oder in A2 per Befehl) |
 
-Platzbedarf: etwa 15 MB rohe Scans am Tag (3 Häuser × 24 × ~210 KB), bei 30 Tagen also rund 450 MB, dazu bis etwa 200 MB Tageszeilen für 6 Monate. 20 GB reichen lange.
+Netzwerk und das nächtliche Backup über den PBS richtest du selbst ein. Für das Backup genügt der Schnappschuss des Containers: SQLite mit WAL übersteht ihn wie einen Stromausfall.
 
-Für die Sicherung reicht der PBS: SQLite mit WAL übersteht einen Schnappschuss mitten im Schreiben (wie einen Stromausfall).
+Platzbedarf: etwa 15 MB rohe Scans am Tag (3 Häuser × 24 × ~210 KB), bei 30 Tagen rund 450 MB, dazu bis etwa 200 MB Tageszeilen für 6 Monate.
 
-## Stand vor den Schritten
+Alle folgenden Befehle als root im Container (Proxmox › Container › *Console*, oder `pct enter <ID>` auf dem Host).
 
-So vorbereitet, darauf bauen die Schritte auf:
+### A2 System, Pakete, automatische Updates
 
-- Node.js 24 (NodeSource, `/usr/bin/node`), git, sqlite3
-- Systembenutzer `auktionen`, Home `/opt/wow-auktionen`, Shell nologin
-- das Repo als `auktionen` in `/opt/wow-auktionen/app`
-- Datenordner `/var/lib/wow-auktionen` (auktionen:auktionen, 750)
-- `/etc/wow-auktionen.env` (root, 600):
+Zeitzone (der Abruf läuft unabhängig davon jede Stunde um :45):
 
 ```sh
-AH_TOKEN=…
-LESE_TOKENS=Anna:…,Ben:…
-BLIZZARD_CLIENT_ID=…
-BLIZZARD_CLIENT_SECRET=…
+timedatectl set-timezone Europe/Berlin
 ```
 
-`AH_TOKEN` am besten derselbe wie bisher (steht in `uploader\config.json` auf dem PC), dann bleiben Anmeldungen und Uploader gültig. Mehrere Lese-Tokens nur mit Komma trennen: systemd liest jede Zeile einzeln. Weitere Zeilen, alle freiwillig: `TRUST_PROXY=1` (erst mit dem Tunnel, siehe unten), `KEEP_SCAN_DAYS=30`, `KEEP_DAILY_DAYS=183`, `PORT=8787`, `DB_PATH=/var/lib/wow-auktionen/auktionen.db`.
+```sh
+apt update && apt full-upgrade -y
+```
 
-Alle Befehle als root im Container.
+```sh
+apt install -y curl git ca-certificates sqlite3 unattended-upgrades
+```
 
-## 1. Dienste installieren und starten
+Sicherheitsupdates automatisch einspielen (die Frage mit *Ja* beantworten):
+
+```sh
+dpkg-reconfigure --priority=low unattended-upgrades
+```
+
+### A3 Node.js 24
+
+```sh
+curl -fsSL https://deb.nodesource.com/setup_24.x -o /root/nodesource_setup.sh
+```
+
+```sh
+bash /root/nodesource_setup.sh && apt install -y nodejs && node -v
+```
+
+`node -v` soll `v24.…` zeigen. Node liegt dann unter `/usr/bin/node`; die Dienste erwarten es dort.
+
+### A4 Benutzer, Datenordner, Repo
+
+```sh
+useradd --system --create-home --home-dir /opt/wow-auktionen --shell /usr/sbin/nologin auktionen
+```
+
+```sh
+install -d -o auktionen -g auktionen -m 750 /var/lib/wow-auktionen
+```
+
+Das Repo ist öffentlich, das Klonen braucht keine Anmeldung:
+
+```sh
+runuser -u auktionen -- git clone https://github.com/con1338/wow-auktionen.git /opt/wow-auktionen/app
+```
+
+### A5 Secrets
+
+Eine leere Datei, nur für root lesbar (systemd liest sie vor dem Start und gibt die Werte an die Dienste):
+
+```sh
+install -m 600 /dev/null /etc/wow-auktionen.env
+```
+
+```sh
+nano /etc/wow-auktionen.env
+```
+
+Inhalt (eine Variable pro Zeile, keine Anführungszeichen):
+
+```sh
+# Pflicht: Anmeldung auf der Seite und Upload. Am besten derselbe Token wie bisher
+# (steht in uploader\config.json auf dem PC, Feld "token"), dann bleiben Anmeldungen gültig.
+AH_TOKEN=…
+# Pflicht für den Abruf: dein API-Client bei Blizzard (develop.battle.net).
+BLIZZARD_CLIENT_ID=…
+BLIZZARD_CLIENT_SECRET=…
+# Lesezugänge für Freunde (freiwillig): Name:Token, mehrere nur mit Komma trennen.
+LESE_TOKENS=
+# Hinter dem Cloudflare Tunnel: Login setzt das Secure-Cookie. Der Server lauscht nur auf 127.0.0.1.
+TRUST_PROXY=1
+# Freiwillig, das sind die Vorgaben:
+# KEEP_SCAN_DAYS=30
+# KEEP_DAILY_DAYS=183
+# PORT=8787
+# DB_PATH=/var/lib/wow-auktionen/auktionen.db
+```
+
+Speichern mit Strg+O, Enter, Strg+X. Ein neuer Token, falls du keinen alten übernimmst (mindestens 20 Zeichen; dann auf dem PC `uploader\config.json` anpassen oder den Uploader abschalten, siehe B6):
+
+```sh
+node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"
+```
+
+### A6 cloudflared und Tunnel
+
+Paketquelle von Cloudflare und `cloudflared`:
+
+```sh
+mkdir -p --mode=0755 /usr/share/keyrings
+```
+
+```sh
+curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg | tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
+```
+
+```sh
+echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' | tee /etc/apt/sources.list.d/cloudflared.list
+```
+
+```sh
+apt update && apt install -y cloudflared
+```
+
+Im Cloudflare-Dashboard: *Zero Trust* › *Networks* › *Tunnels* › *Create a tunnel* › *Cloudflared*, Name `wow-auktionen`. Das Dashboard zeigt einen Befehl mit einem langen Token; davon nur diesen Teil im Container ausführen:
+
+```sh
+cloudflared service install <TOKEN>
+```
+
+Im Dashboard steht der Tunnel dann auf *Healthy*. Weiter im Tunnel unter *Public Hostname* › *Add*: Subdomain `auktionen`, Domain `<deine-domain>`, *Service Type* `HTTP`, *URL* `127.0.0.1:8787`.
+
+Bis Teil B läuft, antwortet `https://auktionen.<deine-domain>` mit einem Fehler 502: Der Tunnel steht, der Server noch nicht.
+
+**Optional: Cloudflare Access** (Anmeldung per E-Mail vor der Seite, zusätzlich zum Token): *Zero Trust* › *Access* › *Applications* › *Add* › *Self-hosted*, Adresse `auktionen.<deine-domain>`, Regel *Allow* für deine E-Mail (und die deiner Freunde). Schickt der Uploader vom PC weiter Spiel-Scans, braucht der Pfad `/api/upload` eine eigene Regel mit *Bypass*; den Token prüft der Server dort weiterhin. Der stündliche Abruf geht direkt an `127.0.0.1` und ist davon nicht betroffen.
+
+---
+
+## Teil B: Dienste starten (nach dem Merge)
+
+### B1 Neuen Stand holen
+
+```sh
+runuser -u auktionen -- git -C /opt/wow-auktionen/app pull --ff-only
+```
+
+### B2 Server als Dienst
 
 ```sh
 cp /opt/wow-auktionen/app/deploy/wow-auktionen.service /opt/wow-auktionen/app/deploy/wow-auktionen-abruf.service /opt/wow-auktionen/app/deploy/wow-auktionen-abruf.timer /etc/systemd/system/
@@ -60,32 +204,19 @@ systemctl enable --now wow-auktionen.service
 systemctl status wow-auktionen.service --no-pager
 ```
 
-Prüfen, ob er antwortet (401 heißt: läuft, will eine Anmeldung; `curl` fehlt in manchen Vorlagen: `apt install curl`):
+Lokal prüfen; `401` heißt: läuft und will eine Anmeldung.
 
 ```sh
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8787/api/status
 ```
 
-Startet der Dienst mit `status=226/NAMESPACE` nicht, verträgt der Container die Härtung nicht (sollte mit Nesting gehen). Dann abschalten:
+Den Timer noch nicht einschalten: Der Import in B3 geht nur in eine Datenbank ohne Scans.
 
-```sh
-systemctl edit wow-auktionen.service
-```
+### B3 Daten von Cloudflare umziehen
 
-und dort eintragen (dasselbe für `wow-auktionen-abruf.service`):
+Wer den bisherigen Verlauf nicht braucht, überspringt das.
 
-```ini
-[Service]
-ProtectSystem=no
-ProtectHome=no
-PrivateTmp=no
-```
-
-## 2. Daten von Cloudflare umziehen (wenn gewünscht)
-
-Am besten vor dem ersten Abruf: Der Import geht nur in eine Datenbank ohne Scans.
-
-**Export, am einfachsten auf dem PC** im Ordner dieses Repos (Node ist dort ohnehin für `npm test`; `wrangler login` öffnet den Browser für die Cloudflare-Anmeldung). Vorher den Uploader stoppen oder keinen Vollscan machen, damit nichts dazwischenkommt:
+**Export auf dem PC**, im Ordner dieses Repos (Node ist dort für `npm test` ohnehin da; `wrangler login` öffnet den Browser). Vorher keinen Vollscan mehr hochladen, damit nichts dazwischenkommt:
 
 ```powershell
 npx wrangler login
@@ -95,9 +226,9 @@ npx wrangler login
 npx wrangler d1 export wow-auktionen --remote --output d1.sql
 ```
 
-Im Container ginge es auch, braucht dann aber `npm ci` (wrangler) und ein API-Token mit D1-Leserecht in `CLOUDFLARE_API_TOKEN` und `CLOUDFLARE_ACCOUNT_ID`; der Weg über den PC ist kürzer. Während des Exports beantwortet D1 kurz keine anderen Anfragen.
+Während des Exports beantwortet D1 kurz keine anderen Anfragen. (Im Container ginge es auch, braucht dann aber `npm ci` und ein API-Token mit D1-Leserecht in `CLOUDFLARE_API_TOKEN` und `CLOUDFLARE_ACCOUNT_ID`.)
 
-**In den Container bringen**, z. B. vom Proxmox-Host aus (`<ID>` = Nummer des Containers):
+**In den Container**, vom Proxmox-Host aus (Datei vorher vom PC auf den Host kopieren, z. B. mit `scp`; `<ID>` ist die Nummer des Containers):
 
 ```sh
 pct push <ID> d1.sql /var/lib/wow-auktionen/d1.sql
@@ -106,13 +237,7 @@ pct push <ID> d1.sql /var/lib/wow-auktionen/d1.sql
 **Einspielen**, im Container:
 
 ```sh
-systemctl stop wow-auktionen-abruf.timer wow-auktionen.service
-```
-
-Hat der Server schon eine Datenbank mit Scans angelegt (z. B. weil der Abruf schon lief), sie erst wegräumen:
-
-```sh
-mkdir -p /var/lib/wow-auktionen/alt && mv /var/lib/wow-auktionen/auktionen.db* /var/lib/wow-auktionen/alt/
+systemctl stop wow-auktionen.service
 ```
 
 ```sh
@@ -123,7 +248,13 @@ chown auktionen:auktionen /var/lib/wow-auktionen/d1.sql
 runuser -u auktionen -- node --disable-warning=ExperimentalWarning /opt/wow-auktionen/app/scripts/d1-import.mjs /var/lib/wow-auktionen/d1.sql
 ```
 
-Es meldet die Zeilen je Tabelle und `Prüfung: ok`. Dann:
+Es meldet die Zeilen je Tabelle und `Prüfung: ok`. Meldet es „enthält schon Daten“, lief schon ein Abruf; dann die Datenbank wegräumen und noch einmal:
+
+```sh
+mkdir -p /var/lib/wow-auktionen/alt && mv /var/lib/wow-auktionen/auktionen.db* /var/lib/wow-auktionen/alt/
+```
+
+Danach:
 
 ```sh
 systemctl start wow-auktionen.service
@@ -133,7 +264,7 @@ systemctl start wow-auktionen.service
 rm /var/lib/wow-auktionen/d1.sql
 ```
 
-## 3. Abruf einmal von Hand, dann jede Stunde
+### B4 Abruf von Hand, dann jede Stunde
 
 ```sh
 systemctl start wow-auktionen-abruf.service
@@ -143,7 +274,7 @@ systemctl start wow-auktionen-abruf.service
 journalctl -u wow-auktionen-abruf.service -n 20 --no-pager
 ```
 
-Dort steht je Haus eine Zeile mit Stand, Auktionen und „hochgeladen“. Dann den Timer einschalten:
+Erwartet: je Haus eine Zeile mit Stand, Auktionen und „hochgeladen“. Dann den Timer:
 
 ```sh
 systemctl enable --now wow-auktionen-abruf.timer
@@ -153,21 +284,79 @@ systemctl enable --now wow-auktionen-abruf.timer
 systemctl list-timers wow-auktionen-abruf.timer --no-pager
 ```
 
-War der Container zur vollen Stunde aus, holt `Persistent=true` den verpassten Abruf nach dem Start nach.
+War der Container zur Minute 45 aus, holt `Persistent=true` den Abruf nach dem Start nach.
 
-## 4. Logs
+### B5 Über die Domain
+
+`https://auktionen.<deine-domain>` im Browser öffnen, mit dem `AH_TOKEN` anmelden. Die Übersicht zeigt drei Häuser; *Beide Häuser* vergleicht Horde mit Neutral (oben umstellbar).
+
+### B6 Uploader und conUI
+
+Mit dem stündlichen Abruf braucht es die Spiel-Scans nicht mehr. Auf dem PC im Ordner des Repos den Autostart entfernen:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Entfernen
+```
+
+In conUI: Einstellungen › Auktionshaus › *Vollscans für eine Webseite speichern* aus.
+
+Wer doch weiter Spiel-Scans schicken will, stellt den Uploader stattdessen auf die neue Adresse um (der Token in `uploader\config.json` muss dann dem `AH_TOKEN` im Container entsprechen; mit Cloudflare Access den Bypass für `/api/upload` nicht vergessen):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Url https://auktionen.<deine-domain>
+```
+
+### B7 Freunde
+
+Einen Token erzeugen (im Container):
 
 ```sh
-journalctl -u wow-auktionen.service -f
+node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"
 ```
+
+In `/etc/wow-auktionen.env` eintragen, z. B. `LESE_TOKENS=Anna:<token>,Ben:<token>`, dann:
+
+```sh
+systemctl restart wow-auktionen.service
+```
+
+Der Freund meldet sich auf `https://auktionen.<deine-domain>` mit seinem Token an; unten steht dann „Mit Lesezugang angemeldet“. Zugang beenden: Eintrag löschen, neu starten. Die Regeln (jeder Token nur einmal, nie der `AH_TOKEN`) stehen in der README unter *Freunde einladen*.
+
+---
+
+## Prüfen
+
+Beide Dienste und der nächste Abruf:
+
+```sh
+systemctl status wow-auktionen.service --no-pager
+```
+
+```sh
+systemctl list-timers wow-auktionen-abruf.timer --no-pager
+```
+
+Die letzten Abrufe (jeder etwa 3 s, drei Zeilen „hochgeladen“):
 
 ```sh
 journalctl -u wow-auktionen-abruf.service --since today --no-pager
 ```
 
-Ungültige Einträge in `LESE_TOKENS` meldet der Server dort einmal („LESE_TOKENS: … ungültige Einträge übergangen“, nie der Token).
+Der Server selbst (Fehler, Warnungen zu `LESE_TOKENS`):
 
-## 5. Update
+```sh
+journalctl -u wow-auktionen.service -f
+```
+
+Nach der nächsten Minute 45: Auf der Übersicht steht bei jedem Haus ein Scan von vor wenigen Minuten (Blizzards Stand ist von etwa :37).
+
+Größe der Datenbank:
+
+```sh
+du -sh /var/lib/wow-auktionen
+```
+
+## Update
 
 ```sh
 runuser -u auktionen -- git -C /opt/wow-auktionen/app pull --ff-only
@@ -177,76 +366,41 @@ runuser -u auktionen -- git -C /opt/wow-auktionen/app pull --ff-only
 systemctl restart wow-auktionen.service
 ```
 
-`npm ci` ist nicht nötig: Server und Abruf brauchen nur Node; `node_modules` dient nur den Tests und wrangler. Der Abruf nimmt beim nächsten Lauf von selbst die neue Fassung. Haben sich Dateien in `deploy/` geändert, sie wie in Schritt 1 neu kopieren und `systemctl daemon-reload`.
+`npm ci` ist nicht nötig: Server und Abruf brauchen nur Node; `node_modules` dient nur den Tests und wrangler. Der Abruf nimmt beim nächsten Lauf von selbst die neue Fassung. Haben sich Dateien in `deploy/` geändert, sie wie in B2 neu kopieren und `systemctl daemon-reload`.
 
-## 6. Uploader auf dem PC
+## Typische Fehler
 
-Läuft der stündliche Abruf, braucht es die Spiel-Scans nicht mehr. Zwei Wege:
-
-**Abschalten** (Autostart entfernen; in conUI dann Einstellungen › Auktionshaus › *Vollscans für eine Webseite speichern* aus):
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Entfernen
-```
-
-**Oder auf die neue Adresse umstellen** (sobald der Server von außen erreichbar ist, siehe 8; der Token bleibt):
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Url https://auktionen.<deine-domain>
-```
-
-Nicht an beide Seiten schicken: Der Uploader kennt nur eine Adresse.
-
-## 7. Freunde (Lesezugang)
-
-Wie in der README beschrieben, nur steht `LESE_TOKENS` jetzt in `/etc/wow-auktionen.env` (Einträge mit Komma trennen). Danach:
+**Dienst startet nicht, `status=226/NAMESPACE`:** Der Container verträgt die Härtung nicht (mit Nesting sollte sie gehen). Abschalten:
 
 ```sh
-systemctl restart wow-auktionen.service
+systemctl edit wow-auktionen.service
 ```
 
-Zugang beenden: Eintrag löschen, neu starten.
+dort eintragen, speichern, und dasselbe für `wow-auktionen-abruf.service`:
 
-## 8. Von außen erreichbar: Cloudflare Tunnel
-
-Der Server lauscht nur auf `127.0.0.1:8787`. Ein Cloudflare Tunnel verbindet ihn von innen nach außen, ohne offenen Port am Router. Dafür braucht es eine eigene Domain, die bei Cloudflare liegt (Nameserver bei Cloudflare, kostenlos).
-
-`cloudflared` aus Cloudflares Paketquelle installieren:
-
-```sh
-mkdir -p --mode=0755 /usr/share/keyrings
-```
-
-```sh
-curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg | tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
-```
-
-```sh
-echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' | tee /etc/apt/sources.list.d/cloudflared.list
-```
-
-```sh
-apt-get update && apt-get install -y cloudflared
-```
-
-Im Cloudflare-Dashboard: *Zero Trust* › *Networks* › *Tunnels* › *Create a tunnel* › *Cloudflared*, Name z. B. `wow-auktionen`. Das Dashboard zeigt dann den Befehl mit dem Token; im Container:
-
-```sh
-cloudflared service install <TOKEN>
-```
-
-Im selben Tunnel unter *Public Hostname*: Subdomain (z. B. `auktionen`) und Domain wählen, *Service* `HTTP`, *URL* `127.0.0.1:8787`.
-
-Dann dem Server sagen, dass er hinter einem Proxy mit https steht (für das Secure-Cookie), und neu starten:
-
-```sh
-echo 'TRUST_PROXY=1' >> /etc/wow-auktionen.env
+```ini
+[Service]
+ProtectSystem=no
+ProtectHome=no
+PrivateTmp=no
 ```
 
 ```sh
 systemctl restart wow-auktionen.service
 ```
 
-`TRUST_PROXY=1` nur mit Tunnel setzen: Dann glaubt der Server dem Header `X-Forwarded-Proto`. Da er nur auf 127.0.0.1 lauscht, erreicht ihn sonst niemand direkt. Cloudflare Access lässt sich wie in der README davorsetzen (dann `/api/upload` mit *Bypass*, falls der Uploader vom PC schickt).
+**Dienst startet nicht, `status=203/EXEC`:** Node liegt nicht unter `/usr/bin/node` (`command -v node` zeigt, wo). A3 wiederholen.
 
-**Ohne eigene Domain**, nur als Hinweis: ein *Quick Tunnel* (`cloudflared tunnel --url http://127.0.0.1:8787`) gibt eine zufällige `trycloudflare.com`-Adresse, die bei jedem Start wechselt und keinen Betrieb verspricht; Tailscale (nur eigene Geräte und eingeladene Freunde); oder eine Portweiterleitung am Router mit DynDNS und einem Reverse-Proxy mit Let's-Encrypt-Zertifikat.
+**`/api/status` antwortet 503:** `AH_TOKEN` fehlt in `/etc/wow-auktionen.env` oder ist kürzer als 20 Zeichen. Eintragen, `systemctl restart wow-auktionen.service`.
+
+**Abruf meldet `Token: HTTP 401`:** `BLIZZARD_CLIENT_ID` oder `BLIZZARD_CLIENT_SECRET` falsch.
+
+**Abruf meldet `Upload …: HTTP 401`:** Der Server kennt einen anderen `AH_TOKEN` als der Abruf; beide lesen dieselbe Datei, also nach einer Änderung den Server neu starten.
+
+**Abruf meldet „keine Auktionen“ oder „verschiedenen Ständen“:** Blizzard lieferte ein leeres Haus oder war mitten im Schreiben; für dieses Haus gibt es diese Stunde keinen Scan, der nächste Abruf holt es. Hält es an, `journalctl -u wow-auktionen-abruf.service` lesen.
+
+**Die Domain zeigt 502:** Der Tunnel steht, der Server antwortet nicht. `systemctl status wow-auktionen.service` und lokal mit `curl` prüfen (B2). Im Dashboard muss die *URL* `127.0.0.1:8787` sein, *Service Type* `HTTP` (nicht HTTPS).
+
+**Cookie ohne `Secure`** (in den Entwicklerwerkzeugen des Browsers zu sehen): `TRUST_PROXY=1` fehlt oder der Server wurde danach nicht neu gestartet. Die Anmeldung klappt auch so, das Cookie ginge dann nur auch über http mit.
+
+**Import meldet „enthält schon Daten“:** siehe B3.
