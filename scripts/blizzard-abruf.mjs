@@ -4,8 +4,8 @@
 //
 //   node scripts/blizzard-abruf.mjs --out <ordner>            je Haus eine JSON-Datei + Zusammenfassung
 //   node scripts/blizzard-abruf.mjs --upload <worker-url>     jedes Haus an <worker-url>/api/upload (AH_TOKEN)
-//     --upload noch NICHT gegen die echte Seite: Sie vergleicht genau zwei Häuser, und der Worker schreibt
-//     bei stündlichen API-Scans zu viele D1-Zeilen. Das kommt mit dem Worker-/Seiten-PR (docs/blizzard-api.md).
+//     Ziel ist der eigene Server (docs/eigener-server.md), dort stündlich per systemd-Timer. Nicht stündlich
+//     an die Cloudflare-Seite: Dort sprengen stündliche API-Scans die D1-Schreibgrenze des Free-Plans.
 //   weitere Schalter: --region eu  --regelsatz PvE  --haeuser 111:Alliance,114:Horde,117:Neutral
 //
 // Zugang aus der Umgebung: BLIZZARD_CLIENT_ID und BLIZZARD_CLIENT_SECRET (Client-Credentials-Flow).
@@ -16,6 +16,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { fillNames } from "./blizzard-namen.mjs";
 
 // Haustiere im Käfig: conUI lässt sie aus, ihr Preis hängt an Art und Stufe, nicht an der Item-ID.
 export const HAUSTIER_KAEFIG = 82800;
@@ -35,7 +36,8 @@ export const STANDARD = { region: "eu", regelsatz: "PvE", locale: "de_DE" };
 
 // Wartezeiten, in Tests auf 0 gesetzt: Pause vor einer Wiederholung (mal Versuch) und vor dem erneuten Abruf
 // eines Hauses, dessen Gegenstände und Waren aus verschiedenen Ständen kamen.
-export const zeiten = { wiederholungMs: 2000, neuAbrufMs: 60000 };
+// Zeitlimits je Anfrage: Token 30 s, Scans 120 s (30–50 MB). Eine Zeitüberschreitung wird wiederholt.
+export const zeiten = { wiederholungMs: 2000, neuAbrufMs: 60000, tokenTimeoutMs: 30_000, scanTimeoutMs: 120_000 };
 // Liegen die Last-Modified von Gegenständen und Waren weiter auseinander, sind es zwei Stände.
 export const MAX_STAND_ABSTAND = 600;
 
@@ -87,29 +89,38 @@ export function umrechnen({ auctions = [], commodities = [], house, kind, at, at
 // Abruf
 // ---------------------------------------------------------------------------
 
+// Führt tun() bis zu versuche-mal aus. tun wirft mit .final = true, wenn sich Wiederholen nicht lohnt (4xx).
 async function mitWiederholung(tun, versuche = 3) {
   for (let i = 1; ; i++) {
     try {
-      const res = await tun();
-      if ((res.status === 429 || res.status >= 500) && i < versuche) throw new Error("HTTP " + res.status);
-      return res;
+      return await tun();
     } catch (err) {
-      if (i >= versuche) throw err;
+      if (err.final || i >= versuche) throw err;
       await new Promise((r) => setTimeout(r, zeiten.wiederholungMs * i));
     }
   }
 }
+const abrufFehler = (text, final = false) => Object.assign(new Error(text), { final });
+const zeitText = (err, ms) => (err?.name === "TimeoutError" ? `keine Antwort nach ${ms / 1000} s` : err?.message || String(err));
 
 export async function holeToken(region, id = process.env.BLIZZARD_CLIENT_ID, secret = process.env.BLIZZARD_CLIENT_SECRET) {
   if (!id || !secret) throw new Error("BLIZZARD_CLIENT_ID und BLIZZARD_CLIENT_SECRET fehlen in der Umgebung");
   const host = region === "cn" ? "https://oauth.battlenet.com.cn" : "https://oauth.battle.net";
-  const res = await mitWiederholung(() => fetch(host + "/token", {
-    method: "POST",
-    headers: { Authorization: "Basic " + Buffer.from(`${id}:${secret}`).toString("base64"), "Content-Type": "application/x-www-form-urlencoded" },
-    body: "grant_type=client_credentials",
-  }));
-  if (!res.ok) throw new Error(`Token: HTTP ${res.status}`);
-  const data = await res.json();
+  const data = await mitWiederholung(async () => {
+    let res;
+    try {
+      res = await fetch(host + "/token", {
+        method: "POST",
+        headers: { Authorization: "Basic " + Buffer.from(`${id}:${secret}`).toString("base64"), "Content-Type": "application/x-www-form-urlencoded" },
+        body: "grant_type=client_credentials",
+        signal: AbortSignal.timeout(zeiten.tokenTimeoutMs),
+      });
+      if (res.ok) return await res.json();
+    } catch (err) {
+      throw abrufFehler(`Token: ${zeitText(err, zeiten.tokenTimeoutMs)}`);
+    }
+    throw abrufFehler(`Token: HTTP ${res.status}`, !(res.status === 429 || res.status >= 500));
+  });
   if (!data.access_token) throw new Error("Token: keine access_token in der Antwort");
   return data.access_token;
 }
@@ -121,13 +132,20 @@ async function apiGet(token, region, pfad, { namespace, locale, seit } = {}) {
   if (locale) url.searchParams.set("locale", locale);
   const headers = { Authorization: "Bearer " + token };
   if (seit) headers["If-Modified-Since"] = seit;
-  const res = await mitWiederholung(() => fetch(url, { headers }));
-  const lastModified = res.headers.get("last-modified");
-  if (res.status === 304) return { status: 304, daten: null, lastModified, bytes: 0 };
-  // Den Pfad melden, nie die Header (darin steht der Token).
-  if (!res.ok) throw new Error(`${pfad}: HTTP ${res.status}`);
-  const text = await res.text();
-  return { status: 200, daten: JSON.parse(text), lastModified, bytes: Buffer.byteLength(text) };
+  // Den Pfad melden, nie die Header (darin steht der Token). Das Zeitlimit gilt auch fürs Lesen des Körpers.
+  return mitWiederholung(async () => {
+    let res, text;
+    try {
+      res = await fetch(url, { headers, signal: AbortSignal.timeout(zeiten.scanTimeoutMs) });
+      if (res.status === 304) return { status: 304, daten: null, lastModified: res.headers.get("last-modified"), bytes: 0 };
+      if (res.ok) text = await res.text();
+      else await res.arrayBuffer().catch(() => {});
+    } catch (err) {
+      throw abrufFehler(`${pfad}: ${zeitText(err, zeiten.scanTimeoutMs)}`);
+    }
+    if (!res.ok) throw abrufFehler(`${pfad}: HTTP ${res.status}`, !(res.status === 429 || res.status >= 500));
+    return { status: 200, daten: JSON.parse(text), lastModified: res.headers.get("last-modified"), bytes: Buffer.byteLength(text) };
+  });
 }
 
 const unix = (httpDatum) => {
@@ -219,6 +237,12 @@ function argumente(argv) {
     else if (name === "--region") opt.region = wert().toLowerCase();
     else if (name === "--regelsatz") opt.regelsatz = wert();
     else if (name === "--haeuser") opt.haeuser = wert();
+    else if (name === "--nur-namen") opt.nurNamen = true;
+    else if (name === "--ohne-namen") opt.ohneNamen = true;
+    else if (name === "--namen-max") {
+      opt.namenMax = Number(wert());
+      if (!Number.isSafeInteger(opt.namenMax) || opt.namenMax < 0) throw new Error("--namen-max braucht eine Zahl");
+    } else if (name === "--namen-cache") opt.namenCache = wert();
     else if (name === "--help" || name === "-h") opt.hilfe = true;
     else throw new Error(`unbekannter Schalter ${name}`);
   }
@@ -227,14 +251,17 @@ function argumente(argv) {
 
 const HILFE = `Aufruf: node scripts/blizzard-abruf.mjs [--out <ordner>] [--upload <worker-url>]
          [--region eu|us] [--regelsatz ${Object.keys(REGELSAETZE).join("|")}] [--haeuser 111:Alliance,...]
-Umgebung: BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET; für --upload AH_TOKEN.
---upload noch nicht gegen die echte Seite: Sie vergleicht genau zwei Häuser (hier sind es drei), und
-stündliche API-Scans sprengen heute die D1-Schreibgrenze. Erst nach dem Worker-/Seiten-PR, siehe
-docs/blizzard-api.md.`;
+         [--ohne-namen] [--namen-max 300] [--namen-cache <datei>]
+       node scripts/blizzard-abruf.mjs --upload <url> --nur-namen     erste volle Befüllung der Namen
+Umgebung: BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET; für --upload AH_TOKEN; NAMEN_CACHE (Negativ-Cache).
+Mit --upload holt es nach den Scans fehlende Gegenstandsnamen (höchstens --namen-max IDs, 2 Minuten);
+ein Fehler dabei ändert nichts an den Scans.
+--upload ist für den eigenen Server gedacht (docs/eigener-server.md). Nicht stündlich an die
+Cloudflare-Seite: Dort sprengen stündliche API-Scans die D1-Schreibgrenze des Free-Plans.`;
 
 export async function main(argv = process.argv.slice(2)) {
   const opt = argumente(argv);
-  if (opt.hilfe || (!opt.out && !opt.upload)) {
+  if (opt.hilfe || (!opt.out && !opt.upload) || (opt.nurNamen && !opt.upload)) {
     console.log(HILFE);
     return opt.hilfe ? 0 : 2;
   }
@@ -250,6 +277,20 @@ export async function main(argv = process.argv.slice(2)) {
   if (opt.upload && !ahToken) throw new Error("--upload braucht AH_TOKEN in der Umgebung");
   const { ruleset, haeuser } = waehleHaeuser(opt.regelsatz, opt.haeuser);
   const token = await holeToken(opt.region);
+  const namen = (full) => fillNames({ serverUrl: opt.upload, ahToken, token, region: opt.region, full,
+    maxIds: opt.namenMax ?? 300, cachePath: opt.namenCache ?? process.env.NAMEN_CACHE ?? null });
+  const namenZeile = (r) => `Namen: ${r.missingBefore} ohne Namen, ${r.names.length} gefunden, ${r.notFound.length} bei Blizzard unbekannt` +
+    (r.skipped ? `, ${r.skipped} erst später wieder (Negativ-Cache)` : "") + `, ${r.written} geschrieben, ${r.requests} Anfragen, ${(r.ms / 1000).toFixed(1)} s` +
+    (r.failed?.length ? `, ${r.failed.length} gescheitert (nächster Lauf)` : "") +
+    (r.timedOut ? `, Zeitgrenze erreicht: ${r.open} noch offen (holt der stündliche Abruf)` : "");
+  const namenMelden = (r) => {
+    console.log(namenZeile(r));
+    for (const w of r.warnings ?? []) console.error(`Namen: ${w}`);
+  };
+  if (opt.nurNamen) {
+    namenMelden(await namen(true));
+    return 0;
+  }
   if (opt.out) mkdirSync(resolve(opt.out), { recursive: true });
   let fehler = 0;
   for (const { hausId, kind } of haeuser) {
@@ -269,12 +310,20 @@ export async function main(argv = process.argv.slice(2)) {
       }
       if (opt.upload) {
         const antwort = await hochladen(opt.upload, ahToken, r.scan);
-        zeile += antwort.duplicate ? "  hochgeladen (schon da)" : `  hochgeladen (Tage ${antwort.written?.days}, Namen ${antwort.written?.items})`;
+        zeile += antwort.duplicate ? "  hochgeladen (schon da)" : `  hochgeladen (Tage ${antwort.written?.days}, neue Gegenstände ${antwort.written?.items})`;
       }
       console.log(zeile);
     } catch (err) {
       fehler++;
       console.error(`Haus ${hausId} (${kind}): ${err.message}`);
+    }
+  }
+  // Fehlende Namen nach den Scans, begrenzt. Scheitert das, bleiben die Scans, wie sie sind.
+  if (opt.upload && !opt.ohneNamen && (opt.namenMax ?? 300) > 0) {
+    try {
+      namenMelden(await namen(false));
+    } catch (err) {
+      console.error(`Namen: ${err.message} (die Scans sind davon nicht betroffen)`);
     }
   }
   return fehler ? 1 : 0;

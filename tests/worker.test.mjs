@@ -2,6 +2,8 @@
 // „wrangler dev“ mit einer frischen lokalen D1-Datenbank (Upload, doppelte Scans, Tageszeilen,
 // Suche, Gegenstand, Scans, Anmeldung, Aufräumen). Auf Windows schickt danach der echte Uploader
 // (uploader/ah-uploader.ps1 -Einmal) einen Scan aus einer nachgebauten EldoUI.lua.
+// tests/server.test.mjs lässt dieselben Fälle gegen den eigenen Node-Server (server/server.mjs) laufen
+// (WORKER_RUNTIME=node): derselbe Worker, SQLite statt D1.
 //   npm test
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -9,7 +11,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import worker, { checkSnapshot, berlinDay, readerTokens, parseReaderTokens } from "../src/worker.js";
+import worker, { checkSnapshot, checkNames, berlinDay, readerTokens, parseReaderTokens } from "../src/worker.js";
 import { umrechnen, hochladen } from "../scripts/blizzard-abruf.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -18,8 +20,9 @@ const TOKEN = "test-token-0123456789-abcdefghij";
 // Lesezugänge für wrangler dev: zwei gültige, davor ein kaputter Eintrag und einer mit zu kurzem Token.
 const FRIEND = "freund-token-0123456789-abcdefghij", SECOND = "zweiter-token-0123456789-abcdefghij";
 const READERS = `kaputt,Kurz:zu-kurz,Freund:${FRIEND},Zweiter:${SECOND}`;
+const RUNTIME = process.env.WORKER_RUNTIME === "node" ? "node" : "wrangler";
 const PORT = 8790 + Math.floor(Math.random() * 100);
-const BASE = `http://127.0.0.1:${PORT}`;
+let BASE = `http://127.0.0.1:${PORT}`;
 
 const snap = (house, kind, at, items, listings = items.length) => ({ v: 1, house, kind, at, listings, items });
 const N = "Region-PvE - Neutral", H = "Region-PvE - Horde";
@@ -37,6 +40,25 @@ test("checkSnapshot: conUI's format passes, broken ones name the problem", () =>
   assert.match(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 5, 1]]), D), /6 Felder/);
   assert.match(checkSnapshot(snap(N, "Neutral", D, [[1.5, "x", 1, 5, 1, 1]]), D), /ID/);
   assert.equal(checkSnapshot(snap(N, "Neutral", D, [[19019, "Donnerzorn", 5, 3000000000, 1, 1]]), D), null);
+  // Obergrenzen unter 2^53, weit über allem Echten.
+  assert.match(checkSnapshot(snap(N, "Neutral", D, [], 1e17), D), /listings/);
+  assert.match(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 5, 1e11, 1]]), D), /Stück/);
+  assert.match(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 5, 1, 1e9]]), D), /Angebote/);
+  assert.match(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 1e14, 1, 1]]), D), /Preis/);
+  assert.equal(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 1e12, 1e9, 1e7]], 5e7), D), null);
+});
+
+test("checkNames: only [ID, name, quality] with sane values", () => {
+  assert.equal(checkNames({ items: [[2589, "Leinenstoff", 1], [25, "x", null]] }), null);
+  for (const [items, why] of [
+    [[[0, "x", 1]], /ID/], [[[1.5, "x", 1]], /ID/], [[["7", "x", 1]], /ID/], [[[-3, "x", 1]], /ID/],
+    [[[1, "", 1]], /Name/], [[[1, null, 1]], /Name/], [[[1, "x".repeat(201), 1]], /Name/],
+    [[[1, "x", -1]], /Qualität/], [[[1, "x", 10]], /Qualität/], [[[1, "x", "3"]], /Qualität/], [[[1, "x", 2.5]], /Qualität/],
+    [[[1, "x"]], /3 Felder/], [[{ id: 1 }], /3 Felder/],
+  ]) assert.match(checkNames({ items }), why, JSON.stringify(items));
+  assert.match(checkNames({}), /items/);
+  assert.match(checkNames(null), /items/);
+  assert.match(checkNames({ items: Array(100001).fill([1, "x", 1]) }), /items/);
 });
 
 test("berlinDay: the calendar day in Berlin, also in summer time", () => {
@@ -152,8 +174,19 @@ test("without the AH_TOKEN secret the API stays closed", async () => {
 // ---------------------------------------------------------------------------
 // Gegen wrangler dev
 // ---------------------------------------------------------------------------
-let dev;
+let dev, nodeServer;
 before(async () => {
+  if (RUNTIME === "node") {
+    // Ohne KEEP_DAILY_DAYS wie bei wrangler dev: dieselben Fälle, dieselben Erwartungen.
+    const { buildServer } = await import("../server/server.mjs");
+    const dir = join(TMP, "node-" + process.pid);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    nodeServer = buildServer({ db: join(dir, "test.db"), workerEnv: { AH_TOKEN: TOKEN, LESE_TOKENS: READERS } });
+    await new Promise((r) => nodeServer.listen(0, "127.0.0.1", r));
+    BASE = `http://127.0.0.1:${nodeServer.address().port}`;
+    return;
+  }
   rmSync(join(TMP, "state"), { recursive: true, force: true });
   mkdirSync(TMP, { recursive: true });
   const bin = join(ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
@@ -173,7 +206,12 @@ before(async () => {
   throw new Error("wrangler dev startet nicht:\n" + out);
 });
 
-after(() => {
+after(async () => {
+  if (nodeServer) {
+    nodeServer.closeAllConnections();
+    await new Promise((r) => nodeServer.close(r));
+    rmSync(join(TMP, "node-" + process.pid), { recursive: true, force: true });
+  }
   if (!dev) return;
   if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(dev.pid), "/T", "/F"], { stdio: "ignore" });
   else dev.kill();
@@ -317,8 +355,8 @@ test("dev: friends with a read token read everything and upload nothing", async 
   assert.equal((await call("/api/scan?house=1", { headers: cookie })).status, 200);
 });
 
-test("dev: scans older than 21 days leave, the days stay", async () => {
-  const later = D + 30 * 86400;
+test("dev: scans older than 30 days (KEEP_SCAN_DAYS) leave, the days stay", async () => {
+  const later = D + 32 * 86400;
   const r = await upload(snap(N, "Neutral", later, [[2589, "Leinenstoff", 1, 70, 3, 1]]));
   assert.ok(r.data.written.removedScans >= 4, JSON.stringify(r.data));
   const st = await call("/api/status");
@@ -368,6 +406,47 @@ test("dev: a scan from the Blizzard API (scripts/blizzard-abruf.mjs) goes in lik
   const back = await call(`/api/scan?house=${r.house}`);
   assert.deepEqual([back.data.at, back.data.at_items, back.data.at_commodities, back.data.refetched, back.data.src], [at + 7200, at + 7199, at + 7200, true, "api"]);
   assert.equal(back.text, JSON.stringify(marked), "stored byte for byte");
+});
+
+test("dev: names from Blizzard fill only gaps, game names win, nothing is written twice", async () => {
+  // Nach dem API-Scan oben hat 1080 keinen Namen, 2589 (Leinenstoff) einen aus einem Spiel-Scan.
+  const missing = await call("/api/names?missing=1");
+  assert.equal(missing.status, 200);
+  assert.ok(missing.data.ids.includes(1080) && !missing.data.ids.includes(2589), JSON.stringify(missing.data).slice(0, 200));
+  const post = (items, headers = auth) => call("/api/names", { method: "POST", body: { items }, headers });
+  // Nur mit vollem Zugang.
+  const friend = await call("/api/login", { method: "POST", body: { token: FRIEND }, headers: {} });
+  const cookie = { Cookie: friend.headers.get("set-cookie").split(";")[0] };
+  assert.equal((await post([[1080, "x", 1]], cookie)).status, 403);
+  assert.equal((await post([[1080, "x", 1]], { Authorization: `Bearer ${FRIEND}` })).status, 403);
+  assert.equal((await post([[1080, "", 1]])).status, 400);
+  assert.equal((await post([[1080, "x", 12]])).status, 400);
+  // Füllt die Lücke, lässt den Spielnamen stehen.
+  let r = await post([[1080, "Schwarzes Kristallglas", 2], [2589, "Leinenstoff (API)", 3]]);
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual([r.data.items, r.data.written], [2, 1]);
+  assert.equal((await call("/api/item/1080")).data.item.name, "Schwarzes Kristallglas");
+  assert.deepEqual([(await call("/api/item/2589")).data.item.name, (await call("/api/item/2589")).data.item.quality], ["Leinenstoff", 1], "the game name wins");
+  // Spielname ohne Qualität: die API ergänzt nur die Qualität, der Name bleibt.
+  await upload(snap("Region-API - Neutral", "Neutral", D + 42 * 86400 + 7300, [[4711, "Spielname", null, 100, 1, 1]]));
+  r = await post([[4711, "API-Name", 2]]);
+  assert.equal(r.data.written, 1);
+  const it = (await call("/api/item/4711")).data.item;
+  assert.deepEqual([it.name, it.quality], ["Spielname", 2]);
+  // Eine ID, die kein Scan kennt, legt dieser Weg nicht an.
+  r = await post([[987654, "Gibt es nicht", 1]]);
+  assert.equal(r.data.written, 0);
+  assert.equal((await call("/api/item/987654")).status, 404);
+  // Dieselben Namen noch einmal: keine Zeile geschrieben (wichtig für die D1-Grenze).
+  r = await post([[1080, "Schwarzes Kristallglas", 2], [2589, "Leinenstoff (API)", 3]]);
+  assert.equal(r.data.written, 0);
+  assert.ok(!(await call("/api/names?missing=1")).data.ids.includes(1080));
+  // Ein späterer Spiel-Scan mit Namen ersetzt den API-Namen.
+  await upload(snap("Region-API - Neutral", "Neutral", D + 43 * 86400, [[1080, "Name aus dem Spiel", 1, 1400, 5, 1]]));
+  assert.equal((await call("/api/item/1080")).data.item.name, "Name aus dem Spiel");
+  // Ein API-Scan ohne Namen löscht keinen.
+  await upload(snap("Region-API - Neutral", "Neutral", D + 43 * 86400 + 3600, [[1080, null, null, 1400, 5, 1]]));
+  assert.equal((await call("/api/item/1080")).data.item.name, "Name aus dem Spiel");
 });
 
 test("dev: the uploader sends a scan from an EldoUI.lua (Windows)", { skip: process.platform !== "win32" }, async () => {

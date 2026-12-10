@@ -2,7 +2,7 @@
 
 Probeabruf vom 10.12.2026 (etwa 15:15–15:30 Uhr UTC) gegen die Game-Data-API von Blizzard für WoW: Forever, EU, mit einem Client-Credentials-Token. Die Zahlen stammen aus diesem Abruf; die Zeiten des nächsten Stands (15:37) und die geänderten Zeilen zwischen zwei Ständen hat die Gegenprüfung gemessen. Rohdaten lagen nur außerhalb des Repos.
 
-> **`--upload` noch nicht gegen die echte Seite.** Das Skript schickt drei Häuser, die Seite vergleicht aber genau zwei (*Beide Häuser* nähme Allianz gegen Neutral statt Horde gegen Neutral), und stündliche API-Scans brauchen mit dem heutigen Worker mehr D1-Schreibzeilen, als der Free-Plan am Tag erlaubt (siehe [Worker-PR](#für-den-späteren-worker--und-seiten-pr)). Erst nach dem Worker-/Seiten-PR.
+> **Betrieb:** Der stündliche Abruf läuft auf dem eigenen Server (`--upload http://127.0.0.1:8787`, systemd-Timer um Minute 45, siehe [docs/eigener-server.md](eigener-server.md)). Dort gibt es keine D1-Grenzen, und die Seite kann drei Häuser. Nicht stündlich an die Cloudflare-Seite: Dort brauchten stündliche API-Scans mehr D1-Schreibzeilen, als der Free-Plan am Tag erlaubt (siehe [unten](#für-den-späteren-worker--und-seiten-pr)).
 
 Das Skript dazu ist `scripts/blizzard-abruf.mjs` ([Aufruf](#das-skript)).
 
@@ -112,9 +112,27 @@ Gzip über die Leitung: `auctions/111` 2,1 MB statt 18,8 MB. Die umgerechneten S
 
 - **32 mit Namen (200), 18 mit 404.** Alle 8 IDs ab 200.000 (Forever-eigene Gegenstände) hatten einen Namen.
 - Alle 18 fehlenden gab es in `static-classic1x-eu` (z. B. 6179 „Freibeuter-Cape“). Mit `locale=en_US` blieben sie 404.
-- Die Antwort enthält `quality.type` (`POOR`, `COMMON`, `UNCOMMON`, `RARE`, `EPIC`, …), das sich auf conUI's Zahlen 0–5 abbilden ließe.
+- Die Antwort enthält `quality.type` (`POOR`, `COMMON`, `UNCOMMON`, `RARE`, `EPIC`, …).
 
-Das Skript holt keine Namen: Der Worker nimmt bei `null` die vorhandenen aus früheren Scans, und ein Name pro Item wären bei 7.000 Gegenständen 7.000 Anfragen. Wer sie später will: einmal `static-forever-eu`, bei 404 `static-classic1x-eu`, und nur für IDs, die noch keinen Namen haben (`/api/names`).
+### Namen über die Such-API (gemessen am 10.12.2026 abends)
+
+`GET /data/wow/search/item?namespace=static-forever-eu&orderby=id&_pageSize=1000&id=[<von>,<bis>]`:
+
+- Bis zu **1.000 Gegenstände je Anfrage**, nach ID sortiert, etwa 1,7 MB und 0,3–1 s. Mehr als 1.000 Treffer werden abgeschnitten (`resultCountCapped`), mit `_page` kommt man nicht weiter; man fragt also mit der nächsten ID hinter dem letzten Treffer weiter.
+- Die Namen stehen in allen Sprachen (`name.de_DE`, …); `locale` wird hier nicht beachtet. Dazu `quality.type`.
+- Für die 7.659 Item-IDs der drei PvE-Häuser: **`static-forever-eu` kennt 4.472** (58 %, 17 Anfragen, 7 s), **`static-classic1x-eu` 6.443** (84 %, 19 Anfragen, 6 s), **zusammen 7.404 (96,7 %)**. 2.932 stehen nur in classic1x. Bei Gegenständen in beiden unterscheiden sich 70 in der Qualität und 52 im Namen (z. B. 2580: forever UNCOMMON, classic1x COMMON); dann gilt forever, denn das ist das Spiel.
+- **255 IDs stehen in keinem Namespace**, auch nicht in `static-classic-eu` oder `static-eu` (Stichprobe von 5). Bis auf eine (7192) sind es neue Forever-Gegenstände ab ID 216.483, wohl neuer als der Stand der statischen Daten. Die benennt nur ein conUI-Scan.
+
+Das Skript (`scripts/blizzard-namen.mjs`):
+
+- Fragt den Server nach den IDs ohne Namen (`GET /api/names?missing=1`) und schickt gefundene Namen an `POST /api/names` (nur mit `AH_TOKEN`, Lesezugang 403).
+- **Erstbefüllung** (`--nur-namen`): Such-API über forever, dann classic1x für den Rest, dann Einzelabruf für das, was die Suche nicht kennt. Gemessen: 7.359 IDs, 28,5 s, 542 Anfragen (etwa 32 Such-Anfragen und 2 × 255 Einzelabrufe für die unbekannten), 7.104 Namen.
+- **Stündlich** nach den Scans: Einzelabruf (`/data/wow/item/{id}`, erst forever, dann classic1x) für höchstens 300 IDs und 2 Minuten, 4 gleichzeitig (gemessen: 300 IDs in 15 s, 394 Anfragen). Ein Fehler dabei ändert nichts an den schon hochgeladenen Scans.
+- 429 und 5xx: bis zu viermal mit wachsender Pause (oder `Retry-After`); 404 heißt „nicht gefunden“. Weit unter Blizzards Grenzen (100/s, 36.000/h).
+- Was in keinem Namespace steht, merkt sich ein **Negativ-Cache** (`NAMEN_CACHE`, auf dem Server `/var/lib/wow-auktionen/namen-cache.json`) und wird erst nach 7 Tagen wieder gefragt.
+- Qualität wie conUI: POOR 0, COMMON 1, UNCOMMON 2, RARE 3, EPIC 4, LEGENDARY 5, ARTIFACT 6, HEIRLOOM 7.
+
+Im Worker: API-Namen füllen nur Lücken (`name IS NULL`, bzw. eine fehlende Qualität); Namen aus Spiel-Scans gehen vor und ersetzen einen API-Namen beim nächsten Scan. Ein Scan ohne Namen (`null`) löscht keinen. Geschrieben wird nur, was eine Lücke füllt: dieselbe Liste ein zweites Mal schreibt 0 Zeilen (geprüft in `tests/worker.test.mjs`). Bei Cloudflare kostete die Erstbefüllung also einmal so viele Schreibzeilen, wie Namen fehlen (hier 7.104), danach nur die neuen.
 
 ## G. Haustiere und reine Gebote
 
@@ -139,14 +157,14 @@ Das Skript lässt beide weg, wie conUI.
 ```sh
 export BLIZZARD_CLIENT_ID=… BLIZZARD_CLIENT_SECRET=…
 node scripts/blizzard-abruf.mjs --out ./scans                       # je Haus eine JSON-Datei
-AH_TOKEN=… node scripts/blizzard-abruf.mjs --upload https://wow-auktionen.<subdomain>.workers.dev
+AH_TOKEN=… node scripts/blizzard-abruf.mjs --upload http://127.0.0.1:8787   # an den eigenen Server
 node scripts/blizzard-abruf.mjs --out ./scans --regelsatz RP         # andere Häuser
 node scripts/blizzard-abruf.mjs --out ./scans --haeuser 117:Neutral   # einzelne Häuser
 ```
 
-- `--upload` erst nach dem Worker-/Seiten-PR gegen die echte Seite (siehe oben). Die Adresse wird vor dem ersten Download geprüft (`https://…`).
+- `--upload` an den eigenen Server (siehe oben), nicht stündlich an Cloudflare. Die Adresse wird vor dem ersten Download geprüft (`http://` oder `https://`).
 - Standard: Region `eu`, Regelsatz `PvE` → 111 `Region-PvE - Alliance`, 114 `Region-PvE - Horde`, 117 `Region-PvE - Neutral`, also dieselben Schlüssel wie conUI's Spiel-Scans. Die Zuordnung steht in `REGELSAETZE` im Skript; `--region us` nimmt `dynamic-forever-us`.
-- Pro Haus: Gegenstände und Waren holen und in einen Scan umrechnen, Zeilen nach Item-ID sortiert. Namen und Qualität sind `null`. Stückpreis wie conUI: `floor(buyout / quantity)`, 0 fällt weg. Die Felder:
+- Pro Haus: Gegenstände und Waren holen und in einen Scan umrechnen, Zeilen nach Item-ID sortiert. Namen und Qualität sind im Scan `null`; die Namen kommen getrennt über `/api/names` (siehe F). Stückpreis wie conUI: `floor(buyout / quantity)`, 0 fällt weg. Die Felder:
 
   | Feld | Inhalt | conUI |
   |---|---|---|
@@ -173,7 +191,9 @@ node scripts/blizzard-abruf.mjs --out ./scans --haeuser 117:Neutral   # einzelne
 
 ## Für den späteren Worker- und Seiten-PR
 
-Entschieden (Nutzer, 10.12.2026): API-Scans schreiben `daily` **nur alle 6 Stunden**, mit dem Tiefstpreis als Minimum über die rohen API-Scans seit dem letzten Schreiben. Neue Tiefstpreise werden **nicht** sofort geschrieben. Rohe API-Scans bleiben etwa 2 Tage in `scans`.
+**Stand 10.12.2026 abends: Mit dem eigenen Server (Node + SQLite, [docs/eigener-server.md](eigener-server.md)) entfällt dieser Abschnitt für den Betrieb.** Dort wird `daily` bei jedem Upload geschrieben wie bei Spiel-Scans (nur geänderte Zeilen), ohne 6-h-Drossel und ohne Zeilenbudget; rohe Scans bleiben `KEEP_SCAN_DAYS` (30) Tage, Tageszeilen `KEEP_DAILY_DAYS` (183) Tage. Die Seite kann drei Häuser (Punkt 0 ist erledigt). Das Folgende gilt nur noch, falls API-Scans doch einmal stündlich zu Cloudflare gehen sollen; feste Schreibzeiten (z. B. 0/6/12/18 Uhr Berlin statt „6 h nach dem letzten Schreiben“) wären dann noch zu entscheiden.
+
+Entschieden für Cloudflare (Nutzer, 10.12.2026): API-Scans schreiben `daily` **nur alle 6 Stunden**, mit dem Tiefstpreis als Minimum über die rohen API-Scans seit dem letzten Schreiben. Neue Tiefstpreise werden **nicht** sofort geschrieben. Rohe API-Scans bleiben etwa 2 Tage in `scans`.
 
 **Feld für die Herkunft:** Das Skript setzt `"src": "api"` in jeden Scan. conUI schreibt kein `src`; fehlt es, ist es ein Spiel-Scan. Der heutige Worker duldet das zusätzliche Feld: `checkSnapshot` prüft nur die bekannten Felder, und der Text wird unverändert in `scans.data` gespeichert (geprüft in `tests/worker.test.mjs`, „a scan from the Blizzard API“). So erkennt der Worker-PR auch API-Scans, die vorher hochgeladen wurden.
 
@@ -185,14 +205,14 @@ Damit sind es höchstens 4 Schreibvorgänge je Item, Haus und Tag, also höchste
 
 Was der Worker-PR dann braucht:
 
-0. **Seite: drei Häuser.** `public/app.js` vergleicht heute `houses[1]` mit `houses[0]` (*Beide Häuser*, um Zeile 414 und 464–476), und die Unterschied-Spalte der Gegenstandsseite gibt es nur bei genau zwei Häusern mit Daten. Mit drei Häusern verglichen *Beide Häuser* Allianz mit Neutral. Nötig: wählen, welche zwei Häuser verglichen werden, Standard **Horde gegen Neutral** (der Nutzer spielt Horde); die Unterschied-Spalte darf nicht an genau zwei Häusern hängen.
+0. *(Erledigt, auch für Cloudflare.)* **Seite: drei Häuser.** `public/app.js` verglich `houses[1]` mit `houses[0]` (*Beide Häuser*, um Zeile 414 und 464–476), und die Unterschied-Spalte der Gegenstandsseite gibt es nur bei genau zwei Häusern mit Daten. Mit drei Häusern verglichen *Beide Häuser* Allianz mit Neutral. Nötig: wählen, welche zwei Häuser verglichen werden, Standard **Horde gegen Neutral** (der Nutzer spielt Horde); die Unterschied-Spalte darf nicht an genau zwei Häusern hängen.
 1. `src` in `checkSnapshot` erlauben (nur `"api"` oder fehlend) und als Spalte in `scans` ablegen (`ALTER TABLE scans ADD COLUMN src TEXT`), damit Aufräumen und Abfragen nicht jedes Mal `json_extract` über den ganzen Text brauchen. Die beiden Stände `at_items` und `at_commodities` (und `refetched`) darf er ebenso als Spalten übernehmen; heute stehen sie nur im Text.
 2. `daily` für API-Scans: nur schreiben, wenn seit dem letzten Schreiben aus API-Scans dieses Hauses 6 Stunden vergangen sind. Dafür braucht es diesen Zeitpunkt je Haus (z. B. Spalte `houses.daily_at`). `low` ist dann das Minimum über alle API-Scans des Hauses seit `daily_at` (aus `scans.data`, die 2 Tage dort liegen) und dem bisherigen Tageswert; `last`, `units` und `offers` kommen aus dem neuesten Scan. Achtung beim Tageswechsel (Berlin): Scans vor Mitternacht gehören zum alten Tag. Spiel-Scans schreiben wie bisher immer.
 2a. Die geschriebenen `daily`-Zeilen je Tag mitzählen und sichtbar machen, z. B. in `/api/status` (heute und gestern) und als Log-Zeile je Upload. Dann sieht man, ob der Free-Plan reicht.
-3. Aufräumen: API-Scans älter als 2 Tage löschen, Spiel-Scans weiter nach 21 Tagen. Achtung: Die heutige Regel löscht relativ zum *neuesten* Scan des Hauses; stündliche API-Scans würden sie nicht stören, aber die neue Regel muss nach `src` trennen.
+3. Aufräumen: API-Scans älter als 2 Tage löschen, Spiel-Scans weiter nach `KEEP_SCAN_DAYS` (heute 30) Tagen. Achtung: Die heutige Regel löscht relativ zum *neuesten* Scan des Hauses; stündliche API-Scans würden sie nicht stören, aber die neue Regel muss nach `src` trennen.
 4. *Änderungen* und *Beide Häuser* lesen heute den neuesten Scan bzw. Scans vor 1/7/14 Tagen. Nach 2 Tagen gibt es nur noch Spiel-Scans dort; für „vor 7 Tagen“ also entweder aus `daily` rechnen oder z. B. einen API-Scan pro Tag 21 Tage lang behalten.
 5. Größe: 3 Häuser × 24 × ~200 KB ≈ 14 MB pro Tag in `scans`, bei 2 Tagen ≈ 30 MB (statt etwa 300 MB bei 21 Tagen). Schreibzeilen: höchstens 4 Schreibvorgänge am Tag, der erste etwa 19.300 `daily`-Zeilen für die drei Häuser, die weiteren je etwa 15.000.
-6. Namen: API-Scans bringen keine Namen. Neue Item-IDs landen mit `null` in `items`; ihr Name kommt erst mit einem Spiel-Scan oder aus dem static-Namespace (siehe F).
+6. Namen: API-Scans bringen keine Namen; neue Item-IDs landen mit `null` in `items`. *(Erledigt:* der Abruf holt sie aus dem static-Namespace, siehe F.)
 
 ## Offen
 

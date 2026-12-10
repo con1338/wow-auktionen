@@ -5,6 +5,9 @@
 //   GET  /api/status   die Häuser mit ihrem letzten Scan und die Scans der letzten Wochen
 //   GET  /api/search?q=Leinen
 //   GET  /api/names           alle bekannten Namen [[ID, Name, Qualität], ...]
+//   GET  /api/names?missing=1 die IDs ohne Namen {"ids": [...]} (für den Namensabruf von Blizzard)
+//   POST /api/names           Namen von Blizzards API {"items": [[ID, Name, Qualität], ...]}, nur mit AH_TOKEN;
+//                             füllt nur Lücken, Namen aus Spiel-Scans gehen vor
 //   GET  /api/item/2589
 //   GET  /api/scan?house=1[&before=<Unix-Zeit>]   der ganze Scan als JSON, wie conUI ihn schrieb
 // Die Seiten selbst (public/) liefert Cloudflare ohne diesen Worker aus; sie enthalten keine Daten.
@@ -13,9 +16,18 @@
 // Zeilenumbruch) gibt Freunden einen Lesezugang: alle GET-Endpunkte, aber kein Upload. Das Cookie eines
 // Lesezugangs hängt an dessen Token; wer seinen Eintrag aus LESE_TOKENS löscht, ist sofort abgemeldet.
 //
-// D1 (Free: 100.000 geschriebene Zeilen am Tag): pro Scan eine Zeile in scans (der Text, 21 Tage lang)
+// D1 (Free: 100.000 geschriebene Zeilen am Tag): pro Scan eine Zeile in scans (der Text, KEEP_SCAN_DAYS lang)
 // und pro Gegenstand, Haus und Tag eine Zeile in daily, die spätere Scans desselben Tages nur ändern,
 // wenn sich etwas geändert hat. Ein Vollscan mit 7.000 Gegenständen schreibt also höchstens ~7.000 Zeilen.
+//
+// Derselbe Code läuft auch auf einem eigenen Server (server/server.mjs, SQLite statt D1).
+// Aufbewahrung, per Umgebung einstellbar:
+//   KEEP_SCAN_DAYS   rohe Scans, Standard 30 Tage (gezählt ab dem neuesten Scan des Hauses)
+//   KEEP_DAILY_DAYS  Tageszeilen; ohne die Variable bleiben sie für immer (so bei Cloudflare). Gesetzt löscht
+//                    der erste Upload jedes Berliner Tages einmal alles, was älter ist. Der eigene Server
+//                    setzt 183 (6 Monate), wenn nichts anderes angegeben ist. Bei D1 liest das Löschen die
+//                    ganze Tabelle daily (kein Index auf day, der jede Schreibzeile verteuern würde): einmal am
+//                    Tag so viele Lesezeilen, wie daily Zeilen hat (Free-Plan: 5 Mio. am Tag).
 
 export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS houses (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL)`,
@@ -25,9 +37,16 @@ export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS daily (item INTEGER NOT NULL, house INTEGER NOT NULL, day INTEGER NOT NULL,
      low INTEGER NOT NULL, last INTEGER NOT NULL, units INTEGER NOT NULL, offers INTEGER NOT NULL, seen INTEGER NOT NULL,
      PRIMARY KEY (item, house, day)) WITHOUT ROWID`,
+  // Kleine Merkzettel, z. B. an welchem Tag daily zuletzt aufgeräumt wurde.
+  `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)`,
 ];
 
-const KEEP_SCAN_DAYS = 21;
+const KEEP_SCAN_DAYS = 30;
+// Eine Zahl von Tagen aus der Umgebung (ganz, mindestens 1), sonst fallback.
+export function daysOf(value, fallback) {
+  const n = typeof value === "number" ? value : typeof value === "string" && /^\s*\d+\s*$/.test(value) ? Number(value) : NaN;
+  return Number.isSafeInteger(n) && n >= 1 ? n : fallback;
+}
 // Das neutrale Haus zuerst, dann die Fraktionshäuser: so stehen sie überall in derselben Reihenfolge.
 const HOUSE_ORDER = "ORDER BY h.kind <> 'Neutral', h.key";
 const COOKIE = "ah_sitzung";
@@ -57,9 +76,10 @@ export function checkSnapshot(snap, now = Math.floor(Date.now() / 1000)) {
   if (typeof snap.house !== "string" || snap.house.length < 3 || snap.house.length > 100) return "house fehlt";
   if (!KINDS.has(snap.kind)) return "kind muss Alliance, Horde oder Neutral sein";
   if (!Number.isInteger(snap.at) || snap.at < 1577836800 || snap.at > now + 86400) return "at ist keine plausible Zeit";
-  if (!Number.isInteger(snap.listings) || snap.listings < 0) return "listings fehlt";
+  if (!Number.isInteger(snap.listings) || snap.listings < 0 || snap.listings > 100_000_000) return "listings fehlt";
   if (!Array.isArray(snap.items) || snap.items.length > 200000) return "items fehlt";
-  const whole = (n, min) => Number.isSafeInteger(n) && n >= min;
+  // Obergrenzen weit über allem Echten (Preis bis 1 Mrd. Gold, Stück bis 10 Mrd.), aber unter 2^53.
+  const whole = (n, min, max = 1e13) => Number.isSafeInteger(n) && n >= min && n <= max;
   for (let i = 0; i < snap.items.length; i++) {
     const row = snap.items[i];
     if (!Array.isArray(row) || row.length !== 6) return `items[${i}] hat nicht 6 Felder`;
@@ -67,7 +87,7 @@ export function checkSnapshot(snap, now = Math.floor(Date.now() / 1000)) {
     if (!whole(id, 1)) return `items[${i}]: ID`;
     if (name !== null && (typeof name !== "string" || name.length > 200)) return `items[${i}]: Name`;
     if (quality !== null && !(Number.isInteger(quality) && quality >= 0 && quality <= 9)) return `items[${i}]: Qualität`;
-    if (!whole(low, 1) || !whole(units, 0) || !whole(offers, 0)) return `items[${i}]: Preis, Stück oder Angebote`;
+    if (!whole(low, 1) || !whole(units, 0, 1e10) || !whole(offers, 0, 1e8)) return `items[${i}]: Preis, Stück oder Angebote`;
   }
   return null;
 }
@@ -119,6 +139,7 @@ export function parseReaderTokens(text, fullToken = null) {
     const name = colon < 0 ? "" : entry.slice(0, colon).trim(), token = colon < 0 ? "" : entry.slice(colon + 1).trim();
     if (!name) skip("ohne Name:Token");
     else if (token.length < 20) skip("Token unter 20 Zeichen");
+    else if (token.length > 512) skip("Token über 512 Zeichen");
     else if (/\s/.test(token)) skip("Leerzeichen im Token");
     else if (fullToken !== null && token === fullToken) skip("gleich dem AH_TOKEN");
     else list.push({ name, token });
@@ -216,6 +237,25 @@ async function upload(request, env) {
   if (problem) return fail(400, "Scan abgelehnt: " + problem);
   const db = env.DB;
   const day = berlinDay(snap.at);
+  const keepScans = daysOf(env.KEEP_SCAN_DAYS, KEEP_SCAN_DAYS);
+  // daily aufräumen: höchstens einmal je Berliner Tag (ein Merkzettel in meta), und nur mit KEEP_DAILY_DAYS.
+  // Bei D1 kostet das einmal am Tag so viele geschriebene Zeilen, wie an einem Tag dazukamen.
+  // „Heute“ höchstens einen Tag nach dem Scan: Geht die Uhr des Servers vor, löscht ein Upload sonst alles.
+  // Ein Merkzettel weit in der Zukunft (von so einer Uhr) gilt nicht, sonst würde nie mehr aufgeräumt.
+  const keepDaily = daysOf(env.KEEP_DAILY_DAYS, null);
+  const clockDay = berlinDay(Math.floor(Date.now() / 1000));
+  const today = Math.min(clockDay, day + 1);
+  let cleanDaily = [];
+  if (keepDaily) {
+    const last = await db.prepare("SELECT value FROM meta WHERE key = 'daily_cleaned'").first();
+    if (!last || last.value > clockDay + 1 || last.value < today) {
+      cleanDaily = [
+        db.prepare("DELETE FROM daily WHERE day < ?1").bind(today - keepDaily),
+        db.prepare(`INSERT INTO meta (key, value) VALUES ('daily_cleaned', ?1)
+          ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(today),
+      ];
+    }
+  }
   const houseOf = (param) => `(SELECT id FROM houses WHERE key = ${param})`;
   // Alles in einem Batch, und der ist bei D1 eine Transaktion: schlägt ein Teil fehl, steht auch der Scan
   // nicht in scans, und der nächste Versuch des Uploaders schreibt ihn ganz. Kommt ein Scan ein zweites Mal,
@@ -249,11 +289,13 @@ async function upload(request, env) {
              OR excluded.offers IS NOT daily.offers))`).bind(text, snap.house, day, snap.at),
     db.prepare(`DELETE FROM scans WHERE house = ${houseOf("?1")}
       AND at < (SELECT max(at) FROM scans WHERE house = ${houseOf("?1")}) - ?2`)
-      .bind(snap.house, KEEP_SCAN_DAYS * 86400),
+      .bind(snap.house, keepScans * 86400),
     db.prepare("SELECT id FROM houses WHERE key = ?1").bind(snap.house),
+    ...cleanDaily,
   ]);
   const house = done[5].results[0].id;
-  const written = { items: done[2].meta.changes, days: done[3].meta.changes, removedScans: done[4].meta.changes };
+  const written = { items: done[2].meta.changes, days: done[3].meta.changes, removedScans: done[4].meta.changes,
+    ...(cleanDaily.length ? { removedDays: done[6].meta.changes } : {}) };
   const duplicate = !done[1].meta.changes;
   return json({ ok: true, ...(duplicate ? { duplicate } : {}), house, at: snap.at, day, items: snap.items.length, written });
 }
@@ -284,9 +326,48 @@ async function search(env, url) {
 
 // Alle Namen, die je ein Scan mitbrachte: die Seite füllt damit Zeilen eines Scans, der ein Gegenstand
 // ohne Namen hatte (conUI kennt nicht jeden Namen sofort).
-async function names(env) {
+async function names(env, url) {
+  if (url.searchParams.get("missing") === "1") {
+    const { results } = await env.DB.prepare("SELECT id FROM items WHERE name IS NULL ORDER BY id").all();
+    return json({ ids: results.map((r) => r.id) });
+  }
   const { results } = await env.DB.prepare("SELECT id, name, quality FROM items WHERE name IS NOT NULL").all();
   return json({ items: results.map((r) => [r.id, r.name, r.quality]) }, 200, { "Cache-Control": "private, max-age=300" });
+}
+
+// Prüft eine Liste von Namen [[ID, Name, Qualität], ...] (von Blizzards API). Gibt eine Fehlermeldung oder null.
+export function checkNames(body) {
+  if (!body || typeof body !== "object" || !Array.isArray(body.items) || body.items.length > 100000) return "items fehlt";
+  for (let i = 0; i < body.items.length; i++) {
+    const row = body.items[i];
+    if (!Array.isArray(row) || row.length !== 3) return `items[${i}] hat nicht 3 Felder`;
+    const [id, name, quality] = row;
+    if (!Number.isSafeInteger(id) || id < 1) return `items[${i}]: ID`;
+    if (typeof name !== "string" || !name.length || name.length > 200) return `items[${i}]: Name`;
+    if (quality !== null && !(Number.isInteger(quality) && quality >= 0 && quality <= 9)) return `items[${i}]: Qualität`;
+  }
+  return null;
+}
+
+// Namen von Blizzards API: nur für Gegenstände, die ein Scan schon kennt, und nur dort, wo noch keiner steht
+// (Spiel-Scans gehen vor, und ein späterer Spiel-Scan überschreibt sie). Eine Zeile wird nur geschrieben, wenn
+// sie eine Lücke füllt; unbekannte IDs legt dieser Weg nicht an.
+async function namesUpload(request, env) {
+  const text = await request.text();
+  if (text.length > 5_000_000) return fail(413, "Liste zu groß");
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return fail(400, "kein gültiges JSON");
+  }
+  const problem = checkNames(body);
+  if (problem) return fail(400, "Namen abgelehnt: " + problem);
+  const done = await env.DB.prepare(`UPDATE items SET name = coalesce(items.name, n.name), quality = coalesce(items.quality, n.quality)
+    FROM (SELECT json_extract(value, '$[0]') AS id, json_extract(value, '$[1]') AS name, json_extract(value, '$[2]') AS quality
+          FROM json_each(?1, '$.items')) AS n
+    WHERE items.id = n.id AND (items.name IS NULL OR (items.quality IS NULL AND n.quality IS NOT NULL))`).bind(text).run();
+  return json({ ok: true, items: body.items.length, written: done.meta.changes });
 }
 
 async function item(env, id) {
@@ -356,12 +437,14 @@ export default {
       const who = await access(request, env);
       if (!who) return fail(401, "Bitte anmelden.");
       if (path === "/api/upload" && who !== "full") return fail(403, "Mit einem Lesezugang kann man nichts hochladen.");
+      if (path === "/api/names" && request.method === "POST" && who !== "full") return fail(403, "Mit einem Lesezugang kann man nichts hochladen.");
       await ensureSchema(env.DB);
       if (path === "/api/upload" && request.method === "POST") return await upload(request, env);
+      if (path === "/api/names" && request.method === "POST") return await namesUpload(request, env);
       if (request.method !== "GET") return fail(405, "Nur GET");
       if (path === "/api/status") return await status(env, who);
       if (path === "/api/search") return await search(env, url);
-      if (path === "/api/names") return await names(env);
+      if (path === "/api/names") return await names(env, url);
       if (path === "/api/scan") return await scan(env, url);
       const match = path.match(/^\/api\/item\/(\d{1,9})$/);
       if (match) return await item(env, Number(match[1]));

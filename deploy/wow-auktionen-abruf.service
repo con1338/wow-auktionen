@@ -1,0 +1,27 @@
+# Holt die Auktionshäuser einmal von Blizzard und schickt sie an den lokalen Server; danach fehlende
+# Gegenstandsnamen (höchstens 300 IDs, 2 Minuten; ein Fehler dabei ändert nichts an den Scans).
+# Gestartet von wow-auktionen-abruf.timer; von Hand: systemctl start wow-auktionen-abruf
+[Unit]
+Description=WoW-Auktionen: Auktionshäuser von Blizzard holen
+Wants=network-online.target
+After=network-online.target wow-auktionen.service
+
+[Service]
+Type=oneshot
+User=auktionen
+Group=auktionen
+WorkingDirectory=/opt/wow-auktionen/app
+# BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET und AH_TOKEN
+EnvironmentFile=/etc/wow-auktionen.env
+# Negativ-Cache für Gegenstände, die Blizzard nicht kennt (erst nach 7 Tagen wieder gefragt).
+Environment=NAMEN_CACHE=/var/lib/wow-auktionen/namen-cache.json
+ExecStart=/usr/bin/node scripts/blizzard-abruf.mjs --upload http://127.0.0.1:8787
+TimeoutStartSec=10min
+
+# Härtung wie beim Server; schreiben darf er nur den Negativ-Cache in /var/lib/wow-auktionen.
+# Bei „status=226/NAMESPACE“ dieselben Zeilen abschalten wie beim Server (docs/eigener-server.md).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wow-auktionen
+PrivateTmp=yes
+ProtectHome=yes

@@ -1,0 +1,24 @@
+# Füllt einmal alle fehlenden Gegenstandsnamen von Blizzards API (erste volle Befüllung, etwa eine halbe
+# Minute). Danach erledigt der stündliche Abruf die wenigen neuen. Von Hand: systemctl start wow-auktionen-namen
+[Unit]
+Description=WoW-Auktionen: Gegenstandsnamen von Blizzard füllen
+Wants=network-online.target
+After=network-online.target wow-auktionen.service
+
+[Service]
+Type=oneshot
+User=auktionen
+Group=auktionen
+WorkingDirectory=/opt/wow-auktionen/app
+EnvironmentFile=/etc/wow-auktionen.env
+Environment=NAMEN_CACHE=/var/lib/wow-auktionen/namen-cache.json
+ExecStart=/usr/bin/node scripts/blizzard-abruf.mjs --upload http://127.0.0.1:8787 --nur-namen
+TimeoutStartSec=30min
+
+# Härtung wie beim Abruf. Bei „status=226/NAMESPACE“ dieselben vier Zeilen abschalten wie bei den beiden
+# anderen Diensten (systemctl edit wow-auktionen-namen.service, siehe docs/eigener-server.md, Typische Fehler).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wow-auktionen
+PrivateTmp=yes
+ProtectHome=yes

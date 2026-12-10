@@ -1,0 +1,11 @@
+# Jede Stunde um Minute 45: Blizzard schreibt den neuen Stand um Minute 37 (über etwa 50 s verteilt).
+# Persistent: war der Container aus, läuft ein verpasster Abruf gleich nach dem Start.
+[Unit]
+Description=WoW-Auktionen: stündlicher Abruf von Blizzard
+
+[Timer]
+OnCalendar=*-*-* *:45:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

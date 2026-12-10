@@ -1,0 +1,29 @@
+# Die Auktionshaus-Seite auf dem eigenen Server (siehe docs/eigener-server.md).
+# Installieren: cp deploy/wow-auktionen*.service deploy/wow-auktionen-abruf.timer /etc/systemd/system/
+[Unit]
+Description=WoW-Auktionen: Seite und API
+After=network.target
+
+[Service]
+Type=simple
+User=auktionen
+Group=auktionen
+WorkingDirectory=/opt/wow-auktionen/app
+# AH_TOKEN, LESE_TOKENS, TRUST_PROXY usw.; die Datei gehört root (600), systemd liest sie vor dem Start.
+EnvironmentFile=/etc/wow-auktionen.env
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning server/server.mjs
+Restart=on-failure
+RestartSec=5
+
+# Härtung, die in einem unprivilegierten LXC mit Nesting läuft. Startet der Dienst mit
+# „status=226/NAMESPACE“ nicht, ProtectSystem, ReadWritePaths, PrivateTmp und ProtectHome abschalten
+# (alle vier: auch ReadWritePaths braucht einen eigenen Mount-Namespace), am besten per
+# „systemctl edit“, siehe docs/eigener-server.md unter Typische Fehler.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wow-auktionen
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
