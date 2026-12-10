@@ -108,3 +108,45 @@ test("page: the read-access note follows the login", { skip }, async () => {
   assert.doesNotMatch(await page.textContent("footer"), /Lesezugang/);
   await context.close();
 });
+
+test("page: swapping on the item page uses the current pair and redraws the fields", { skip }, async () => {
+  const { context, page } = await loggedIn(TOKEN);
+  await page.goto(base + "/#/item/2589");
+  await page.waitForSelector("#dayTable table");
+  const diffHeader = () => page.$$eval("#dayTable thead th", (ths) => ths.map((th) => th.textContent.trim()).find((t) => / zu /.test(t)));
+  await page.selectOption("#pairA", "Region-PvE - Alliance");
+  await page.selectOption("#pairB", "Region-PvE - Neutral");
+  assert.equal(await diffHeader(), "Neutral zu Allianz");
+  // Dasselbe Haus wie im anderen Feld: tauschen, nicht „Neutral zu Neutral“.
+  await page.selectOption("#pairA", "Region-PvE - Neutral");
+  assert.equal(await diffHeader(), "Allianz zu Neutral");
+  assert.deepEqual([await page.inputValue("#pairB"), await page.inputValue("#pairA")], ["Region-PvE - Alliance", "Region-PvE - Neutral"], "fields redrawn");
+  assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("ah-vergleich"))), ["Region-PvE - Neutral", "Region-PvE - Alliance"]);
+  await context.close();
+});
+
+test("page: a stored pair with the same house twice is ignored", { skip }, async () => {
+  const { context, page } = await loggedIn(TOKEN);
+  await page.evaluate(() => localStorage.setItem("ah-vergleich", JSON.stringify(["Region-PvE - Horde", "Region-PvE - Horde"])));
+  await page.goto(base + "/#/vergleich");
+  await page.waitForSelector("#cTable table");
+  const cols = await headers(page, "#cTable");
+  assert.ok(cols.some((c) => /Horde zu Neutral/.test(c)), cols.join(" | "));
+  await context.close();
+});
+
+// Zuletzt, weil es ein viertes Haus anlegt.
+test("page: a house key with HTML in it stays text in the pair fields", { skip }, async () => {
+  const evil = `Region-"><img src=x onerror="window.__xss=1"> - Horde`;
+  const res = await fetch(base + "/api/upload", { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` },
+    body: JSON.stringify({ v: 1, house: evil, kind: "Horde", at: Math.floor(Date.now() / 1000) - 30, listings: 1, items: [[2589, "Leinenstoff", 1, 120, 1, 1]] }) });
+  assert.equal(res.status, 200);
+  const { context, page } = await loggedIn(TOKEN);
+  await page.goto(base + "/#/vergleich");
+  await page.waitForSelector("#cTable table");
+  const values = await page.$$eval("#pairB option", (os) => os.map((o) => o.value));
+  assert.ok(values.includes(evil), values.join(" | "));
+  assert.equal(await page.$$eval("img", (imgs) => imgs.length), 0);
+  assert.equal(await page.evaluate(() => window.__xss), undefined);
+  await context.close();
+});

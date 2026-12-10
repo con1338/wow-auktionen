@@ -52,17 +52,21 @@ function comparePair(houses) {
 }
 // Zwei Auswahlfelder „<anderes> zu <Basis>“. onChange bekommt das neue Paar, nachdem es gespeichert ist.
 function pairControls(houses, pair, onChange) {
+  let current = pair.slice();
   const options = (sel) => houses.map((h) => `<option value="${esc(h.key)}" ${h === sel ? "selected" : ""}>${esc(houseName(h))}</option>`).join("");
-  const html = `<label>Vergleich<select id="pairB">${options(pair[1])}</select></label>
-    <label>zu<select id="pairA">${options(pair[0])}</select></label>`;
+  const html = `<label>Vergleich<select id="pairB">${options(current[1])}</select></label>
+    <label>zu<select id="pairA">${options(current[0])}</select></label>`;
   const bind = () => {
     for (const id of ["#pairA", "#pairB"]) {
       $(id).addEventListener("change", (ev) => {
         let a = houses.find((h) => h.key === $("#pairA").value), b = houses.find((h) => h.key === $("#pairB").value);
-        // Dasselbe Haus zweimal: die beiden tauschen.
-        if (a === b) [a, b] = ev.target.id === "pairA" ? [a, pair[0]] : [pair[1], b];
+        // Dasselbe Haus zweimal: das andere Feld bekommt das Haus, das hier vorher stand (die beiden tauschen).
+        if (a === b) [a, b] = ev.target.id === "pairA" ? [a, current[0]] : [current[1], b];
+        current = [a, b];
+        $("#pairA").value = a.key;
+        $("#pairB").value = b.key;
         try { localStorage.setItem(PAIR_KEY, JSON.stringify([a.key, b.key])); } catch { /* kein Speicher */ }
-        onChange([a, b]);
+        onChange(current);
       });
     }
   };
@@ -265,7 +269,7 @@ function lineChart({ series, format, height = 240 }) {
     if (d < x0 || d > x1) { tip.hidden = true; return; }
     cursor.setAttribute("x1", X(d));
     cursor.setAttribute("x2", X(d));
-    const lines = series.map((s, i) => maps[i].has(d) ? `<div class="${s.cls === "n" ? "n" : s.cls === "h" ? "h" : ""}">${esc(s.label)}: ${format.tip(maps[i].get(d))}</div>` : "").join("");
+    const lines = series.map((s, i) => maps[i].has(d) ? `<div class="${esc(s.cls)}">${esc(s.label)}: ${format.tip(maps[i].get(d))}</div>` : "").join("");
     tip.innerHTML = `<div class="dim">${dayDate(d)}</div>` + (lines || '<div class="dim">kein Wert</div>');
     tip.hidden = false;
     const px = ((X(d) / W) * box.width);
