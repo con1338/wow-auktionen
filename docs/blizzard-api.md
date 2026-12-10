@@ -112,9 +112,27 @@ Gzip über die Leitung: `auctions/111` 2,1 MB statt 18,8 MB. Die umgerechneten S
 
 - **32 mit Namen (200), 18 mit 404.** Alle 8 IDs ab 200.000 (Forever-eigene Gegenstände) hatten einen Namen.
 - Alle 18 fehlenden gab es in `static-classic1x-eu` (z. B. 6179 „Freibeuter-Cape“). Mit `locale=en_US` blieben sie 404.
-- Die Antwort enthält `quality.type` (`POOR`, `COMMON`, `UNCOMMON`, `RARE`, `EPIC`, …), das sich auf conUI's Zahlen 0–5 abbilden ließe.
+- Die Antwort enthält `quality.type` (`POOR`, `COMMON`, `UNCOMMON`, `RARE`, `EPIC`, …).
 
-Das Skript holt keine Namen: Der Worker nimmt bei `null` die vorhandenen aus früheren Scans, und ein Name pro Item wären bei 7.000 Gegenständen 7.000 Anfragen. Wer sie später will: einmal `static-forever-eu`, bei 404 `static-classic1x-eu`, und nur für IDs, die noch keinen Namen haben (`/api/names`).
+### Namen über die Such-API (gemessen am 10.12.2026 abends)
+
+`GET /data/wow/search/item?namespace=static-forever-eu&orderby=id&_pageSize=1000&id=[<von>,<bis>]`:
+
+- Bis zu **1.000 Gegenstände je Anfrage**, nach ID sortiert, etwa 1,7 MB und 0,3–1 s. Mehr als 1.000 Treffer werden abgeschnitten (`resultCountCapped`), mit `_page` kommt man nicht weiter; man fragt also mit der nächsten ID hinter dem letzten Treffer weiter.
+- Die Namen stehen in allen Sprachen (`name.de_DE`, …); `locale` wird hier nicht beachtet. Dazu `quality.type`.
+- Für die 7.659 Item-IDs der drei PvE-Häuser: **`static-forever-eu` kennt 4.472** (58 %, 17 Anfragen, 7 s), **`static-classic1x-eu` 6.443** (84 %, 19 Anfragen, 6 s), **zusammen 7.404 (96,7 %)**. 2.932 stehen nur in classic1x. Bei Gegenständen in beiden unterscheiden sich 70 in der Qualität und 52 im Namen (z. B. 2580: forever UNCOMMON, classic1x COMMON); dann gilt forever, denn das ist das Spiel.
+- **255 IDs stehen in keinem Namespace**, auch nicht in `static-classic-eu` oder `static-eu` (Stichprobe von 5). Bis auf eine (7192) sind es neue Forever-Gegenstände ab ID 216.483, wohl neuer als der Stand der statischen Daten. Die benennt nur ein conUI-Scan.
+
+Das Skript (`scripts/blizzard-namen.mjs`):
+
+- Fragt den Server nach den IDs ohne Namen (`GET /api/names?missing=1`) und schickt gefundene Namen an `POST /api/names` (nur mit `AH_TOKEN`, Lesezugang 403).
+- **Erstbefüllung** (`--nur-namen`): Such-API über forever, dann classic1x für den Rest, dann Einzelabruf für das, was die Suche nicht kennt. Gemessen: 7.359 IDs, 28,5 s, 542 Anfragen (etwa 32 Such-Anfragen und 2 × 255 Einzelabrufe für die unbekannten), 7.104 Namen.
+- **Stündlich** nach den Scans: Einzelabruf (`/data/wow/item/{id}`, erst forever, dann classic1x) für höchstens 300 IDs und 2 Minuten, 4 gleichzeitig (gemessen: 300 IDs in 15 s, 394 Anfragen). Ein Fehler dabei ändert nichts an den schon hochgeladenen Scans.
+- 429 und 5xx: bis zu viermal mit wachsender Pause (oder `Retry-After`); 404 heißt „nicht gefunden“. Weit unter Blizzards Grenzen (100/s, 36.000/h).
+- Was in keinem Namespace steht, merkt sich ein **Negativ-Cache** (`NAMEN_CACHE`, auf dem Server `/var/lib/wow-auktionen/namen-cache.json`) und wird erst nach 7 Tagen wieder gefragt.
+- Qualität wie conUI: POOR 0, COMMON 1, UNCOMMON 2, RARE 3, EPIC 4, LEGENDARY 5, ARTIFACT 6, HEIRLOOM 7.
+
+Im Worker: API-Namen füllen nur Lücken (`name IS NULL`, bzw. eine fehlende Qualität); Namen aus Spiel-Scans gehen vor und ersetzen einen API-Namen beim nächsten Scan. Ein Scan ohne Namen (`null`) löscht keinen. Geschrieben wird nur, was eine Lücke füllt: dieselbe Liste ein zweites Mal schreibt 0 Zeilen (geprüft in `tests/worker.test.mjs`). Bei Cloudflare kostete die Erstbefüllung also einmal so viele Schreibzeilen, wie Namen fehlen (hier 7.104), danach nur die neuen.
 
 ## G. Haustiere und reine Gebote
 
@@ -146,7 +164,7 @@ node scripts/blizzard-abruf.mjs --out ./scans --haeuser 117:Neutral   # einzelne
 
 - `--upload` an den eigenen Server (siehe oben), nicht stündlich an Cloudflare. Die Adresse wird vor dem ersten Download geprüft (`http://` oder `https://`).
 - Standard: Region `eu`, Regelsatz `PvE` → 111 `Region-PvE - Alliance`, 114 `Region-PvE - Horde`, 117 `Region-PvE - Neutral`, also dieselben Schlüssel wie conUI's Spiel-Scans. Die Zuordnung steht in `REGELSAETZE` im Skript; `--region us` nimmt `dynamic-forever-us`.
-- Pro Haus: Gegenstände und Waren holen und in einen Scan umrechnen, Zeilen nach Item-ID sortiert. Namen und Qualität sind `null`. Stückpreis wie conUI: `floor(buyout / quantity)`, 0 fällt weg. Die Felder:
+- Pro Haus: Gegenstände und Waren holen und in einen Scan umrechnen, Zeilen nach Item-ID sortiert. Namen und Qualität sind im Scan `null`; die Namen kommen getrennt über `/api/names` (siehe F). Stückpreis wie conUI: `floor(buyout / quantity)`, 0 fällt weg. Die Felder:
 
   | Feld | Inhalt | conUI |
   |---|---|---|
@@ -194,7 +212,7 @@ Was der Worker-PR dann braucht:
 3. Aufräumen: API-Scans älter als 2 Tage löschen, Spiel-Scans weiter nach `KEEP_SCAN_DAYS` (heute 30) Tagen. Achtung: Die heutige Regel löscht relativ zum *neuesten* Scan des Hauses; stündliche API-Scans würden sie nicht stören, aber die neue Regel muss nach `src` trennen.
 4. *Änderungen* und *Beide Häuser* lesen heute den neuesten Scan bzw. Scans vor 1/7/14 Tagen. Nach 2 Tagen gibt es nur noch Spiel-Scans dort; für „vor 7 Tagen“ also entweder aus `daily` rechnen oder z. B. einen API-Scan pro Tag 21 Tage lang behalten.
 5. Größe: 3 Häuser × 24 × ~200 KB ≈ 14 MB pro Tag in `scans`, bei 2 Tagen ≈ 30 MB (statt etwa 300 MB bei 21 Tagen). Schreibzeilen: höchstens 4 Schreibvorgänge am Tag, der erste etwa 19.300 `daily`-Zeilen für die drei Häuser, die weiteren je etwa 15.000.
-6. Namen: API-Scans bringen keine Namen. Neue Item-IDs landen mit `null` in `items`; ihr Name kommt erst mit einem Spiel-Scan oder aus dem static-Namespace (siehe F).
+6. Namen: API-Scans bringen keine Namen; neue Item-IDs landen mit `null` in `items`. *(Erledigt:* der Abruf holt sie aus dem static-Namespace, siehe F.)
 
 ## Offen
 

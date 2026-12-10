@@ -3,7 +3,7 @@
 Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container auf dem eigenen Proxmox statt bei Cloudflare. Damit fallen die Grenzen des Free-Plans weg (100.000 geschriebene D1-Zeilen am Tag, 500 MB, 10 ms CPU). Von außen erreichbar ist die Seite über einen Cloudflare Tunnel unter `https://auktionen.<deine-domain>`.
 
 - `server/server.mjs` liefert `public/` aus und beantwortet `/api/*` mit demselben `src/worker.js` wie bei Cloudflare, nur mit SQLite (`node:sqlite`) statt D1. Keine Abhängigkeiten, kein `npm ci`.
-- `scripts/blizzard-abruf.mjs` holt jede Stunde um Minute 45 die drei PvE-Häuser und schickt sie an den Server (`deploy/wow-auktionen-abruf.timer`).
+- `scripts/blizzard-abruf.mjs` holt jede Stunde um Minute 45 die drei PvE-Häuser und schickt sie an den Server (`deploy/wow-auktionen-abruf.timer`). Danach holt es fehlende Gegenstandsnamen (Deutsch, mit Qualität) von Blizzards API; einmal am Anfang alle auf einmal (`deploy/wow-auktionen-namen.service`, etwa eine halbe Minute). Gemessen kennt Blizzard 97 % der Gegenstände; der Rest sind neue Forever-Gegenstände, die nur ein conUI-Scan benennen kann.
 - Aufbewahrung: rohe Scans 30 Tage (`KEEP_SCAN_DAYS`), das ist auch der Stundenverlauf; Tageszeilen 183 Tage (`KEEP_DAILY_DAYS`). `daily` wird bei jedem Upload geschrieben (nur geänderte Zeilen), aufgeräumt beim ersten Upload jedes Tages.
 - Der Cloudflare-Worker bleibt vorerst als Rückfall stehen (Workers Builds deployt `main` weiter); wie man ihn später stilllegt, steht [am Ende](#cloudflare-worker-später-stilllegen).
 
@@ -24,10 +24,10 @@ Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container a
 
 - [ ] B1 `git pull`
 - [ ] B2 Server als Dienst starten, lokal prüfen
-- [ ] B3 Daten von Cloudflare umziehen (vor dem ersten Abruf; bringt die Gegenstandsnamen)
-- [ ] B4 Abruf einmal von Hand, dann den Timer einschalten
+- [ ] B3 Daten von Cloudflare umziehen (vor dem ersten Abruf; für den bisherigen Verlauf)
+- [ ] B4 Abruf einmal von Hand, Namen einmal füllen, dann den Timer einschalten
 - [ ] B5 Seite über die Domain prüfen
-- [ ] B6 Uploader auf dem PC auf die neue Adresse umstellen (für Namen neuer Gegenstände) oder abschalten
+- [ ] B6 Uploader auf dem PC auf die neue Adresse umstellen (für die letzten Namen) oder abschalten
 - [ ] B7 Freunde über `LESE_TOKENS`
 
 **Danach:** [Prüfen](#prüfen) und, wenn nötig, [typische Fehler](#typische-fehler).
@@ -187,7 +187,7 @@ runuser -u auktionen -- git -C /opt/wow-auktionen/app pull --ff-only
 ### B2 Server als Dienst
 
 ```sh
-cp /opt/wow-auktionen/app/deploy/wow-auktionen.service /opt/wow-auktionen/app/deploy/wow-auktionen-abruf.service /opt/wow-auktionen/app/deploy/wow-auktionen-abruf.timer /etc/systemd/system/
+cp /opt/wow-auktionen/app/deploy/wow-auktionen.service /opt/wow-auktionen/app/deploy/wow-auktionen-abruf.service /opt/wow-auktionen/app/deploy/wow-auktionen-abruf.timer /opt/wow-auktionen/app/deploy/wow-auktionen-namen.service /etc/systemd/system/
 ```
 
 ```sh
@@ -212,7 +212,7 @@ Den Timer noch nicht einschalten: Der Import in B3 geht nur in eine Datenbank oh
 
 ### B3 Daten von Cloudflare umziehen
 
-**Wichtig für die Namen:** Blizzards Daten bringen keine Gegenstandsnamen mit. Die Namen auf der Seite stammen aus den bisherigen conUI-Scans, also aus diesem Import. Ohne B3 zeigt die Seite „Gegenstand 25093“ statt eines Namens, und die Suche nach Namen findet nichts. Gegenstände, die neu dazukommen, bekommen erst einen Namen, wenn ein conUI-Scan sie mitbringt (siehe B6). Namen über die API zu holen, kommt später.
+Empfohlen für den bisherigen Preisverlauf. Für die Namen ist B3 nicht nötig: Die holt B4 von Blizzard. Der Import bringt aber die Namen aus den bisherigen conUI-Scans mit, auch für die wenigen Gegenstände, die Blizzard nicht kennt; Namen aus Spiel-Scans gehen immer vor.
 
 **Export auf dem PC**, im Ordner dieses Repos (Node ist dort für `npm test` ohnehin da; `wrangler login` öffnet den Browser). Vorher keinen Vollscan mehr hochladen, damit nichts dazwischenkommt:
 
@@ -284,7 +284,19 @@ systemctl start wow-auktionen-abruf.service
 journalctl -u wow-auktionen-abruf.service -n 20 --no-pager
 ```
 
-Erwartet: je Haus eine Zeile mit Stand, Auktionen und „hochgeladen“. Dann den Timer:
+Erwartet: je Haus eine Zeile mit Stand, Auktionen und „hochgeladen“, danach eine Zeile „Namen: …“ (beim ersten Mal höchstens 300). Dann einmal alle fehlenden Namen auf einmal (gemessen: 7.659 Gegenstände, 28 s, 542 Anfragen an Blizzard; 97 % bekommen einen Namen):
+
+```sh
+systemctl start wow-auktionen-namen.service
+```
+
+```sh
+journalctl -u wow-auktionen-namen.service -n 5 --no-pager
+```
+
+Erwartet etwa: „Namen: 7359 ohne Namen, 7104 gefunden, 255 bei Blizzard unbekannt, 7104 geschrieben …“. Die unbekannten fragt der stündliche Abruf erst nach 7 Tagen wieder (Negativ-Cache in `/var/lib/wow-auktionen/namen-cache.json`). Neue Gegenstände benennt danach der stündliche Abruf (höchstens 300 je Lauf, 2 Minuten). Nach einem Neuaufbau der Datenbank genügt es, diesen Dienst noch einmal zu starten.
+
+Dann den Timer:
 
 ```sh
 systemctl enable --now wow-auktionen-abruf.timer
@@ -302,7 +314,7 @@ War der Container zur Minute 45 aus, holt `Persistent=true` den Abruf nach dem S
 
 ### B6 Uploader und conUI
 
-Die Preise kommen jetzt jede Stunde vom Abruf. Die **Namen** neuer Gegenstände kommen aber nur aus conUI-Scans (siehe B3). Empfohlen ist deshalb, den Uploader auf die neue Adresse umzustellen und ab und zu (z. B. einmal die Woche) einen Vollscan im Spiel zu machen:
+Preise und fast alle Namen kommen jetzt von Blizzard. Etwa 3 % der Gegenstände (neue Forever-Gegenstände) kennt Blizzards API nicht; die benennt nur ein conUI-Scan. Wer das will, stellt den Uploader auf die neue Adresse um und macht ab und zu (z. B. einmal die Woche) einen Vollscan im Spiel:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Url https://auktionen.<deine-domain>
@@ -310,7 +322,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -U
 
 Der Token in `uploader\config.json` muss dem `AH_TOKEN` im Container entsprechen (derselbe wie bisher, dann passt es). Mit Cloudflare Access den Bypass für `/api/upload` nicht vergessen.
 
-Wer auf Namen neuer Gegenstände verzichtet, schaltet stattdessen ganz ab: Autostart entfernen und in conUI Einstellungen › Auktionshaus › *Vollscans für eine Webseite speichern* aus.
+Sonst ganz abschalten: Autostart entfernen und in conUI Einstellungen › Auktionshaus › *Vollscans für eine Webseite speichern* aus.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Entfernen
@@ -346,7 +358,7 @@ systemctl status wow-auktionen.service --no-pager
 systemctl list-timers wow-auktionen-abruf.timer --no-pager
 ```
 
-Die letzten Abrufe (jeder etwa 3 s, drei Zeilen „hochgeladen“):
+Die letzten Abrufe (jeder etwa 3 s, drei Zeilen „hochgeladen“ und eine „Namen: …“):
 
 ```sh
 journalctl -u wow-auktionen-abruf.service --since today --no-pager
