@@ -589,7 +589,7 @@ async function pageChanges() {
       then = await scanOf(house.id, before);
     } catch (e) {
       if (e instanceof Stop) throw e;
-      $("#chInfo").innerHTML = `Kein älterer Scan von ${esc(houseName(house))} bis ${stamp(before)}. Scans werden 21 Tage aufbewahrt.`;
+      $("#chInfo").innerHTML = `Kein älterer Scan von ${esc(houseName(house))} bis ${stamp(before)}. Rohe Scans werden nur begrenzt aufbewahrt (Standard 30 Tage).`;
       return;
     }
     const old = new Map(then.items.map((r) => [r[0], r]));

@@ -19,7 +19,10 @@ Ein Addon kann nichts senden und keine Datei schreiben. conUI legt deshalb jeden
 | `uploader/ah-uploader.ps1` | Der Uploader. Läuft mit dem Windows PowerShell, das in Windows steckt. |
 | `uploader/einrichten.ps1` | Legt `uploader/config.json` mit einem neuen Token an und richtet den Autostart ein. |
 | `scripts/blizzard-abruf.mjs` | Holt die Auktionshäuser über Blizzards Web-API und rechnet sie in conUI's Format um (siehe unten). |
-| `tests/` | `npm test`: Worker gegen eine lokale D1 (wrangler dev), Uploader gegen eine nachgebaute EldoUI.lua, Umrechnung der API-Daten. |
+| `server/` | Der eigene Server: Node mit SQLite statt Cloudflare, derselbe Worker (siehe unten). |
+| `deploy/` | systemd-Dienste für den eigenen Server und den stündlichen Abruf. |
+| `scripts/d1-import.mjs` | Spielt einen Export der Cloudflare-D1 in die SQLite des eigenen Servers ein. |
+| `tests/` | `npm test`: Worker gegen wrangler dev (D1) und gegen den eigenen Server (SQLite), Uploader gegen eine nachgebaute EldoUI.lua, Umrechnung der API-Daten, die Seite im Browser (Playwright, falls installiert). |
 | `wrangler.jsonc` | Cloudflare: Worker `wow-auktionen`, Seiten aus `public/`, D1-Datenbank `wow-auktionen`. |
 
 ## Einrichten (einmal)
@@ -78,7 +81,7 @@ Die Seite fragt einmal nach dem Token und merkt sich die Anmeldung ein Jahr (Coo
 
 ## Daten und Grenzen
 
-- **Tabellen:** `scans` hält jeden Scan als Text, wie conUI ihn schrieb, 21 Tage lang (für *Beide Häuser* und *Änderungen*). `daily` hält eine Zeile pro Gegenstand, Haus und Tag (Kalendertag in Berlin): den Tiefstpreis aller Scans des Tages und Preis, Stück und Angebote des neuesten. Sie bleibt für immer. `items` hält Namen und Qualität.
+- **Tabellen:** `scans` hält jeden Scan als Text, wie conUI ihn schrieb, 30 Tage lang (`KEEP_SCAN_DAYS`; für *Beide Häuser* und *Änderungen*). `daily` hält eine Zeile pro Gegenstand, Haus und Tag (Kalendertag in Berlin): den Tiefstpreis aller Scans des Tages und Preis, Stück und Angebote des neuesten. Bei Cloudflare bleibt sie für immer, außer `KEEP_DAILY_DAYS` ist gesetzt; der eigene Server hält 183 Tage. `items` hält Namen und Qualität.
 - **D1 Free:** 100.000 geschriebene Zeilen am Tag. Der erste Scan eines Hauses am Tag schreibt eine Zeile pro Gegenstand (Horde etwa 7.000, Neutral etwa 5.000); weitere Scans desselben Tages schreiben nur Zeilen, die sich geändert haben. Das reicht für viele Scans am Tag. Die Datenbank darf im Free-Plan 500 MB groß werden; das reicht für etwa zwei bis drei Jahre Tageszeilen. Danach alte Tage löschen, z. B. in der D1-Konsole: `DELETE FROM daily WHERE day < (strftime('%s','now','-2 years') / 86400);`
 - **Worker Free:** 10 ms Rechenzeit pro Anfrage. Die Datenbank rechnet die Zeilen eines Scans selbst aus dem JSON (`json_each`), der Worker prüft ihn nur.
 
@@ -94,19 +97,25 @@ Ein Freund kann die Seite ansehen, ohne den `AH_TOKEN` zu bekommen. Mit einem Le
    ```powershell
    $b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [Convert]::ToBase64String($b).TrimEnd("=").Replace("+","-").Replace("/","_")
    ```
-2. **Secret eintragen:** Worker `wow-auktionen` › *Settings* › *Variables and Secrets* › Secret **`LESE_TOKENS`**. Ein Eintrag pro Freund, `Name:Token`, getrennt durch Komma oder Zeilenumbruch, z. B. `Anna:3hQx…,Ben:Zp9_…`. Der Name ist nur für dich. Ein Token muss mindestens 20 Zeichen haben. Trenner sind nur Komma und Zeilenumbruch, kein Semikolon. Jeden Token nur einmal vergeben und nie den `AH_TOKEN` selbst eintragen. Steht derselbe Token unter zwei Namen, bleibt die Anmeldung gültig, solange er noch unter einem steht. Ungültige Einträge werden übergangen und einmal in den Worker-Logs gemeldet (*Observability* › *Logs*: „LESE_TOKENS: … ungültige Einträge übergangen“, nur Anzahl und Grund, nie der Token). Mit Node geht es auch so: `npx wrangler secret put LESE_TOKENS`.
+2. **Secret eintragen:** Worker `wow-auktionen` › *Settings* › *Variables and Secrets* › Secret **`LESE_TOKENS`**. Ein Eintrag pro Freund, `Name:Token`, getrennt durch Komma oder Zeilenumbruch, z. B. `Anna:3hQx…,Ben:Zp9_…`. Der Name ist nur für dich. Ein Token muss mindestens 20 Zeichen haben. Trenner sind nur Komma und Zeilenumbruch, kein Semikolon. Jeden Token nur einmal vergeben und nie den `AH_TOKEN` selbst eintragen. Steht derselbe Token unter zwei Namen, bleibt die Anmeldung gültig, solange er noch unter einem steht. Ungültige Einträge werden übergangen und einmal in den Worker-Logs gemeldet (*Observability* › *Logs*: „LESE_TOKENS: … ungültige Einträge übergangen“, nur Anzahl und Grund, nie der Token). Mit Node geht es auch so: `npx wrangler secret put LESE_TOKENS`. Auf dem eigenen Server steht `LESE_TOKENS` stattdessen in `/etc/wow-auktionen.env` (siehe [docs/eigener-server.md](docs/eigener-server.md)).
 3. **Anmelden:** Der Freund öffnet die Seite und gibt seinen Token ein. Unten auf der Seite steht dann „Mit Lesezugang angemeldet“.
 4. **Zugang beenden:** den Eintrag aus `LESE_TOKENS` löschen. Seine Anmeldung gilt dann sofort nicht mehr, alle anderen bleiben.
 
 Den Token gibst du dem Freund am besten auf einem anderen Weg als den Link zur Seite. Hochladen kann weiterhin nur der `AH_TOKEN`.
 
-## Über Blizzards Web-API (in Arbeit)
+## Eigener Server mit stündlichem Abruf
 
-Die Häuser lassen sich auch ohne Spiel holen: `scripts/blizzard-abruf.mjs` fragt die Game-Data-API von Blizzard (`dynamic-forever-eu`) und macht aus jedem Haus einen Scan im selben Format und mit demselben Schlüssel wie conUI (`Region-PvE - Alliance`, `- Horde`, `- Neutral`). Es braucht einen eigenen API-Client von Blizzard (`BLIZZARD_CLIENT_ID`, `BLIZZARD_CLIENT_SECRET`) und schreibt mit `--out <ordner>` Dateien oder schickt mit `--upload <worker-url>` (und `AH_TOKEN`) an den Worker.
+Seite, Datenbank und Abruf können auch in einem eigenen Container laufen (z. B. LXC auf Proxmox), ohne die Grenzen von Cloudflare: `server/server.mjs` beantwortet die Seite mit demselben Worker, nur mit SQLite statt D1, und ein systemd-Timer holt jede Stunde um Minute 45 die drei PvE-Häuser von Blizzard. Dann braucht es weder conUI-Export noch Uploader. Einrichten, Umzug der D1-Daten, Updates und der Zugang von außen über einen Cloudflare Tunnel: [docs/eigener-server.md](docs/eigener-server.md).
+
+Bei Cloudflare läuft alles weiter wie bisher. Rohe Scans bleiben dort wie hier `KEEP_SCAN_DAYS` (Standard 30) Tage; Tageszeilen bei Cloudflare für immer, außer `KEEP_DAILY_DAYS` ist als Variable gesetzt.
+
+## Über Blizzards Web-API
+
+Die Häuser lassen sich ohne Spiel holen: `scripts/blizzard-abruf.mjs` fragt die Game-Data-API von Blizzard (`dynamic-forever-eu`) und macht aus jedem Haus einen Scan im selben Format und mit demselben Schlüssel wie conUI (`Region-PvE - Alliance`, `- Horde`, `- Neutral`). Es braucht einen eigenen API-Client von Blizzard (`BLIZZARD_CLIENT_ID`, `BLIZZARD_CLIENT_SECRET`) und schreibt mit `--out <ordner>` Dateien oder schickt mit `--upload <url>` (und `AH_TOKEN`) an den Server. Auf dem eigenen Server macht das der Timer.
 
 Welche Haus-ID zu welchem Haus gehört, sagt die API nicht. Die Vorgabe (Allianz 111, Horde 114, neutral 117) folgt den Community-Angaben; prüfen lässt sie sich, indem man kurz nach einem Spiel-Scan `--out` mit `--regelsatz PvE` und `--regelsatz PvP` laufen lässt und ein paar Preise mit der Seite vergleicht.
 
-**`--upload` noch nicht gegen die echte Seite verwenden:** Das Skript schickt drei Häuser, die Seite vergleicht aber genau zwei, und stündliche API-Scans sprengen mit dem heutigen Worker die D1-Schreibgrenze des Free-Plans. Das ändert erst der Worker-/Seiten-PR. Noch läuft es auch nicht von selbst. Was die API liefert und was Worker und Seite dafür noch brauchen: [docs/blizzard-api.md](docs/blizzard-api.md).
+Nicht stündlich an die Cloudflare-Seite schicken: Dort sprengen stündliche API-Scans die D1-Schreibgrenze des Free-Plans. Was die API liefert: [docs/blizzard-api.md](docs/blizzard-api.md).
 
 ## Optional: Cloudflare Access
 
@@ -116,6 +125,7 @@ Statt (oder zusätzlich zu) der Anmeldung mit dem Token kann Cloudflare Access d
 
 ```powershell
 npm install
-npm test          # Worker + lokale D1 + Uploader (nur Windows) + API-Umrechnung
+npm test          # Worker (D1 und SQLite) + Uploader (nur Windows) + API-Umrechnung + Seite (Playwright)
 npm run dev       # http://127.0.0.1:8787, Token aus .dev.vars (AH_TOKEN=...)
+node server/server.mjs   # der eigene Server lokal: AH_TOKEN und DB_PATH (z. B. ./test.db) setzen
 ```
