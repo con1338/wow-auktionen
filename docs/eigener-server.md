@@ -394,13 +394,21 @@ systemctl restart wow-auktionen.service
 
 ## Typische Fehler
 
-**Dienst startet nicht, `status=226/NAMESPACE`:** Der Container verträgt die Härtung nicht (mit Nesting sollte sie gehen). Abschalten:
+**Dienst startet nicht, `status=226/NAMESPACE`:** Der Container verträgt die Härtung nicht (mit Nesting sollte sie gehen). Dann für alle drei Dienste abschalten. Jeder der drei folgenden Befehle öffnet einen Editor; dort jeweils den Block darunter eintragen und speichern:
 
 ```sh
 systemctl edit wow-auktionen.service
 ```
 
-dort eintragen, speichern, und dasselbe für `wow-auktionen-abruf.service`. Das leere `ReadWritePaths=` gehört dazu: Es richtet sonst selbst einen eigenen Mount-Namespace ein, und der Fehler bliebe.
+```sh
+systemctl edit wow-auktionen-abruf.service
+```
+
+```sh
+systemctl edit wow-auktionen-namen.service
+```
+
+Das leere `ReadWritePaths=` gehört dazu: Es richtet sonst selbst einen eigenen Mount-Namespace ein, und der Fehler bliebe.
 
 ```ini
 [Service]
@@ -424,7 +432,7 @@ systemctl restart wow-auktionen.service
 
 **Abruf meldet „keine Auktionen“ oder „verschiedenen Ständen“:** Blizzard lieferte ein leeres Haus oder war mitten im Schreiben; für dieses Haus gibt es diese Stunde keinen Scan, der nächste Abruf holt es. Hält es an, `journalctl -u wow-auktionen-abruf.service` lesen.
 
-**Die Domain zeigt 502:** Der Tunnel steht, der Server antwortet nicht. `systemctl status wow-auktionen.service` und lokal mit `curl` prüfen (B2). Im Dashboard muss die *URL* `127.0.0.1:8787` sein, *Service Type* `HTTP` (nicht HTTPS).
+**Die Domain zeigt 502:** Der Tunnel steht, der Server antwortet nicht. `systemctl status wow-auktionen.service` und lokal mit `curl` prüfen (B2). Im Tunnel unter *Routes* muss die *Service URL* `http://127.0.0.1:8787` sein (mit `http://`, nicht https).
 
 **Cookie ohne `Secure`** (in den Entwicklerwerkzeugen des Browsers zu sehen): `TRUST_PROXY=1` fehlt oder der Server wurde danach nicht neu gestartet. Die Anmeldung klappt auch so, das Cookie ginge dann nur auch über http mit.
 

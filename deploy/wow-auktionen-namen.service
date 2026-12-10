@@ -15,7 +15,8 @@ Environment=NAMEN_CACHE=/var/lib/wow-auktionen/namen-cache.json
 ExecStart=/usr/bin/node scripts/blizzard-abruf.mjs --upload http://127.0.0.1:8787 --nur-namen
 TimeoutStartSec=30min
 
-# Härtung wie beim Abruf (bei „status=226/NAMESPACE“ siehe docs/eigener-server.md).
+# Härtung wie beim Abruf. Bei „status=226/NAMESPACE“ dieselben vier Zeilen abschalten wie bei den beiden
+# anderen Diensten (systemctl edit wow-auktionen-namen.service, siehe docs/eigener-server.md, Typische Fehler).
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/wow-auktionen
