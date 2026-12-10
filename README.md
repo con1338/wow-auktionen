@@ -14,11 +14,12 @@ Ein Addon kann nichts senden und keine Datei schreiben. conUI legt deshalb jeden
 
 | Pfad | Was |
 |---|---|
-| `src/worker.js` | Der Worker: Upload mit Token, Anmeldung, Daten-API, Tabellen in D1. |
+| `src/worker.js` | Der Worker: Upload mit Token, Anmeldung (voll oder nur lesen), Daten-API, Tabellen in D1. |
 | `public/` | Die Seite (HTML, CSS, JS ohne Bibliotheken). Enthält keine Daten; die kommen nach der Anmeldung von `/api/`. |
 | `uploader/ah-uploader.ps1` | Der Uploader. Läuft mit dem Windows PowerShell, das in Windows steckt. |
 | `uploader/einrichten.ps1` | Legt `uploader/config.json` mit einem neuen Token an und richtet den Autostart ein. |
-| `tests/` | `npm test`: Worker gegen eine lokale D1 (wrangler dev), Uploader gegen eine nachgebaute EldoUI.lua. |
+| `scripts/blizzard-abruf.mjs` | Holt die Auktionshäuser über Blizzards Web-API und rechnet sie in conUI's Format um (siehe unten). |
+| `tests/` | `npm test`: Worker gegen eine lokale D1 (wrangler dev), Uploader gegen eine nachgebaute EldoUI.lua, Umrechnung der API-Daten. |
 | `wrangler.jsonc` | Cloudflare: Worker `wow-auktionen`, Seiten aus `public/`, D1-Datenbank `wow-auktionen`. |
 
 ## Einrichten (einmal)
@@ -85,6 +86,28 @@ Die Seite fragt einmal nach dem Token und merkt sich die Anmeldung ein Jahr (Coo
 
 Nur den JSON-Text aus `EldoUIAuctionExport`: das Haus (z. B. `Region-PvE - Neutral`), die Zeit des Scans und pro Gegenstand ID, Name, Qualität, niedrigsten Stückpreis, Stück und Angebote. Keinen Konto- oder Ordnernamen, keinen Charakternamen. Das Token geht nur im `Authorization`-Header an deine eigene Worker-Adresse.
 
+## Freunde einladen (Lesezugang)
+
+Ein Freund kann die Seite ansehen, ohne den `AH_TOKEN` zu bekommen. Mit einem Lese-Token sieht er alles, kann aber nichts hochladen. Den Zugang beendest du für ihn allein, ohne dass sich sonst etwas ändert. Er braucht weder conUI noch den Uploader. Die Seite zeigt die Häuser, die du schickst, also nur deine PvE-Häuser.
+
+1. **Token erzeugen**, z. B. in PowerShell (32 zufällige Zeichen, ohne Komma, Doppelpunkt und Leerzeichen):
+   ```powershell
+   $b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [Convert]::ToBase64String($b).TrimEnd("=").Replace("+","-").Replace("/","_")
+   ```
+2. **Secret eintragen:** Worker `wow-auktionen` › *Settings* › *Variables and Secrets* › Secret **`LESE_TOKENS`**. Ein Eintrag pro Freund, `Name:Token`, getrennt durch Komma oder Zeilenumbruch, z. B. `Anna:3hQx…,Ben:Zp9_…`. Der Name ist nur für dich. Ein Token muss mindestens 20 Zeichen haben. Trenner sind nur Komma und Zeilenumbruch, kein Semikolon. Jeden Token nur einmal vergeben und nie den `AH_TOKEN` selbst eintragen. Steht derselbe Token unter zwei Namen, bleibt die Anmeldung gültig, solange er noch unter einem steht. Ungültige Einträge werden übergangen und einmal in den Worker-Logs gemeldet (*Observability* › *Logs*: „LESE_TOKENS: … ungültige Einträge übergangen“, nur Anzahl und Grund, nie der Token). Mit Node geht es auch so: `npx wrangler secret put LESE_TOKENS`.
+3. **Anmelden:** Der Freund öffnet die Seite und gibt seinen Token ein. Unten auf der Seite steht dann „Mit Lesezugang angemeldet“.
+4. **Zugang beenden:** den Eintrag aus `LESE_TOKENS` löschen. Seine Anmeldung gilt dann sofort nicht mehr, alle anderen bleiben.
+
+Den Token gibst du dem Freund am besten auf einem anderen Weg als den Link zur Seite. Hochladen kann weiterhin nur der `AH_TOKEN`.
+
+## Über Blizzards Web-API (in Arbeit)
+
+Die Häuser lassen sich auch ohne Spiel holen: `scripts/blizzard-abruf.mjs` fragt die Game-Data-API von Blizzard (`dynamic-forever-eu`) und macht aus jedem Haus einen Scan im selben Format und mit demselben Schlüssel wie conUI (`Region-PvE - Alliance`, `- Horde`, `- Neutral`). Es braucht einen eigenen API-Client von Blizzard (`BLIZZARD_CLIENT_ID`, `BLIZZARD_CLIENT_SECRET`) und schreibt mit `--out <ordner>` Dateien oder schickt mit `--upload <worker-url>` (und `AH_TOKEN`) an den Worker.
+
+Welche Haus-ID zu welchem Haus gehört, sagt die API nicht. Die Vorgabe (Allianz 111, Horde 114, neutral 117) folgt den Community-Angaben; prüfen lässt sie sich, indem man kurz nach einem Spiel-Scan `--out` mit `--regelsatz PvE` und `--regelsatz PvP` laufen lässt und ein paar Preise mit der Seite vergleicht.
+
+**`--upload` noch nicht gegen die echte Seite verwenden:** Das Skript schickt drei Häuser, die Seite vergleicht aber genau zwei, und stündliche API-Scans sprengen mit dem heutigen Worker die D1-Schreibgrenze des Free-Plans. Das ändert erst der Worker-/Seiten-PR. Noch läuft es auch nicht von selbst. Was die API liefert und was Worker und Seite dafür noch brauchen: [docs/blizzard-api.md](docs/blizzard-api.md).
+
 ## Optional: Cloudflare Access
 
 Statt (oder zusätzlich zu) der Anmeldung mit dem Token kann Cloudflare Access die Seite nur für deine E-Mail öffnen (Worker › *Settings* › *Domains & Routes* › workers.dev › *Cloudflare Access*). Der Uploader kommt dann nicht mehr durch, außer der Pfad `/api/upload` bekommt in der Access-Anwendung eine *Bypass*-Regel; den Token prüft der Worker dort weiterhin.
@@ -93,6 +116,6 @@ Statt (oder zusätzlich zu) der Anmeldung mit dem Token kann Cloudflare Access d
 
 ```powershell
 npm install
-npm test          # Worker + lokale D1 + Uploader
+npm test          # Worker + lokale D1 + Uploader (nur Windows) + API-Umrechnung
 npm run dev       # http://127.0.0.1:8787, Token aus .dev.vars (AH_TOKEN=...)
 ```

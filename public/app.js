@@ -35,6 +35,11 @@ async function api(path, options) {
   return data;
 }
 
+// Der Hinweis unten auf der Seite, immer passend zum aktuellen Zugang (leer: voll oder abgemeldet).
+function showAccess(access) {
+  $("#access").textContent = access === "read" ? "Mit Lesezugang angemeldet · " : "";
+}
+
 let statusCache = null;
 let namesCache = null;
 async function status(fresh) {
@@ -43,6 +48,7 @@ async function status(fresh) {
     // Ein neuer Scan kann neue Namen gebracht haben.
     if (statusCache && next.scans[0]?.at !== statusCache.scans[0]?.at) namesCache = null;
     statusCache = next;
+    showAccess(next.access);
   }
   return statusCache;
 }
@@ -247,10 +253,11 @@ function moneyAxis(v) {
 // ---------------------------------------------------------------------------
 function showLogin() {
   setNav("");
+  showAccess(null);
   view.innerHTML = `<form class="card login" id="login">
     <h1>Anmelden</h1>
     <p class="dim small">Der Token steht in <code>uploader\\config.json</code> auf deinem PC (Feld <code>token</code>).
-    Der Browser merkt sich die Anmeldung ein Jahr lang.</p>
+    Mit einem Lesezugang: den Token, den du bekommen hast. Der Browser merkt sich die Anmeldung ein Jahr lang.</p>
     <input id="token" type="password" autocomplete="current-password" placeholder="Token" required>
     <button class="primary" type="submit">Anmelden</button>
     <p id="loginErr" class="up small" hidden></p>
@@ -261,7 +268,8 @@ function showLogin() {
     const err = $("#loginErr");
     err.hidden = true;
     try {
-      await api("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: $("#token").value }) });
+      const done = await api("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: $("#token").value }) });
+      showAccess(done.access);
       statusCache = null;
       route();
     } catch (e) {
@@ -667,7 +675,11 @@ async function route() {
   document.title = "Auktionshaus";
   try {
     const m = hash.match(/^\/item\/(\d+)/);
-    if (m) await pageItem(Number(m[1]));
+    // Die Gegenstandsseite fragt den Status sonst nicht; einmal je Laden, damit der Zugangshinweis stimmt.
+    if (m) {
+      await status();
+      await pageItem(Number(m[1]));
+    }
     else if (hash.startsWith("/vergleich")) await pageCompare();
     else if (hash.startsWith("/aenderungen")) await pageChanges();
     else await pageStart();

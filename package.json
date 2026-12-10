@@ -5,7 +5,7 @@
   "description": "Private Auktionshaus-Seite aus den eigenen conUI-Vollscans (Cloudflare Worker + D1).",
   "scripts": {
     "dev": "wrangler dev",
-    "test": "node --test tests/",
+    "test": "node --test \"tests/*.test.mjs\"",
     "deploy": "wrangler deploy"
   },
   "devDependencies": {

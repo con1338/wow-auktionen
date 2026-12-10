@@ -1,6 +1,6 @@
 // Worker der Auktionshaus-Seite.
 //   POST /api/upload   ein Vollscan von conUI (Authorization: Bearer <AH_TOKEN>), vom Uploader auf dem PC
-//   POST /api/login    Anmeldung im Browser mit demselben Token, setzt ein Cookie (ein Jahr)
+//   POST /api/login    Anmeldung im Browser mit demselben Token oder einem Lese-Token, setzt ein Cookie (ein Jahr)
 //   POST /api/logout
 //   GET  /api/status   die Häuser mit ihrem letzten Scan und die Scans der letzten Wochen
 //   GET  /api/search?q=Leinen
@@ -8,6 +8,10 @@
 //   GET  /api/item/2589
 //   GET  /api/scan?house=1[&before=<Unix-Zeit>]   der ganze Scan als JSON, wie conUI ihn schrieb
 // Die Seiten selbst (public/) liefert Cloudflare ohne diesen Worker aus; sie enthalten keine Daten.
+//
+// Zugänge: AH_TOKEN darf alles. Das optionale Secret LESE_TOKENS ("Name:Token", getrennt durch Komma oder
+// Zeilenumbruch) gibt Freunden einen Lesezugang: alle GET-Endpunkte, aber kein Upload. Das Cookie eines
+// Lesezugangs hängt an dessen Token; wer seinen Eintrag aus LESE_TOKENS löscht, ist sofort abgemeldet.
 //
 // D1 (Free: 100.000 geschriebene Zeilen am Tag): pro Scan eine Zeile in scans (der Text, 21 Tage lang)
 // und pro Gegenstand, Haus und Tag eine Zeile in daily, die spätere Scans desselben Tages nur ändern,
@@ -97,6 +101,69 @@ function tokenOf(env) {
 }
 
 const sessionValue = (token) => hmac(token, "ah-sitzung-v1");
+// Cookies eines Lesezugangs beginnen mit "l.", damit nur sie gegen die Lese-Tokens geprüft werden.
+const READER_PREFIX = "l.";
+const readerSessionValue = async (token) => READER_PREFIX + await hmac(token, "ah-lesen-v1");
+
+// Die Lese-Tokens aus LESE_TOKENS. Ungültige Einträge fallen weg: ohne Name, Token unter 20 Zeichen oder mit
+// Leerzeichen, und ein Token gleich dem AH_TOKEN (sonst ergäbe er vollen Zugang, und Löschen beendete nichts).
+// skipped zählt sie nach Grund, ohne je einen Token zu nennen.
+export function parseReaderTokens(text, fullToken = null) {
+  const list = [], skipped = {};
+  const skip = (why) => { skipped[why] = (skipped[why] || 0) + 1; };
+  if (typeof text !== "string") return { list, skipped };
+  for (const raw of text.split(/[,\r\n]+/)) {
+    const entry = raw.trim();
+    if (!entry) continue;
+    const colon = entry.indexOf(":");
+    const name = colon < 0 ? "" : entry.slice(0, colon).trim(), token = colon < 0 ? "" : entry.slice(colon + 1).trim();
+    if (!name) skip("ohne Name:Token");
+    else if (token.length < 20) skip("Token unter 20 Zeichen");
+    else if (/\s/.test(token)) skip("Leerzeichen im Token");
+    else if (fullToken !== null && token === fullToken) skip("gleich dem AH_TOKEN");
+    else list.push({ name, token });
+  }
+  return { list, skipped };
+}
+export const readerTokens = (text, fullToken = null) => parseReaderTokens(text, fullToken).list;
+
+// Die Cookie-Werte der Lesezugänge, einmal je Isolate und Inhalt von LESE_TOKENS (und AH_TOKEN) berechnet
+// (10 ms CPU im Free-Plan). Ungültige Einträge meldet dieselbe Berechnung einmal in den Worker-Logs.
+let readerCache = { source: null, list: [] };
+async function readersOf(env) {
+  const text = typeof env.LESE_TOKENS === "string" ? env.LESE_TOKENS : "";
+  const full = tokenOf(env);
+  const source = text + "\u0000" + (full ?? "");
+  if (readerCache.source !== source) {
+    const { list, skipped } = parseReaderTokens(text, full);
+    const why = Object.entries(skipped);
+    if (why.length) {
+      const count = why.reduce((n, [, k]) => n + k, 0);
+      console.warn(`LESE_TOKENS: ${count} ungültige Einträge übergangen (${why.map(([w, k]) => `${k}× ${w}`).join(", ")})`);
+    }
+    readerCache = { source, list: await Promise.all(list.map(async (r) => ({ ...r, cookie: await readerSessionValue(r.token) }))) };
+  }
+  return readerCache.list;
+}
+
+// Der Cookie-Wert des Lesezugangs zu einem eingegebenen Token, oder null. Ein HMAC für den eingegebenen Token,
+// dann ein Vergleich gegen alle gespeicherten Werte, ohne frühen Abbruch, egal wie viele Einträge es gibt.
+async function readerMatch(env, given) {
+  const readers = await readersOf(env);
+  if (!readers.length || typeof given !== "string" || given.length < 20 || given.length > 512) return null;
+  const candidate = await readerSessionValue(given);
+  let found = null;
+  for (const r of readers) if (sameFixed(candidate, r.cookie)) found = r.cookie;
+  return found;
+}
+
+// Vergleich gleich langer, abgeleiteter Werte (HMACs) ohne frühen Abbruch. Die Länge ist kein Geheimnis.
+function sameFixed(given, expected) {
+  if (typeof given !== "string" || given.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < given.length; i++) diff |= given.charCodeAt(i) ^ expected.charCodeAt(i);
+  return diff === 0;
+}
 
 function cookieOf(request, name) {
   const header = request.headers.get("Cookie") || "";
@@ -107,13 +174,25 @@ function cookieOf(request, name) {
   return null;
 }
 
-async function authorized(request, env) {
+// Wer fragt: "full" (AH_TOKEN als Bearer oder sein Cookie), "read" (ein Lese-Token als Bearer oder sein Cookie)
+// oder null.
+async function access(request, env) {
   const token = tokenOf(env);
-  if (!token) return false;
+  if (!token) return null;
   const auth = request.headers.get("Authorization") || "";
-  if (auth.startsWith("Bearer ")) return same(auth.slice(7).trim(), token);
+  if (auth.startsWith("Bearer ")) {
+    const given = auth.slice(7).trim();
+    if (await same(given, token)) return "full";
+    return (await readerMatch(env, given)) ? "read" : null;
+  }
   const cookie = cookieOf(request, COOKIE);
-  return cookie ? same(cookie, await sessionValue(token)) : false;
+  if (!cookie) return null;
+  if (cookie.startsWith(READER_PREFIX)) {
+    let found = false;
+    for (const r of await readersOf(env)) found = sameFixed(cookie, r.cookie) || found;
+    return found ? "read" : null;
+  }
+  return (await same(cookie, await sessionValue(token))) ? "full" : null;
 }
 
 function json(data, status = 200, headers = {}) {
@@ -179,14 +258,14 @@ async function upload(request, env) {
   return json({ ok: true, ...(duplicate ? { duplicate } : {}), house, at: snap.at, day, items: snap.items.length, written });
 }
 
-async function status(env) {
+async function status(env, who) {
   const db = env.DB;
   const [houses, scans] = await db.batch([
     db.prepare(`SELECT h.id, h.key, h.kind, s.at, s.listings, s.items FROM houses h
       LEFT JOIN scans s ON s.id = (SELECT id FROM scans WHERE house = h.id ORDER BY at DESC LIMIT 1) ${HOUSE_ORDER}`),
     db.prepare("SELECT house, at, listings, items FROM scans ORDER BY at DESC LIMIT 200"),
   ]);
-  return json({ houses: houses.results, scans: scans.results, now: Math.floor(Date.now() / 1000) });
+  return json({ houses: houses.results, scans: scans.results, now: Math.floor(Date.now() / 1000), access: who });
 }
 
 async function search(env, url) {
@@ -250,10 +329,16 @@ async function login(request, env) {
   } catch {
     return fail(400, "Token fehlt");
   }
-  if (!(await same(given, token))) return fail(403, "Falscher Token.");
+  let value = null, who = "full";
+  if (await same(given, token)) value = await sessionValue(token);
+  else {
+    value = await readerMatch(env, given);
+    who = "read";
+  }
+  if (!value) return fail(403, "Falscher Token.");
   const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
-  return json({ ok: true }, 200, {
-    "Set-Cookie": `${COOKIE}=${await sessionValue(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000${secure}`,
+  return json({ ok: true, access: who }, 200, {
+    "Set-Cookie": `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000${secure}`,
   });
 }
 
@@ -268,11 +353,13 @@ export default {
         return json({ ok: true }, 200, { "Set-Cookie": `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
       }
       if (!tokenOf(env)) return fail(503, "Auf dem Worker fehlt das Secret AH_TOKEN (mindestens 20 Zeichen).");
-      if (!(await authorized(request, env))) return fail(401, "Bitte anmelden.");
+      const who = await access(request, env);
+      if (!who) return fail(401, "Bitte anmelden.");
+      if (path === "/api/upload" && who !== "full") return fail(403, "Mit einem Lesezugang kann man nichts hochladen.");
       await ensureSchema(env.DB);
       if (path === "/api/upload" && request.method === "POST") return await upload(request, env);
       if (request.method !== "GET") return fail(405, "Nur GET");
-      if (path === "/api/status") return await status(env);
+      if (path === "/api/status") return await status(env, who);
       if (path === "/api/search") return await search(env, url);
       if (path === "/api/names") return await names(env);
       if (path === "/api/scan") return await scan(env, url);
