@@ -4,6 +4,8 @@
 //
 //   node scripts/blizzard-abruf.mjs --out <ordner>            je Haus eine JSON-Datei + Zusammenfassung
 //   node scripts/blizzard-abruf.mjs --upload <worker-url>     jedes Haus an <worker-url>/api/upload (AH_TOKEN)
+//     --upload noch NICHT gegen die echte Seite: Sie vergleicht genau zwei Häuser, und der Worker schreibt
+//     bei stündlichen API-Scans zu viele D1-Zeilen. Das kommt mit dem Worker-/Seiten-PR (docs/blizzard-api.md).
 //   weitere Schalter: --region eu  --regelsatz PvE  --haeuser 111:Alliance,114:Horde,117:Neutral
 //
 // Zugang aus der Umgebung: BLIZZARD_CLIENT_ID und BLIZZARD_CLIENT_SECRET (Client-Credentials-Flow).
@@ -31,10 +33,17 @@ export const REGELSAETZE = {
 
 export const STANDARD = { region: "eu", regelsatz: "PvE", locale: "de_DE" };
 
+// Wartezeiten, in Tests auf 0 gesetzt: Pause vor einer Wiederholung (mal Versuch) und vor dem erneuten Abruf
+// eines Hauses, dessen Gegenstände und Waren aus verschiedenen Ständen kamen.
+export const zeiten = { wiederholungMs: 2000, neuAbrufMs: 60000 };
+// Liegen die Last-Modified von Gegenständen und Waren weiter auseinander, sind es zwei Stände.
+export const MAX_STAND_ABSTAND = 600;
+
 // Der Schlüssel eines Hauses wie bei conUI: "Region-PvE - Neutral".
 export const hausSchluessel = (regelsatz, kind) => `Region-${regelsatz} - ${kind}`;
 
-// Rechnet die Antworten von /auctions/{haus} und /auctions/{haus}/commodities in einen Scan im Format v1 um.
+// Rechnet die Antworten von /auctions/{haus} und /auctions/{haus}/commodities in einen Scan im Format v1 um,
+// mit "src": "api", damit der Worker API- und Spiel-Scans unterscheiden kann (conUI schreibt kein src).
 // auctions und commodities sind die Arrays "auctions" der beiden Antworten (fehlen sie, sind sie leer).
 // Wie bei conUI zählt jeder Verkäufer; reine Gebots-Auktionen (ohne buyout) und Haustiere im Käfig bleiben
 // draußen. Pro Item-ID: niedrigster Stückpreis Sofortkauf, Stück (Summe quantity), Angebote (Anzahl Auktionen).
@@ -53,16 +62,16 @@ export function umrechnen({ auctions = [], commodities = [], house, kind, at }) 
     } else proItem.set(id, { low: stueckpreis, units: menge, offers: 1 });
   };
   // Gegenstände: buyout ist der Preis der ganzen Auktion. In den Daten ist quantity hier immer 1; falls nicht,
-  // wird auf den Stückpreis umgerechnet (aufgerundet, damit er nie unter dem echten liegt).
+  // wird wie bei conUI abgerundet (floor(buyout / Stück)), ein Stückpreis 0 fällt weg.
   for (const a of auctions) {
     if (a?.buyout == null) continue;
     const menge = a.quantity ?? 1;
-    zaehle(a.item?.id, Math.ceil(a.buyout / menge), menge);
+    zaehle(a.item?.id, Math.floor(a.buyout / menge), menge);
   }
   // Waren: unit_price ist schon der Stückpreis, Gebote gibt es nicht.
   for (const a of commodities) zaehle(a?.item?.id, a?.unit_price, a?.quantity);
   const items = [...proItem].sort((x, y) => x[0] - y[0]).map(([id, z]) => [id, null, null, z.low, z.units, z.offers]);
-  return { v: 1, house, kind, at, listings: auctions.length + commodities.length, items };
+  return { v: 1, src: "api", house, kind, at, listings: auctions.length + commodities.length, items };
 }
 
 // ---------------------------------------------------------------------------
@@ -77,7 +86,7 @@ async function mitWiederholung(tun, versuche = 3) {
       return res;
     } catch (err) {
       if (i >= versuche) throw err;
-      await new Promise((r) => setTimeout(r, 2000 * i));
+      await new Promise((r) => setTimeout(r, zeiten.wiederholungMs * i));
     }
   }
 }
@@ -117,22 +126,42 @@ const unix = (httpDatum) => {
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
 };
 
-// Holt ein Haus (Gegenstände und Waren) und rechnet es um.
+// Holt ein Haus (Gegenstände und Waren) und rechnet es um. Wirft, statt einen leeren oder halben Scan zu
+// liefern: conUI exportiert nie einen leeren Scan, und die Seite hielte ihn für ein leeres Auktionshaus.
 export async function holeHaus(token, { region, regelsatz, ruleset, hausId, kind }) {
   const namespace = `dynamic-forever-${region}`;
   const basis = `/data/wow/ruleset/${ruleset}/auctions/${hausId}`;
   const start = Date.now();
-  const [gegenstaende, waren] = await Promise.all([
+  const holeBeide = () => Promise.all([
     apiGet(token, region, basis, { namespace }),
     apiGet(token, region, basis + "/commodities", { namespace }),
   ]);
-  const zeiten = [unix(gegenstaende.lastModified), unix(waren.lastModified)].filter((t) => t !== null);
-  const at = zeiten.length ? Math.max(...zeiten) : Math.floor(Date.now() / 1000);
+  let [gegenstaende, waren] = await holeBeide();
+  // Blizzard schreibt Gegenstände und Waren nacheinander (gesehen: 1 s Abstand). Wer dazwischen abruft,
+  // bekommt neue Gegenstände und eine Stunde alte Waren: einmal nach einer Minute neu holen.
+  const abstand = () => {
+    const a = unix(gegenstaende.lastModified), b = unix(waren.lastModified);
+    return a === null || b === null ? 0 : Math.abs(a - b);
+  };
+  if (abstand() > MAX_STAND_ABSTAND) {
+    await new Promise((r) => setTimeout(r, zeiten.neuAbrufMs));
+    [gegenstaende, waren] = await holeBeide();
+    if (abstand() > MAX_STAND_ABSTAND) {
+      throw new Error(`Gegenstände (${gegenstaende.lastModified}) und Waren (${waren.lastModified}) aus verschiedenen Ständen, kein Scan`);
+    }
+  }
+  for (const [teil, antwort] of [["Gegenstände", gegenstaende], ["Waren", waren]]) {
+    if (!Array.isArray(antwort.daten?.auctions) || !antwort.daten.auctions.length) {
+      throw new Error(`${teil}: keine Auktionen in der Antwort, kein Scan`);
+    }
+  }
+  const stand = [unix(gegenstaende.lastModified), unix(waren.lastModified)].filter((t) => t !== null);
+  const at = stand.length ? Math.max(...stand) : Math.floor(Date.now() / 1000);
   const scan = umrechnen({
     auctions: gegenstaende.daten?.auctions, commodities: waren.daten?.auctions,
     house: hausSchluessel(regelsatz, kind), kind, at,
   });
-  return { scan, hausId, bytes: gegenstaende.bytes + waren.bytes, ms: Date.now() - start, lastModified: !!zeiten.length };
+  return { scan, hausId, bytes: gegenstaende.bytes + waren.bytes, ms: Date.now() - start, lastModified: !!stand.length };
 }
 
 // Schickt einen Scan an den Worker. Gibt die Antwort des Workers zurück; wirft bei HTTP-Fehlern.
@@ -186,7 +215,10 @@ function argumente(argv) {
 
 const HILFE = `Aufruf: node scripts/blizzard-abruf.mjs [--out <ordner>] [--upload <worker-url>]
          [--region eu|us] [--regelsatz ${Object.keys(REGELSAETZE).join("|")}] [--haeuser 111:Alliance,...]
-Umgebung: BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET; für --upload AH_TOKEN.`;
+Umgebung: BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET; für --upload AH_TOKEN.
+--upload noch nicht gegen die echte Seite: Sie vergleicht genau zwei Häuser (hier sind es drei), und
+stündliche API-Scans sprengen heute die D1-Schreibgrenze. Erst nach dem Worker-/Seiten-PR, siehe
+docs/blizzard-api.md.`;
 
 export async function main(argv = process.argv.slice(2)) {
   const opt = argumente(argv);
@@ -195,6 +227,13 @@ export async function main(argv = process.argv.slice(2)) {
     return opt.hilfe ? 0 : 2;
   }
   if (!/^[a-z]{2}$/.test(opt.region)) throw new Error("--region: zwei Buchstaben, z. B. eu");
+  if (opt.upload) {
+    let url = null;
+    try { url = new URL(opt.upload); } catch { /* unten gemeldet */ }
+    if (!url || !["https:", "http:"].includes(url.protocol)) {
+      throw new Error(`--upload: "${opt.upload}" ist keine Adresse mit https:// (z. B. https://wow-auktionen.<subdomain>.workers.dev)`);
+    }
+  }
   const ahToken = process.env.AH_TOKEN;
   if (opt.upload && !ahToken) throw new Error("--upload braucht AH_TOKEN in der Umgebung");
   const { ruleset, haeuser } = waehleHaeuser(opt.regelsatz, opt.haeuser);
