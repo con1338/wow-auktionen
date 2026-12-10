@@ -5,7 +5,7 @@ Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container a
 - `server/server.mjs` liefert `public/` aus und beantwortet `/api/*` mit demselben `src/worker.js` wie bei Cloudflare, nur mit SQLite (`node:sqlite`) statt D1. Keine Abhängigkeiten, kein `npm ci`.
 - `scripts/blizzard-abruf.mjs` holt jede Stunde um Minute 45 die drei PvE-Häuser und schickt sie an den Server (`deploy/wow-auktionen-abruf.timer`).
 - Aufbewahrung: rohe Scans 30 Tage (`KEEP_SCAN_DAYS`), das ist auch der Stundenverlauf; Tageszeilen 183 Tage (`KEEP_DAILY_DAYS`). `daily` wird bei jedem Upload geschrieben (nur geänderte Zeilen), aufgeräumt beim ersten Upload jedes Tages.
-- Der Cloudflare-Worker bleibt unberührt (Workers Builds deployt `main` weiter) und kann als Rückfall stehen bleiben.
+- Der Cloudflare-Worker bleibt vorerst als Rückfall stehen (Workers Builds deployt `main` weiter); wie man ihn später stilllegt, steht [am Ende](#cloudflare-worker-später-stilllegen).
 
 **Nicht selbst ausgeführt** (keine passende Umgebung): Proxmox, alles mit `apt`, `systemctl`, `journalctl`, `runuser`, `cloudflared` und der Export der echten D1 (`--remote`). Die systemd-Dateien sind mit `systemd-analyze verify` geprüft. Server, Abruf mit `--upload` an den Server, Import eines D1-Exports und der Vergleich mit `wrangler dev` (214 Antworten, alle gleich) liefen in einer Linux-Sandbox mit Node 22.
 
@@ -121,8 +121,8 @@ nano /etc/wow-auktionen.env
 Inhalt (eine Variable pro Zeile, keine Anführungszeichen):
 
 ```sh
-# Pflicht: Anmeldung auf der Seite und Upload. Am besten derselbe Token wie bisher
-# (steht in uploader\config.json auf dem PC, Feld "token"), dann bleiben Anmeldungen gültig.
+# Pflicht: Anmeldung auf der Seite und Upload. Derselbe Token wie bisher bei Cloudflare
+# (steht in uploader\config.json auf dem PC, Feld "token"): Anmeldungen und Uploader bleiben gültig.
 AH_TOKEN=…
 # Pflicht für den Abruf: dein API-Client bei Blizzard (develop.battle.net).
 BLIZZARD_CLIENT_ID=…
@@ -138,11 +138,7 @@ TRUST_PROXY=1
 # DB_PATH=/var/lib/wow-auktionen/auktionen.db
 ```
 
-Speichern mit Strg+O, Enter, Strg+X. Ein neuer Token, falls du keinen alten übernimmst (mindestens 20 Zeichen; dann auf dem PC `uploader\config.json` anpassen oder den Uploader abschalten, siehe B6):
-
-```sh
-node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"
-```
+Speichern mit Strg+O, Enter, Strg+X.
 
 ### A6 cloudflared und Tunnel
 
@@ -404,3 +400,13 @@ systemctl restart wow-auktionen.service
 **Cookie ohne `Secure`** (in den Entwicklerwerkzeugen des Browsers zu sehen): `TRUST_PROXY=1` fehlt oder der Server wurde danach nicht neu gestartet. Die Anmeldung klappt auch so, das Cookie ginge dann nur auch über http mit.
 
 **Import meldet „enthält schon Daten“:** siehe B3.
+
+## Cloudflare-Worker später stilllegen
+
+Bis der eigene Server eine Weile stabil läuft, bleibt der Worker bei Cloudflare als Rückfall stehen. Seine D1-Daten sind nach dem Umzug eingefroren: Der Abruf schickt nur an den eigenen Server, und der Uploader ist ab (B6). Stilllegen, wenn es so weit ist:
+
+1. **Keine Deploys mehr:** Cloudflare-Dashboard › *Workers & Pages* › `wow-auktionen` › *Settings* › *Build* › die Verbindung zum Git-Repository trennen. Dann baut ein Push auf `main` nichts mehr bei Cloudflare.
+2. **Worker löschen:** dieselbe Seite › *Settings* › ganz unten *Delete*. Die Adresse `wow-auktionen.<subdomain>.workers.dev` antwortet danach nicht mehr.
+3. **D1 löschen** (erst, wenn der Import geprüft ist und der PBS ein Backup des Containers hat): *Storage & Databases* › *D1* › `wow-auktionen` › *Settings* › *Delete*.
+
+`wrangler.jsonc` und die Cloudflare-Teile der README können im Repo bleiben; sie stören den eigenen Server nicht.
