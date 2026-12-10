@@ -186,7 +186,7 @@ test("daysOf and long read tokens", () => {
 });
 
 test("D1 export: scripts/d1-import.mjs plays it into SQLite, the server answers from it", async () => {
-  const { importDump, prepareSql } = await import("../scripts/d1-import.mjs");
+  const { importDump } = await import("../scripts/d1-import.mjs");
   // Aufbau wie „wrangler d1 export“ (gesehen mit wrangler 4.172.1), gekürzt.
   const scan = JSON.stringify({ v: 1, house: "Region-PvE - Horde", kind: "Horde", at: 1796910000, listings: 1, items: [[2589, "Leinenstoff", 1, 25, 40, 3]] });
   const dump = [
@@ -197,14 +197,19 @@ test("D1 export: scripts/d1-import.mjs plays it into SQLite, the server answers 
     `INSERT INTO "items" ("id","name","quality") VALUES(3820,'Würgetang ''groß''',NULL);`,
     `INSERT INTO "scans" ("id","house","at","listings","items","data") VALUES(1,1,1796910000,1,1,'${scan.replace(/'/g, "''")}');`,
     `INSERT INTO "daily" ("item","house","day","low","last","units","offers","seen") VALUES(2589,1,20797,25,25,40,3,1796910000);`,
-    `CREATE TABLE _cf_KV (key TEXT PRIMARY KEY, value BLOB);`,
+    // Interne Tabellen von D1, auch über mehrere Zeilen und hinter einem Kommentar: fallen ganz weg.
+    `-- intern\nCREATE TABLE _cf_KV (\n  key TEXT PRIMARY KEY,\n  value BLOB\n);`,
     `INSERT INTO "_cf_KV" ("key","value") VALUES('x','y');`,
   ].join("\n");
-  assert.doesNotMatch(prepareSql(dump), /_cf_/);
   const path = join(DIR, "import.db");
-  const r = importDump(dump, path);
-  assert.deepEqual(r, { counts: { houses: 1, items: 2, scans: 1, daily: 1, meta: 0 }, integrity: "ok" });
-  assert.throws(() => importDump(dump, path), /enthält schon Daten/, "never over existing data");
+  const r = await importDump(dump, path);
+  assert.deepEqual(r.counts, { houses: 1, items: 2, scans: 1, daily: 1, meta: 0 });
+  assert.equal(r.integrity, "ok");
+  const { DatabaseSync } = await import("node:sqlite");
+  const raw = new DatabaseSync(path);
+  assert.equal(raw.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name LIKE '_cf_%'").get().n, 0, "no _cf_ table");
+  raw.close();
+  await assert.rejects(importDump(dump, path), /enthält schon Daten/, "never over existing data");
   const s = buildServer({ db: path, workerEnv: { AH_TOKEN: TOKEN } });
   await new Promise((ok) => s.listen(0, "127.0.0.1", ok));
   try {
@@ -216,4 +221,58 @@ test("D1 export: scripts/d1-import.mjs plays it into SQLite, the server answers 
     s.closeAllConnections();
     await new Promise((ok) => s.close(ok));
   }
+});
+
+test("d1-import: one transaction; a cut-off file or a broken statement leaves the database as it was", async () => {
+  const { importDump } = await import("../scripts/d1-import.mjs");
+  const head = [...SCHEMA.map((sql) => sql.replace("IF NOT EXISTS ", "") + ";"),
+    `INSERT INTO "houses" ("id","key","kind") VALUES(1,'Region-PvE - Horde','Horde');`,
+    `INSERT INTO "daily" ("item","house","day","low","last","units","offers","seen") VALUES(2589,1,20797,25,25,40,3,1796910000);`].join("\n");
+  const count = async (path) => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(path);
+    try {
+      const has = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'daily'").get().n;
+      return has ? db.prepare("SELECT count(*) AS n FROM daily").get().n : 0;
+    } finally { db.close(); }
+  };
+  // Mitten in einer Anweisung abgeschnitten (z. B. abgebrochene Übertragung).
+  const cut = join(DIR, "cut.db");
+  await assert.rejects(importDump(head + `\nINSERT INTO "items" ("id","name","quality") VALUES(2589,'Leinen`, cut), /mitten in einer Anweisung/);
+  assert.equal(await count(cut), 0, "nothing from before the cut");
+  // Ein Fehler hinter gültigen Zeilen: auch die davor nicht.
+  const broken = join(DIR, "broken.db");
+  await assert.rejects(importDump(head + `\nINSERT INTO "daily" VALUES(1);`, broken));
+  assert.equal(await count(broken), 0, "all or nothing");
+  // Danach geht dieselbe Datei sauber hinein.
+  assert.equal((await importDump(head, broken)).counts.daily, 1);
+});
+
+test("d1-import: the command line takes the file with or without --db (before or after), DB_PATH as default", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { writeFileSync } = await import("node:fs");
+  const file = join(DIR, "cli.sql");
+  writeFileSync(file, [...SCHEMA.map((sql) => sql + ";"), `INSERT INTO "houses" ("id","key","kind") VALUES(1,'Region-PvE - Horde','Horde');`].join("\n"));
+  const run = (args, env = {}) => spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", join(ROOT, "scripts", "d1-import.mjs"), ...args],
+    { encoding: "utf8", env: { ...process.env, DB_PATH: "", ...env } });
+  const cases = [
+    [[file], { DB_PATH: join(DIR, "cli-env.db") }, "cli-env.db"],
+    [[file, "--db", join(DIR, "cli-after.db")], {}, "cli-after.db"],
+    [["--db", join(DIR, "cli-before.db"), file], {}, "cli-before.db"],
+  ];
+  for (const [args, env, db] of cases) {
+    const r = run(args, env);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, new RegExp(db.replace(".", "\\.") + ": \\d+ Anweisungen eingespielt"));
+    assert.match(r.stdout, /houses\s+1 Zeilen/);
+    assert.match(r.stdout, /Prüfung: ok/);
+  }
+  assert.equal(run([]).status, 2);
+  assert.equal(run([file, "--db"]).status, 2);
+  assert.equal(run([file, "zweite.sql"]).status, 2);
+  const missing = run([join(DIR, "gibt-es-nicht.sql"), "--db", join(DIR, "x.db")]);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /gibt es nicht/);
+  const { parseArgs, DEFAULT_DB } = await import("../scripts/d1-import.mjs");
+  assert.deepEqual(parseArgs(["d1.sql"], {}), { file: "d1.sql", db: DEFAULT_DB });
 });
