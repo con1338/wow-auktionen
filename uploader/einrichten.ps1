@@ -10,12 +10,20 @@
 #       unsichtbar im Hintergrund, und startet ihn gleich jetzt.
 #   .\einrichten.ps1 -Entfernen
 #       nimmt die Aufgabe wieder heraus (config.json bleibt).
+#   .\einrichten.ps1 -Url https://auktionen.<domain> -Token <lese-token>
+#       für Freunde: mit dem Lese-Token, den sie bekommen haben (statt einen neuen zu erzeugen). Dann holt der
+#       Uploader nur die Marktdaten fürs Addon.
+#   .\einrichten.ps1 -Marktdaten aus      (oder an)
+#       Marktdaten fürs Addon (EldoUI_MarketData\Data.lua) holen oder nicht; ohne Angabe an.
 param(
   [string]$Url,
   [string]$Wow = "D:\games\world of warcraft\_forever_",
   [switch]$Autostart,
   [switch]$Entfernen,
-  [switch]$NeuerToken
+  [switch]$NeuerToken,
+  [string]$Token,
+  [ValidateSet("an", "aus")]
+  [string]$Marktdaten
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,15 +60,20 @@ if ($Entfernen) {
 }
 
 # config.json anlegen oder ergänzen.
-$config = [ordered]@{ url = ""; token = ""; wow = $Wow }
+$config = [ordered]@{ url = ""; token = ""; wow = $Wow; marktdaten = $true }
 if (Test-Path $Konfig) {
   $old = Get-Content $Konfig -Raw -Encoding UTF8 | ConvertFrom-Json
   foreach ($key in "url", "token", "wow") { if ($old.$key) { $config[$key] = $old.$key } }
+  if ($old.PSObject.Properties.Name -contains "marktdaten") { $config.marktdaten = [bool]$old.marktdaten }
 }
 $changed = $false
 if ($Url) { $config.url = $Url.TrimEnd("/"); $changed = $true }
 if ($PSBoundParameters.ContainsKey("Wow")) { $config.wow = $Wow; $changed = $true }
-if (-not $config.token -or $NeuerToken) { $config.token = New-Token; $changed = $true; $newToken = $true }
+if ($Marktdaten) { $config.marktdaten = ($Marktdaten -eq "an"); $changed = $true }
+if ($Token) {
+  if ($Token.Trim().Length -lt 20) { throw "-Token: mindestens 20 Zeichen." }
+  $config.token = $Token.Trim(); $changed = $true
+} elseif (-not $config.token -or $NeuerToken) { $config.token = New-Token; $changed = $true; $newToken = $true }
 if ($changed -or -not (Test-Path $Konfig)) {
   Set-Content $Konfig ($config | ConvertTo-Json) -Encoding UTF8
   Write-Host "config.json gespeichert: $Konfig"
@@ -70,7 +83,7 @@ if (-not $config.url) { Write-Warning "Noch keine Adresse: .\einrichten.ps1 -Url
 if ($newToken) {
   try { Set-Clipboard -Value $config.token; $clip = " (in der Zwischenablage)" } catch { $clip = "" }
   Write-Host ""
-  Write-Host "Neuer Token$clip. Trage ihn bei Cloudflare als Secret AH_TOKEN des Workers ein:"
+  Write-Host "Neuer Token$clip. Trage ihn als AH_TOKEN ein (eigener Server: /etc/wow-auktionen.env; Cloudflare: Secret des Workers):"
   Write-Host "  $($config.token)"
   Write-Host "Mit demselben Token meldest du dich auf der Seite an."
 }
@@ -92,7 +105,7 @@ if ($Autostart) {
   $principal = New-ScheduledTaskPrincipal -UserId ("{0}\{1}" -f $env:USERDOMAIN, $env:USERNAME) -LogonType Interactive -RunLevel Limited
   Stop-Uploader
   Register-ScheduledTask -TaskName $Aufgabe -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
-    -Description "Schickt neue conUI-Vollscans aus den WoW-SavedVariables an die Auktionshaus-Seite." -Force | Out-Null
+    -Description "Schickt neue conUI-Vollscans an die Auktionshaus-Seite und holt die Marktdaten fürs Addon." -Force | Out-Null
   Start-ScheduledTask -TaskName $Aufgabe
   Write-Host "Aufgabe '$Aufgabe' eingerichtet und gestartet. Protokoll: $(Join-Path $PSScriptRoot 'uploader.log')"
 }

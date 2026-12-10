@@ -327,15 +327,25 @@ War der Container zur Minute 45 aus, holt `Persistent=true` den Abruf nach dem S
 
 ### B6 Uploader und conUI
 
-Preise und fast alle Namen kommen jetzt von Blizzard. Etwa 3 % der Gegenstände (neue Forever-Gegenstände) kennt Blizzards API nicht; die benennt nur ein conUI-Scan. Wer das will, stellt den Uploader auf die neue Adresse um und macht ab und zu (z. B. einmal die Woche) einen Vollscan im Spiel:
+Der Uploader auf dem PC hat jetzt zwei Aufgaben: Er holt etwa alle 10 Minuten die **Marktdaten fürs Addon** von deinem Server (`/api/addon-data`, mit ETag, meist nur „unverändert“) und schreibt sie nach `<WoW>\Interface\AddOns\EldoUI_MarketData\Data.lua`; conUI zeigt die Preise nach dem nächsten Login bzw. `/reload`. Und er schickt conUI-Vollscans, falls du welche machst. Preise und fast alle Namen kommen von Blizzard; etwa 3 % der Gegenstände (neue Forever-Gegenstände) benennt nur ein conUI-Scan, z. B. einmal die Woche.
+
+Uploader auf die neue Adresse umstellen (die URL in `uploader\config.json` zeigt dann auf deine Domain):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Url https://auktionen.<deine-domain>
 ```
 
-Der Token in `uploader\config.json` muss dem `AH_TOKEN` im Container entsprechen (derselbe wie bisher, dann passt es). Mit Cloudflare Access den Bypass für `/api/upload` nicht vergessen.
+Der Token in `uploader\config.json` muss dem `AH_TOKEN` im Container entsprechen (derselbe wie bisher, dann passt es). Mit Cloudflare Access braucht der Uploader eine *Bypass*-Regel für `/api/upload` und `/api/addon-data`.
 
-Sonst ganz abschalten: Autostart entfernen und in conUI Einstellungen › Auktionshaus › *Vollscans für eine Webseite speichern* aus.
+Läuft der Uploader schon (Autostart), danach einmal neu einrichten, damit die neue Fassung startet:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Autostart
+```
+
+Im Protokoll (`uploader\uploader.log`) steht dann „Marktdaten: Data.lua geschrieben (… KB)“. Fehlt der Ordner `EldoUI_MarketData` (er kommt mit conUI), steht dort einmal ein Hinweis, bis er da ist. Die Marktdaten lassen sich mit `einrichten.ps1 -Marktdaten aus` abschalten.
+
+Wer weder Marktdaten im Addon noch conUI-Scans will, schaltet ganz ab: Autostart entfernen und in conUI Einstellungen › Auktionshaus › *Vollscans für eine Webseite speichern* aus.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Entfernen
@@ -353,6 +363,12 @@ In `/etc/wow-auktionen.env` eintragen, z. B. `LESE_TOKENS=Anna:<token>,Ben:<toke
 
 ```sh
 systemctl restart wow-auktionen.service
+```
+
+Mit conUI kann der Freund die Preise auch im Addon sehen: Er richtet den Uploader mit seinem Lese-Token ein; der holt dann nur die Marktdaten (Scans hochladen darf ein Lese-Token nicht):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Url https://auktionen.<deine-domain> -Token <sein-token> -Wow "<sein WoW-Ordner>"
 ```
 
 Der Freund meldet sich auf `https://auktionen.<deine-domain>` mit seinem Token an; unten steht dann „Mit Lesezugang angemeldet“. Zugang beenden: Eintrag löschen, neu starten. Die Regeln (jeder Token nur einmal, nie der `AH_TOKEN`) stehen in der README unter *Freunde einladen*.

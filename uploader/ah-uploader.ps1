@@ -11,8 +11,13 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File ah-uploader.ps1          # läuft, bis er beendet wird
 #   powershell -NoProfile -ExecutionPolicy Bypass -File ah-uploader.ps1 -Einmal  # einmal prüfen und schicken
 #
+# Außerdem holt er etwa alle 10 Minuten die Marktdaten fürs Addon (GET <url>/api/addon-data, mit ETag, meist
+# nur ein kurzes „unverändert“) und schreibt sie nach <wow>\Interface\AddOns\EldoUI_MarketData\Data.lua. conUI
+# liest sie beim Login bzw. nach /reload. Geht auch mit einem Lese-Token (Freunde): dann nur die Marktdaten.
+#
 # config.json (neben diesem Skript, nie im Repo; einrichten.ps1 legt sie an):
-#   { "url": "https://wow-auktionen.<name>.workers.dev", "token": "...", "wow": "D:\\games\\world of warcraft\\_forever_" }
+#   { "url": "https://auktionen.<deine-domain>", "token": "...", "wow": "D:\\games\\world of warcraft\\_forever_",
+#     "marktdaten": true }
 param(
   [switch]$Einmal,
   [string]$Konfig = (Join-Path $PSScriptRoot "config.json"),
@@ -96,16 +101,23 @@ function Read-Datei([string]$path) {
   }
 }
 
+# state.json: die geschickten Scans und der ETag der zuletzt geschriebenen Marktdaten.
+$script:MarktEtag = $null
+
 function Read-Zustand {
   if (Test-Path $Zustand) {
-    try { return @((Get-Content $Zustand -Raw -Encoding UTF8 | ConvertFrom-Json).sent) } catch { }
+    try {
+      $data = Get-Content $Zustand -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($data.marktEtag) { $script:MarktEtag = [string]$data.marktEtag }
+      return @($data.sent)
+    } catch { }
   }
   return @()
 }
 
 function Save-Zustand([string[]]$sent) {
   $keep = @($sent | Select-Object -Last 500)
-  Set-Content $Zustand (@{ sent = $keep } | ConvertTo-Json) -Encoding UTF8
+  Set-Content $Zustand (@{ sent = $keep; marktEtag = $script:MarktEtag } | ConvertTo-Json) -Encoding UTF8
 }
 
 function Send-Scan($config, $scan) {
@@ -150,7 +162,12 @@ function Invoke-Datei($config, [string]$path, [ref]$sent) {
     } catch {
       $code = 0
       if ($_.Exception.Response) { try { $code = [int]$_.Exception.Response.StatusCode } catch { } }
-      if ($code -eq 400 -or $code -eq 413) {
+      if ($code -eq 403) {
+        # Ein Lese-Token darf nichts hochladen (Freunde). Nicht jede Minute neu versuchen.
+        Write-Protokoll ("{0}: Der Token ist ein Lesezugang und darf keine Scans hochladen; nur die Marktdaten werden geholt." -f $scan.Art)
+        $sent.Value = @($sent.Value) + $id
+        Save-Zustand $sent.Value
+      } elseif ($code -eq 400 -or $code -eq 413) {
         # Die Seite lehnt diesen Scan ab; ein neuer Versuch ändert daran nichts. Einmal melden, dann erledigt.
         Write-Protokoll ("{0}: Scan abgelehnt, wird nicht erneut geschickt: {1}" -f $scan.Art, (Get-Fehlertext $_))
         $sent.Value = @($sent.Value) + $id
@@ -177,6 +194,124 @@ function Get-Dateien($config) {
   return @(Get-ChildItem -Path (Join-Path $config.wow "WTF\Account\*\SavedVariables\EldoUI.lua") -ErrorAction SilentlyContinue)
 }
 
+# ---------------------------------------------------------------------------
+# Marktdaten fürs Addon (EldoUI_MarketData\Data.lua)
+# ---------------------------------------------------------------------------
+# VORLÄUFIG, bis der Vertrag aus conUI da ist: Kopfzeile, Version und Mindestgröße einer guten Datei.
+$MarktKopf = '-- EldoUI_MarketData: erzeugt von wow-auktionen'
+$MarktVersionMuster = '(?m)^EldoUI_MarketData = \{ format = 1,'
+$MarktMinZeichen = 200
+$MarktTakt = 10   # Minuten zwischen zwei Abfragen (mit ETag; ändert sich nichts, kommt nur „unverändert“)
+
+function Test-MarktdatenAn($config) {
+  # Ohne Angabe an; aus mit "marktdaten": false.
+  return -not ($config.PSObject.Properties.Name -contains "marktdaten" -and $config.marktdaten -eq $false)
+}
+
+function Get-MarktOrdner($config) { return Join-Path $config.wow "Interface\AddOns\EldoUI_MarketData" }
+
+# Prüft eine heruntergeladene Data.lua. Gibt den Grund zurück, warum sie nicht taugt, sonst $null.
+function Test-Marktdaten([string]$text) {
+  if ($text.Length -lt $MarktMinZeichen) { return ("zu kurz ({0} Zeichen)" -f $text.Length) }
+  if (-not $text.StartsWith($MarktKopf)) { return "unbekannte Kopfzeile" }
+  if ($text -notmatch $MarktVersionMuster) { return "unbekannte Version" }
+  if (-not $text.EndsWith("`n")) { return "unvollständig" }
+  return $null
+}
+
+# Ist die Data.lua auf der Platte von uns? Fehlt sie oder hat ein conUI-Update den Platzhalter hingelegt: $false.
+function Test-MarktdateiVonUns([string]$path) {
+  if (-not (Test-Path $path)) { return $false }
+  try {
+    $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
+    try {
+      $buf = New-Object byte[] 256
+      $n = $fs.Read($buf, 0, $buf.Length)
+    } finally { $fs.Dispose() }
+    return [System.Text.Encoding]::UTF8.GetString($buf, 0, $n).StartsWith($MarktKopf)
+  } catch { return $false }
+}
+
+# Schreibt erst eine Datei daneben und ersetzt dann: Ein Abbruch hinterlässt nie eine halbe Data.lua.
+function Write-DateiAtomar([string]$path, [byte[]]$bytes) {
+  $tmp = $path + ".neu"
+  [System.IO.File]::WriteAllBytes($tmp, $bytes)
+  if (Test-Path $path) { [System.IO.File]::Replace($tmp, $path, $null) } else { [System.IO.File]::Move($tmp, $path) }
+}
+
+# GET /api/addon-data mit If-None-Match. Gibt @{ Status; Etag; Bytes } zurück (Status 304 ohne Bytes).
+function Get-Marktdaten($config, [string]$etag) {
+  $req = [System.Net.HttpWebRequest]::Create($config.url.TrimEnd("/") + "/api/addon-data")
+  $req.Headers["Authorization"] = "Bearer " + $config.token
+  if ($etag) { $req.Headers["If-None-Match"] = $etag }
+  $req.UserAgent = "wow-auktionen-uploader/1"
+  $req.Timeout = 120000
+  $req.ReadWriteTimeout = 120000
+  $req.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
+  try {
+    $res = $req.GetResponse()
+  } catch {
+    $ex = $_.Exception
+    while ($ex.InnerException -and -not ($ex -is [System.Net.WebException])) { $ex = $ex.InnerException }
+    if ($ex -is [System.Net.WebException] -and $ex.Response -and [int]$ex.Response.StatusCode -eq 304) {
+      $ex.Response.Dispose()
+      return @{ Status = 304 }
+    }
+    if ($ex -is [System.Net.WebException] -and $ex.Response) { throw ("HTTP {0}" -f [int]$ex.Response.StatusCode) }
+    throw $ex.Message
+  }
+  try {
+    $ms = New-Object System.IO.MemoryStream
+    $res.GetResponseStream().CopyTo($ms)
+    return @{ Status = [int]$res.StatusCode; Etag = $res.Headers["ETag"]; Bytes = $ms.ToArray() }
+  } finally { $res.Dispose() }
+}
+
+$script:MarktOrdnerGemeldet = $false
+$script:MarktLetzterFehler = ""
+
+# Holt die Marktdaten und schreibt Data.lua, wenn sie neu sind oder die Datei nicht (mehr) von uns ist.
+# Gibt $true zurück, wenn es geklappt hat (auch „unverändert“ oder „Ordner fehlt“).
+function Update-Marktdaten($config, [ref]$sent) {
+  $dir = Get-MarktOrdner $config
+  if (-not (Test-Path $dir)) {
+    if (-not $script:MarktOrdnerGemeldet) {
+      Write-Protokoll "Marktdaten: Der Ordner Interface\AddOns\EldoUI_MarketData fehlt (er kommt mit conUI). Data.lua wird geschrieben, sobald er da ist."
+      $script:MarktOrdnerGemeldet = $true
+    }
+    return $true
+  }
+  $script:MarktOrdnerGemeldet = $false
+  $file = Join-Path $dir "Data.lua"
+  # Ist die Datei nicht von uns (Platzhalter nach einem conUI-Update, gelöscht), zählt der alte ETag nicht.
+  $etag = if (Test-MarktdateiVonUns $file) { $script:MarktEtag } else { $null }
+  try {
+    $r = Get-Marktdaten $config $etag
+  } catch {
+    $msg = "Marktdaten: Abruf fehlgeschlagen ({0}); Data.lua bleibt, neuer Versuch später." -f $_
+    if ($msg -ne $script:MarktLetzterFehler) { Write-Protokoll $msg; $script:MarktLetzterFehler = $msg }
+    return $false
+  }
+  $script:MarktLetzterFehler = ""
+  if ($r.Status -eq 304) { return $true }
+  $text = (New-Object System.Text.UTF8Encoding($false)).GetString($r.Bytes)
+  $why = Test-Marktdaten $text
+  if ($why) {
+    Write-Protokoll ("Marktdaten: Antwort verworfen ({0}); Data.lua bleibt, wie sie ist." -f $why)
+    return $false
+  }
+  try {
+    Write-DateiAtomar $file $r.Bytes
+  } catch {
+    Write-Protokoll ("Marktdaten: Kann Data.lua nicht schreiben: {0}" -f $_.Exception.Message)
+    return $false
+  }
+  $script:MarktEtag = $r.Etag
+  Save-Zustand $sent.Value
+  Write-Protokoll ("Marktdaten: Data.lua geschrieben ({0:N0} KB). In WoW mit /reload laden." -f ($r.Bytes.Length / 1KB))
+  return $true
+}
+
 # Wird das Skript nur geladen (. .\ah-uploader.ps1 in den Tests), läuft nichts weiter.
 if ($MyInvocation.InvocationName -eq '.') { return }
 
@@ -192,6 +327,7 @@ if ($Einmal) {
   foreach ($file in Get-Dateien $config) {
     if (-not (Invoke-Datei $config $file.FullName ([ref]$sent))) { $all = $false }
   }
+  if ((Test-MarktdatenAn $config) -and -not (Update-Marktdaten $config ([ref]$sent))) { $all = $false }
   if ($all) { exit 0 } else { exit 1 }
 }
 
@@ -205,7 +341,29 @@ if (-not $mutex.WaitOne(0)) {
 Write-Protokoll ("Uploader gestartet; schaut alle {0} s nach {1}." -f $Takt, (Join-Path $config.wow "WTF\Account\*\SavedVariables\EldoUI.lua"))
 # Pro Datei: Stand (Zeit und Größe), seit wann er gleich ist, und ob er erledigt ist.
 $files = @{}
+$nextMarkt = Get-Date
+$nextMarktBlick = Get-Date
+$marktSperre = Get-Date
 while ($true) {
+  # Marktdaten: alle $MarktTakt Minuten (mit ETag), und jede Minute ein Blick, ob conUI die Datei ersetzt hat.
+  # Nach einem Fehler 5 Minuten Pause, auch für den Blick (kein Protokoll-Spam).
+  if (Test-MarktdatenAn $config) {
+    $jetzt = Get-Date
+    $fremd = $false
+    if ($jetzt -ge $nextMarktBlick -and $jetzt -ge $marktSperre) {
+      $nextMarktBlick = $jetzt.AddMinutes(1)
+      $dir = Get-MarktOrdner $config
+      $fremd = (Test-Path $dir) -and -not (Test-MarktdateiVonUns (Join-Path $dir "Data.lua"))
+    }
+    if ($jetzt -ge $nextMarkt -or $fremd) {
+      if (Update-Marktdaten $config ([ref]$sent)) {
+        $nextMarkt = $jetzt.AddMinutes($MarktTakt)
+      } else {
+        $nextMarkt = $jetzt.AddMinutes(5)
+        $marktSperre = $nextMarkt
+      }
+    }
+  }
   foreach ($file in Get-Dateien $config) {
     $file.Refresh()
     $mark = "{0}|{1}" -f $file.LastWriteTimeUtc.Ticks, $file.Length

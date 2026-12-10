@@ -1,5 +1,6 @@
 {
-  "url": "https://wow-auktionen.DEIN-NAME.workers.dev",
-  "token": "von einrichten.ps1 erzeugt, mindestens 20 Zeichen",
-  "wow": "D:\\games\\world of warcraft\\_forever_"
+  "url": "https://auktionen.DEINE-DOMAIN",
+  "token": "von einrichten.ps1 erzeugt (oder dein Lese-Token), mindestens 20 Zeichen",
+  "wow": "D:\\games\\world of warcraft\\_forever_",
+  "marktdaten": true
 }

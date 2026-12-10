@@ -85,13 +85,15 @@ Die Seite fragt einmal nach dem Token und merkt sich die Anmeldung ein Jahr (Coo
 - **D1 Free:** 100.000 geschriebene Zeilen am Tag. Der erste Scan eines Hauses am Tag schreibt eine Zeile pro Gegenstand (Horde etwa 7.000, Neutral etwa 5.000); weitere Scans desselben Tages schreiben nur Zeilen, die sich geändert haben. Das reicht für viele Scans am Tag. Die Datenbank darf im Free-Plan 500 MB groß werden; das reicht für etwa zwei bis drei Jahre Tageszeilen. Danach alte Tage löschen, z. B. in der D1-Konsole: `DELETE FROM daily WHERE day < (strftime('%s','now','-2 years') / 86400);`
 - **Worker Free:** 10 ms Rechenzeit pro Anfrage. Die Datenbank rechnet die Zeilen eines Scans selbst aus dem JSON (`json_each`), der Worker prüft ihn nur.
 
-## Was der Uploader schickt
+## Was der Uploader schickt und holt
 
-Nur den JSON-Text aus `EldoUIAuctionExport`: das Haus (z. B. `Region-PvE - Neutral`), die Zeit des Scans und pro Gegenstand ID, Name, Qualität, niedrigsten Stückpreis, Stück und Angebote. Keinen Konto- oder Ordnernamen, keinen Charakternamen. Das Token geht nur im `Authorization`-Header an deine eigene Worker-Adresse.
+Er schickt nur den JSON-Text aus `EldoUIAuctionExport`: das Haus (z. B. `Region-PvE - Neutral`), die Zeit des Scans und pro Gegenstand ID, Name, Qualität, niedrigsten Stückpreis, Stück und Angebote. Keinen Konto- oder Ordnernamen, keinen Charakternamen. Das Token geht nur im `Authorization`-Header an deine eigene Adresse.
+
+Und er holt etwa alle 10 Minuten die **Marktdaten fürs Addon** (`GET /api/addon-data`, mit ETag): die fertige Datei `Data.lua` mit dem letzten Scan jedes Hauses und den Tagestiefstpreisen der letzten 14 Tage. Er prüft sie (Kopfzeile, Version, Mindestgröße, vollständig) und ersetzt `<WoW>\Interface\AddOns\EldoUI_MarketData\Data.lua` erst dann, über eine Datei daneben; eine kaputte Antwort ersetzt nie eine gute Datei. Hat ein conUI-Update die Datei durch seinen Platzhalter ersetzt, schreibt er sie innerhalb einer Minute neu. conUI liest sie beim Login bzw. nach `/reload`. Abschalten: `"marktdaten": false` in `uploader\config.json` (oder `einrichten.ps1 -Marktdaten aus`). Das genaue Format der Datei legt conUI fest (Vertrag im conUI-Repo); bis dahin ist es vorläufig.
 
 ## Freunde einladen (Lesezugang)
 
-Ein Freund kann die Seite ansehen, ohne den `AH_TOKEN` zu bekommen. Mit einem Lese-Token sieht er alles, kann aber nichts hochladen. Den Zugang beendest du für ihn allein, ohne dass sich sonst etwas ändert. Er braucht weder conUI noch den Uploader. Die Seite zeigt die Häuser, die du schickst, also nur deine PvE-Häuser.
+Ein Freund kann die Seite ansehen, ohne den `AH_TOKEN` zu bekommen. Mit einem Lese-Token sieht er alles, kann aber nichts hochladen. Den Zugang beendest du für ihn allein, ohne dass sich sonst etwas ändert. Er braucht weder conUI noch den Uploader; mit conUI und dem Uploader (eingerichtet mit seinem Lese-Token: `einrichten.ps1 -Url … -Token <lese-token>`) bekommt er auch die Marktdaten ins Addon. Die Seite zeigt die Häuser, die du schickst, also nur deine PvE-Häuser.
 
 1. **Token erzeugen**, z. B. in PowerShell (32 zufällige Zeichen, ohne Komma, Doppelpunkt und Leerzeichen):
    ```powershell
