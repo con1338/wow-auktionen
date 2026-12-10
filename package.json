@@ -1,0 +1,14 @@
+{
+  "name": "wow-auktionen",
+  "private": true,
+  "type": "module",
+  "description": "Private Auktionshaus-Seite aus den eigenen conUI-Vollscans (Cloudflare Worker + D1).",
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "node --test tests/",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "4.172.1"
+  }
+}

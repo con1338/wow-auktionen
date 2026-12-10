@@ -1,0 +1,243 @@
+// Tests für den Worker: die Prüfung eines Scans, der Berliner Tag, und ein Durchlauf gegen
+// „wrangler dev“ mit einer frischen lokalen D1-Datenbank (Upload, doppelte Scans, Tageszeilen,
+// Suche, Gegenstand, Scans, Anmeldung, Aufräumen). Auf Windows schickt danach der echte Uploader
+// (uploader/ah-uploader.ps1 -Einmal) einen Scan aus einer nachgebauten EldoUI.lua.
+//   npm test
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import worker, { checkSnapshot, berlinDay } from "../src/worker.js";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const TMP = join(ROOT, "tests", "tmp");
+const TOKEN = "test-token-0123456789-abcdefghij";
+const PORT = 8790 + Math.floor(Math.random() * 100);
+const BASE = `http://127.0.0.1:${PORT}`;
+
+const snap = (house, kind, at, items, listings = items.length) => ({ v: 1, house, kind, at, listings, items });
+const N = "Region-PvE - Neutral", H = "Region-PvE - Horde";
+// 1.10.2026, 0:00 Uhr in Berlin (MESZ: 30.9. 22:00 UTC), weit genug in der Vergangenheit, dass auch
+// D + 41 Tage kein Scan aus der Zukunft ist.
+const D = Date.UTC(2026, 8, 30, 22) / 1000;
+const DAY = berlinDay(D + 3600);
+
+test("checkSnapshot: conUI's format passes, broken ones name the problem", () => {
+  assert.equal(checkSnapshot(snap(N, "Neutral", D, [[2589, "Leinenstoff", 1, 40, 30, 3], [9999, null, null, 5, 0, 0]]), D), null);
+  assert.match(checkSnapshot({ ...snap(N, "Neutral", D, []), v: 2 }, D), /Version/);
+  assert.match(checkSnapshot(snap(N, "Gnome", D, []), D), /kind/);
+  assert.match(checkSnapshot(snap(N, "Neutral", D + 3 * 86400, []), D), /Zeit/);
+  assert.match(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 0, 1, 1]]), D), /Preis/);
+  assert.match(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 5, 1]]), D), /6 Felder/);
+  assert.match(checkSnapshot(snap(N, "Neutral", D, [[1.5, "x", 1, 5, 1, 1]]), D), /ID/);
+  assert.equal(checkSnapshot(snap(N, "Neutral", D, [[19019, "Donnerzorn", 5, 3000000000, 1, 1]]), D), null);
+});
+
+test("berlinDay: the calendar day in Berlin, also in summer time", () => {
+  assert.equal(berlinDay(D), berlinDay(D + 86399));
+  assert.equal(berlinDay(D - 1) + 1, berlinDay(D));
+  assert.equal(berlinDay(D), Date.UTC(2026, 9, 1) / 86400000);
+  const winter = Date.UTC(2026, 11, 9, 23) / 1000; // 10.12. 0:00 Uhr in Berlin (MEZ)
+  assert.equal(berlinDay(winter), Date.UTC(2026, 11, 10) / 86400000);
+  assert.equal(berlinDay(winter - 1), Date.UTC(2026, 11, 9) / 86400000);
+  const summer = Date.UTC(2026, 6, 14, 22) / 1000; // 15.07. 0:00 Uhr in Berlin (MESZ)
+  assert.equal(berlinDay(summer), Date.UTC(2026, 6, 15) / 86400000);
+  assert.equal(berlinDay(summer - 1), Date.UTC(2026, 6, 14) / 86400000);
+});
+
+test("uploader: reading SavedVariables (tests/uploader.test.ps1)", { skip: process.platform !== "win32" }, () => {
+  const res = spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(ROOT, "tests", "uploader.test.ps1")], { encoding: "utf8" });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /0 failed/);
+});
+
+test("without the AH_TOKEN secret the API stays closed", async () => {
+  const res = await worker.fetch(new Request("https://x.test/api/status"), { DB: null });
+  assert.equal(res.status, 503);
+  const short = await worker.fetch(new Request("https://x.test/api/status", { headers: { Authorization: "Bearer kurz" } }), { AH_TOKEN: "kurz", DB: null });
+  assert.equal(short.status, 503);
+});
+
+// ---------------------------------------------------------------------------
+// Gegen wrangler dev
+// ---------------------------------------------------------------------------
+let dev;
+before(async () => {
+  rmSync(join(TMP, "state"), { recursive: true, force: true });
+  mkdirSync(TMP, { recursive: true });
+  const bin = join(ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
+  dev = spawn(process.execPath, [bin, "dev", "--port", String(PORT), "--ip", "127.0.0.1", "--persist-to", join(TMP, "state"),
+    "--var", `AH_TOKEN:${TOKEN}`, "--log-level", "warn", "--show-interactive-dev-session=false"], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  dev.stdout.on("data", (d) => { out += d; });
+  dev.stderr.on("data", (d) => { out += d; });
+  const until = Date.now() + 60000;
+  while (Date.now() < until) {
+    try {
+      const res = await fetch(BASE + "/api/status");
+      if (res.status === 401) return;
+    } catch { /* noch nicht bereit */ }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  throw new Error("wrangler dev startet nicht:\n" + out);
+});
+
+after(() => {
+  if (!dev) return;
+  if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(dev.pid), "/T", "/F"], { stdio: "ignore" });
+  else dev.kill();
+});
+
+const auth = { Authorization: `Bearer ${TOKEN}` };
+async function call(path, { method = "GET", body, headers = auth } = {}) {
+  const res = await fetch(BASE + path, { method, headers: { ...headers, ...(body ? { "Content-Type": "application/json" } : {}) },
+    body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body) });
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch { /* kein JSON */ }
+  return { status: res.status, data, text, headers: res.headers };
+}
+const upload = (s) => call("/api/upload", { method: "POST", body: s });
+
+test("dev: closed without the token, wrong token, broken scans", async () => {
+  assert.equal((await call("/api/status", { headers: {} })).status, 401);
+  assert.equal((await call("/api/status", { headers: { Authorization: "Bearer falsch-falsch-falsch-falsch" } })).status, 401);
+  assert.equal((await call("/api/upload", { method: "POST", body: "{kaputt", headers: auth })).status, 400);
+  const v2 = await upload({ ...snap(N, "Neutral", D, []), v: 2 });
+  assert.equal(v2.status, 400);
+  assert.match(v2.data.error, /Version/);
+  // Die Seiten selbst sind offen (sie enthalten keine Daten).
+  const page = await fetch(BASE + "/");
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /Auktionshaus/);
+});
+
+test("dev: scans, days, search, item, both houses", async () => {
+  const t10 = D + 10 * 3600, t14 = D + 14 * 3600, t18 = D + 18 * 3600, t08 = D + 8 * 3600;
+  let r = await upload(snap(N, "Neutral", t10, [[2589, "Leinenstoff", 1, 40, 30, 3], [9999, null, null, 500, 1, 1]], 4));
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.data.items, 2);
+  assert.equal(r.data.written.days, 2);
+  assert.equal(r.data.day, DAY);
+  const neutral = r.data.house;
+
+  r = await upload(snap(N, "Neutral", t10, [[2589, "Leinenstoff", 1, 40, 30, 3]]));
+  assert.equal(r.data.duplicate, true, "the same scan twice is stored once");
+
+  // Später am Tag: günstiger, dann teurer. low bleibt das Tagestief, last folgt dem neuesten Scan.
+  r = await upload(snap(N, "Neutral", t14, [[2589, "Leinenstoff", 1, 35, 20, 2], [9999, "Seltsam", 3, 500, 1, 1]]));
+  assert.equal(r.data.written.days, 1, "an unchanged row is not written again");
+  assert.equal(r.data.written.items, 1, "only the new name is written");
+  await upload(snap(N, "Neutral", t18, [[2589, "Leinenstoff", 1, 45, 25, 4]]));
+  // Ein älterer Scan desselben Tages, später geschickt: senkt das Tief, ändert last nicht.
+  await upload(snap(N, "Neutral", t08, [[2589, "Leinenstoff", 1, 30, 99, 9]]));
+  r = await upload(snap(H, "Horde", t14, [[2589, "Leinenstoff", 1, 60, 5, 1], [19019, "Donnerzorn", 5, 3000000000, 1, 1]]));
+  const horde = r.data.house;
+  assert.notEqual(horde, neutral);
+  await upload(snap(N, "Neutral", t10 + 86400, [[2589, "Leinenstoff", 1, 50, 10, 2]]));
+
+  const item = await call("/api/item/2589");
+  assert.equal(item.status, 200, item.text);
+  assert.equal(item.data.item.name, "Leinenstoff");
+  const days = item.data.days.map(([house, day, low, last, units, offers, seen]) => ({ house, day, low, last, units, offers, seen }));
+  const nToday = days.find((d) => d.house === neutral && d.day === DAY);
+  assert.deepEqual([nToday.low, nToday.last, nToday.units, nToday.offers, nToday.seen], [30, 45, 25, 4, t18]);
+  assert.equal(days.find((d) => d.house === horde && d.day === DAY).low, 60);
+  assert.equal(days.find((d) => d.house === neutral && d.day === DAY + 1).last, 50);
+  assert.equal(days.length, 3);
+
+  const odd = await call("/api/item/9999");
+  assert.equal(odd.data.item.name, "Seltsam");
+  assert.equal(odd.data.item.quality, 3);
+  const big = await call("/api/item/19019");
+  assert.equal(big.data.days[0][2], 3000000000, "prices above 2^31 stay whole");
+  assert.equal((await call("/api/item/4242")).status, 404);
+
+  const found = await call("/api/search?q=leinen");
+  assert.deepEqual(found.data.items.map((i) => i.id), [2589]);
+  assert.deepEqual((await call("/api/search?q=19019")).data.items.map((i) => i.name), ["Donnerzorn"]);
+  assert.deepEqual((await call("/api/search?q=%25")).data.items, [], "% is a letter, not a wildcard");
+
+  const st = await call("/api/status");
+  assert.equal(st.data.houses.length, 2);
+  const n = st.data.houses.find((h) => h.id === neutral);
+  assert.equal(n.at, t10 + 86400);
+  assert.equal(n.kind, "Neutral");
+  assert.equal(st.data.scans.length, 6);
+
+  const latest = await call(`/api/scan?house=${neutral}`);
+  assert.equal(latest.data.at, t10 + 86400);
+  assert.equal(latest.headers.get("X-Scan-At"), String(t10 + 86400));
+  const older = await call(`/api/scan?house=${neutral}&before=${t14 + 60}`);
+  assert.equal(older.data.at, t14, "the newest scan at or before the time");
+  assert.equal((await call(`/api/scan?house=${neutral}&before=${D}`)).status, 404);
+});
+
+test("dev: login in the browser with the token, logout", async () => {
+  const wrong = await call("/api/login", { method: "POST", body: { token: "falsch" }, headers: {} });
+  assert.equal(wrong.status, 403);
+  const ok = await call("/api/login", { method: "POST", body: { token: TOKEN }, headers: {} });
+  assert.equal(ok.status, 200);
+  const cookie = ok.headers.get("set-cookie");
+  assert.match(cookie, /HttpOnly/);
+  assert.match(cookie, /SameSite=Strict/);
+  const session = cookie.split(";")[0];
+  assert.equal((await call("/api/status", { headers: { Cookie: session } })).status, 200);
+  assert.equal((await call("/api/status", { headers: { Cookie: session.replace(/.$/, "x") } })).status, 401);
+  const out = await call("/api/logout", { method: "POST", headers: {} });
+  assert.match(out.headers.get("set-cookie"), /Max-Age=0/);
+});
+
+test("dev: scans older than 21 days leave, the days stay", async () => {
+  const later = D + 30 * 86400;
+  const r = await upload(snap(N, "Neutral", later, [[2589, "Leinenstoff", 1, 70, 3, 1]]));
+  assert.ok(r.data.written.removedScans >= 4, JSON.stringify(r.data));
+  const st = await call("/api/status");
+  const neutralScans = st.data.scans.filter((s) => s.house === r.data.house);
+  assert.deepEqual(neutralScans.map((s) => s.at), [later]);
+  const item = await call("/api/item/2589");
+  assert.equal(item.data.days.filter((d) => d[0] === r.data.house).length, 3, "the daily rows stay");
+});
+
+test("dev: a full-size scan (7,000 items) in one upload", async () => {
+  const items = [];
+  for (let i = 0; i < 7000; i++) items.push([100000 + i, "Gegenstand mit einem längeren Namen " + i, i % 6, 1000 + i * 7, 1 + (i % 40), 1 + (i % 5)]);
+  const at = D + 40 * 86400;
+  const started = Date.now();
+  const r = await upload(snap(H, "Horde", at, items, 25000));
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.data.written.days, 7000);
+  assert.ok(Date.now() - started < 15000, "took " + (Date.now() - started) + " ms");
+  const again = await upload(snap(H, "Horde", at + 900, items, 25000));
+  assert.equal(again.data.written.days, 0, "a second scan without changes writes no day rows");
+  assert.equal(again.data.written.items, 0);
+});
+
+test("dev: the uploader sends a scan from an EldoUI.lua (Windows)", { skip: process.platform !== "win32" }, async () => {
+  const wow = join(TMP, "wow");
+  const saved = join(wow, "WTF", "Account", "TESTKONTO", "SavedVariables");
+  mkdirSync(saved, { recursive: true });
+  const at = D + 41 * 86400;
+  const json = JSON.stringify(snap(N, "Neutral", at, [[2589, "Leinenstoff", 1, 41, 12, 2], [3820, 'Würgetang "groß"', 1, 75, 1, 1]]));
+  const lua = (s) => '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n") + '"';
+  writeFileSync(join(saved, "EldoUI.lua"), ["EldoUIDB = {", "}", "EldoUIAuctionExport = {", `["${N}"] = ${lua(json)},`, "}", ""].join("\r\n"), "utf8");
+  const config = join(TMP, "config.json");
+  writeFileSync(config, JSON.stringify({ url: BASE, token: TOKEN, wow }));
+  const state = join(TMP, "state.json"), log = join(TMP, "uploader.log");
+  rmSync(state, { force: true });
+  const run = () => spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(ROOT, "uploader", "ah-uploader.ps1"),
+    "-Einmal", "-Konfig", config, "-Zustand", state, "-Protokoll", log], { encoding: "utf8" });
+  let res = run();
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /2 Gegenst/);
+  const item = await call("/api/item/3820");
+  assert.equal(item.data.item.name, 'Würgetang "groß"');
+  res = run();
+  assert.equal(res.status, 0);
+  assert.doesNotMatch(res.stdout, /geschickt/, "a sent scan is not sent again");
+  // Nichts Persönliches: das Protokoll und die Anfrage nennen den Kontoordner nicht.
+  assert.ok(existsSync(log));
+  assert.doesNotMatch(readFileSync(log, "utf8"), /TESTKONTO/);
+});

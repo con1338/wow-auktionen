@@ -1,0 +1,8 @@
+node_modules/
+.wrangler/
+.dev.vars
+# Auf deinem PC, nie im Repo: Token, Zustand und Protokoll des Uploaders.
+uploader/config.json
+uploader/state.json
+uploader/uploader.log
+tests/tmp/

@@ -1,0 +1,96 @@
+# WoW-Auktionen
+
+Eine private Auktionshaus-Seite aus den eigenen Vollscans von [conUI](https://github.com/con1338/conUI) (WoW: Forever): Preisverlauf jedes Gegenstands, das neutrale Haus und das Fraktionshaus nebeneinander, die größten Preisänderungen und die angebotene Menge.
+
+```
+WoW (conUI)                    dein PC                          Cloudflare
+Vollscan  ──/reload──▶  EldoUI.lua  ──Uploader──▶  Worker /api/upload  ──▶  D1
+                        (SavedVariables)   (PowerShell)        Seiten ◀── Browser
+```
+
+Ein Addon kann nichts senden und keine Datei schreiben. conUI legt deshalb jeden ganzen Vollscan als JSON-Text in seine gespeicherte Datei (`EldoUIAuctionExport`). WoW schreibt die Datei bei `/reload`, Ausloggen oder Beenden; der Uploader auf dem PC merkt das nach wenigen Sekunden und schickt jeden neuen Scan an den Worker. Ein Scan ist damit etwa 10 Sekunden nach dem `/reload` auf der Seite.
+
+## Was wo liegt
+
+| Pfad | Was |
+|---|---|
+| `src/worker.js` | Der Worker: Upload mit Token, Anmeldung, Daten-API, Tabellen in D1. |
+| `public/` | Die Seite (HTML, CSS, JS ohne Bibliotheken). Enthält keine Daten; die kommen nach der Anmeldung von `/api/`. |
+| `uploader/ah-uploader.ps1` | Der Uploader. Läuft mit dem Windows PowerShell, das in Windows steckt. |
+| `uploader/einrichten.ps1` | Legt `uploader/config.json` mit einem neuen Token an und richtet den Autostart ein. |
+| `tests/` | `npm test`: Worker gegen eine lokale D1 (wrangler dev), Uploader gegen eine nachgebaute EldoUI.lua. |
+| `wrangler.jsonc` | Cloudflare: Worker `wow-auktionen`, Seiten aus `public/`, D1-Datenbank `wow-auktionen`. |
+
+## Einrichten (einmal)
+
+### 1. conUI
+
+Einstellungen › **Auktionshaus** › **Vollscans für eine Webseite speichern** an (unter *Handwerk*, nach der Zeile zum Vollscan). Aus ist es Standard. Nach jedem ganzen Vollscan fragt conUI, ob es neu laden soll: **Interface neu laden** schreibt die Datei sofort, **Später** beim nächsten `/reload`, Ausloggen oder Beenden.
+
+### 2. Token und Uploader-Konfiguration
+
+In PowerShell im Ordner dieses Repos:
+
+```powershell
+.\uploader\einrichten.ps1 -Url https://wow-auktionen.<dein-subdomain>.workers.dev
+```
+
+Das legt `uploader\config.json` an (steht in `.gitignore`, kommt nie ins Repo) mit einem neuen, zufälligen Token, und legt den Token in die Zwischenablage. Der WoW-Ordner ist `D:\games\world of warcraft\_forever_`; ein anderer: `-Wow "<Pfad>"`.
+
+### 3. Cloudflare
+
+1. **Worker aus GitHub:** Cloudflare-Dashboard › *Workers & Pages* › *Create* › *Import a repository* › dieses Repo. Build-Befehl leer lassen, Deploy-Befehl `npx wrangler deploy` (Vorgabe). Ab dann baut Cloudflare bei jedem Push auf `main` neu, wie beim Planer.
+2. **D1:** Beim ersten Deploy legt wrangler die Datenbank `wow-auktionen` selbst an; die Tabellen legt der Worker beim ersten Aufruf an. Zeigt der Build-Log einen Berechtigungsfehler zu D1: *Storage & Databases* › *D1* › *Create database* › Name `wow-auktionen`, die *Database ID* in `wrangler.jsonc` als `"database_id"` eintragen und pushen.
+3. **Secret:** Worker `wow-auktionen` › *Settings* › *Variables and Secrets* › *Add* › Typ **Secret**, Name `AH_TOKEN`, Wert = der Token aus der Zwischenablage (steht auch in `uploader\config.json`). Ohne dieses Secret antwortet die API mit 503, die Daten bleiben zu.
+
+Mit Node.js geht 2. und 3. auch so: `npx wrangler d1 create wow-auktionen` und `npx wrangler secret put AH_TOKEN`.
+
+### 4. Uploader starten
+
+Einmal von Hand prüfen (schickt, was in der EldoUI.lua liegt, und endet):
+
+```powershell
+.\uploader\ah-uploader.ps1 -Einmal
+```
+
+Dann den Autostart einrichten: eine Aufgabe „WoW Auktionen Uploader“ in der Windows-Aufgabenplanung, die bei jeder Anmeldung unsichtbar startet (und gleich jetzt):
+
+```powershell
+.\uploader\einrichten.ps1 -Autostart
+```
+
+Was er tut, steht in `uploader\uploader.log`. Wieder entfernen: `.\uploader\einrichten.ps1 -Entfernen`.
+
+### 5. Im Browser
+
+Die Seite fragt einmal nach dem Token und merkt sich die Anmeldung ein Jahr (Cookie, nur für diese Seite). Wer den Token ändern will: `.\uploader\einrichten.ps1 -NeuerToken`, das neue Secret bei Cloudflare eintragen, neu anmelden.
+
+## Die Seiten
+
+- **Übersicht:** die Häuser mit ihrem letzten Scan, die letzten Scans.
+- **Suche** (oben): nach Namen oder Item-ID.
+- **Gegenstand:** Preis pro Stück und angebotene Stück beider Häuser als Verlauf (14 / 30 / 90 Tage / alles; Tiefstpreis des Tages oder letzter Scan des Tages), der aktuelle Stand je Haus mit Mittel über 14 Tage, eine Tabelle pro Tag mit dem Unterschied zwischen den Häusern.
+- **Beide Häuser:** der letzte Scan jedes Hauses nebeneinander, sortierbar, mit Filter nach Name, Preis und Stück.
+- **Änderungen:** was seit dem vorigen Scan, 1, 7 oder 14 Tagen gefallen oder gestiegen ist, was neu im Angebot ist und was verschwunden ist.
+
+## Daten und Grenzen
+
+- **Tabellen:** `scans` hält jeden Scan als Text, wie conUI ihn schrieb, 21 Tage lang (für *Beide Häuser* und *Änderungen*). `daily` hält eine Zeile pro Gegenstand, Haus und Tag (Kalendertag in Berlin): den Tiefstpreis aller Scans des Tages und Preis, Stück und Angebote des neuesten. Sie bleibt für immer. `items` hält Namen und Qualität.
+- **D1 Free:** 100.000 geschriebene Zeilen am Tag. Der erste Scan eines Hauses am Tag schreibt eine Zeile pro Gegenstand (Horde etwa 7.000, Neutral etwa 5.000); weitere Scans desselben Tages schreiben nur Zeilen, die sich geändert haben. Das reicht für viele Scans am Tag. Die Datenbank darf im Free-Plan 500 MB groß werden; das reicht für etwa zwei bis drei Jahre Tageszeilen. Danach alte Tage löschen, z. B. in der D1-Konsole: `DELETE FROM daily WHERE day < (strftime('%s','now','-2 years') / 86400);`
+- **Worker Free:** 10 ms Rechenzeit pro Anfrage. Die Datenbank rechnet die Zeilen eines Scans selbst aus dem JSON (`json_each`), der Worker prüft ihn nur.
+
+## Was der Uploader schickt
+
+Nur den JSON-Text aus `EldoUIAuctionExport`: das Haus (z. B. `Region-PvE - Neutral`), die Zeit des Scans und pro Gegenstand ID, Name, Qualität, niedrigsten Stückpreis, Stück und Angebote. Keinen Konto- oder Ordnernamen, keinen Charakternamen. Das Token geht nur im `Authorization`-Header an deine eigene Worker-Adresse.
+
+## Optional: Cloudflare Access
+
+Statt (oder zusätzlich zu) der Anmeldung mit dem Token kann Cloudflare Access die Seite nur für deine E-Mail öffnen (Worker › *Settings* › *Domains & Routes* › workers.dev › *Cloudflare Access*). Der Uploader kommt dann nicht mehr durch, außer der Pfad `/api/upload` bekommt in der Access-Anwendung eine *Bypass*-Regel; den Token prüft der Worker dort weiterhin.
+
+## Entwickeln
+
+```powershell
+npm install
+npm test          # Worker + lokale D1 + Uploader
+npm run dev       # http://127.0.0.1:8787, Token aus .dev.vars (AH_TOKEN=...)
+```

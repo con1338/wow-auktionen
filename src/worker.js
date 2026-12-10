@@ -1,0 +1,271 @@
+// Worker der Auktionshaus-Seite.
+//   POST /api/upload   ein Vollscan von conUI (Authorization: Bearer <AH_TOKEN>), vom Uploader auf dem PC
+//   POST /api/login    Anmeldung im Browser mit demselben Token, setzt ein Cookie (ein Jahr)
+//   POST /api/logout
+//   GET  /api/status   die Häuser mit ihrem letzten Scan und die Scans der letzten Wochen
+//   GET  /api/search?q=Leinen
+//   GET  /api/item/2589
+//   GET  /api/scan?house=1[&before=<Unix-Zeit>]   der ganze Scan als JSON, wie conUI ihn schrieb
+// Die Seiten selbst (public/) liefert Cloudflare ohne diesen Worker aus; sie enthalten keine Daten.
+//
+// D1 (Free: 100.000 geschriebene Zeilen am Tag): pro Scan eine Zeile in scans (der Text, 21 Tage lang)
+// und pro Gegenstand, Haus und Tag eine Zeile in daily, die spätere Scans desselben Tages nur ändern,
+// wenn sich etwas geändert hat. Ein Vollscan mit 7.000 Gegenständen schreibt also höchstens ~7.000 Zeilen.
+
+export const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS houses (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT, quality INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS scans (id INTEGER PRIMARY KEY, house INTEGER NOT NULL, at INTEGER NOT NULL,
+     listings INTEGER NOT NULL, items INTEGER NOT NULL, data TEXT NOT NULL, UNIQUE (house, at))`,
+  `CREATE TABLE IF NOT EXISTS daily (item INTEGER NOT NULL, house INTEGER NOT NULL, day INTEGER NOT NULL,
+     low INTEGER NOT NULL, last INTEGER NOT NULL, units INTEGER NOT NULL, offers INTEGER NOT NULL, seen INTEGER NOT NULL,
+     PRIMARY KEY (item, house, day)) WITHOUT ROWID`,
+];
+
+const KEEP_SCAN_DAYS = 21;
+// Das neutrale Haus zuerst, dann die Fraktionshäuser: so stehen sie überall in derselben Reihenfolge.
+const HOUSE_ORDER = "ORDER BY h.kind <> 'Neutral', h.key";
+const COOKIE = "ah_sitzung";
+const KINDS = new Set(["Alliance", "Horde", "Neutral"]);
+
+let schemaReady = null;
+function ensureSchema(db) {
+  if (!schemaReady) {
+    schemaReady = db.batch(SCHEMA.map((sql) => db.prepare(sql))).catch((err) => {
+      schemaReady = null;
+      throw err;
+    });
+  }
+  return schemaReady;
+}
+
+// Der Kalendertag in Berlin als Tage seit 1970: ein Scan um 0:30 Uhr gehört zum neuen Tag.
+const BERLIN = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit" });
+export function berlinDay(at) {
+  return Math.floor(Date.parse(BERLIN.format(new Date(at * 1000)) + "T00:00:00Z") / 86400000);
+}
+
+// Prüft einen Scan, wie conUI ihn schreibt (Format v1, siehe README). Gibt eine Fehlermeldung oder null zurück.
+export function checkSnapshot(snap, now = Math.floor(Date.now() / 1000)) {
+  if (!snap || typeof snap !== "object" || Array.isArray(snap)) return "kein JSON-Objekt";
+  if (snap.v !== 1) return "unbekannte Version " + JSON.stringify(snap.v);
+  if (typeof snap.house !== "string" || snap.house.length < 3 || snap.house.length > 100) return "house fehlt";
+  if (!KINDS.has(snap.kind)) return "kind muss Alliance, Horde oder Neutral sein";
+  if (!Number.isInteger(snap.at) || snap.at < 1577836800 || snap.at > now + 86400) return "at ist keine plausible Zeit";
+  if (!Number.isInteger(snap.listings) || snap.listings < 0) return "listings fehlt";
+  if (!Array.isArray(snap.items) || snap.items.length > 200000) return "items fehlt";
+  const whole = (n, min) => Number.isSafeInteger(n) && n >= min;
+  for (let i = 0; i < snap.items.length; i++) {
+    const row = snap.items[i];
+    if (!Array.isArray(row) || row.length !== 6) return `items[${i}] hat nicht 6 Felder`;
+    const [id, name, quality, low, units, offers] = row;
+    if (!whole(id, 1)) return `items[${i}]: ID`;
+    if (name !== null && (typeof name !== "string" || name.length > 200)) return `items[${i}]: Name`;
+    if (quality !== null && !(Number.isInteger(quality) && quality >= 0 && quality <= 9)) return `items[${i}]: Qualität`;
+    if (!whole(low, 1) || !whole(units, 0) || !whole(offers, 0)) return `items[${i}]: Preis, Stück oder Angebote`;
+  }
+  return null;
+}
+
+const enc = new TextEncoder();
+
+function b64url(buffer) {
+  let text = "";
+  for (const byte of new Uint8Array(buffer)) text += String.fromCharCode(byte);
+  return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function hmac(secret, text) {
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return b64url(await crypto.subtle.sign("HMAC", key, enc.encode(text)));
+}
+
+// Vergleich in fester Zeit: über die HMACs beider Texte, dann sind beide gleich lang.
+async function same(given, expected) {
+  if (typeof given !== "string" || typeof expected !== "string") return false;
+  const salt = "vergleich";
+  const [a, b] = await Promise.all([hmac(salt, given), hmac(salt, expected)]);
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0 && a.length === b.length;
+}
+
+function tokenOf(env) {
+  const token = env.AH_TOKEN;
+  return typeof token === "string" && token.length >= 20 ? token : null;
+}
+
+const sessionValue = (token) => hmac(token, "ah-sitzung-v1");
+
+function cookieOf(request, name) {
+  const header = request.headers.get("Cookie") || "";
+  for (const part of header.split(";")) {
+    const [key, ...rest] = part.trim().split("=");
+    if (key === name) return rest.join("=");
+  }
+  return null;
+}
+
+async function authorized(request, env) {
+  const token = tokenOf(env);
+  if (!token) return false;
+  const auth = request.headers.get("Authorization") || "";
+  if (auth.startsWith("Bearer ")) return same(auth.slice(7).trim(), token);
+  const cookie = cookieOf(request, COOKIE);
+  return cookie ? same(cookie, await sessionValue(token)) : false;
+}
+
+function json(data, status = 200, headers = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...headers },
+  });
+}
+const fail = (status, message) => json({ error: message }, status);
+
+async function upload(request, env) {
+  const text = await request.text();
+  if (text.length > 5_000_000) return fail(413, "Scan zu groß");
+  let snap;
+  try {
+    snap = JSON.parse(text);
+  } catch {
+    return fail(400, "kein gültiges JSON");
+  }
+  const problem = checkSnapshot(snap);
+  if (problem) return fail(400, "Scan abgelehnt: " + problem);
+  const db = env.DB;
+  const first = await db.batch([
+    db.prepare("INSERT INTO houses (key, kind) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING").bind(snap.house, snap.kind),
+    db.prepare(`INSERT INTO scans (house, at, listings, items, data)
+      SELECT id, ?2, ?3, ?4, ?5 FROM houses WHERE key = ?1
+      ON CONFLICT (house, at) DO NOTHING`).bind(snap.house, snap.at, snap.listings, snap.items.length, text),
+    db.prepare("SELECT id FROM houses WHERE key = ?1").bind(snap.house),
+  ]);
+  const house = first[2].results[0].id;
+  if (!first[1].meta.changes) return json({ ok: true, duplicate: true, house, at: snap.at, items: snap.items.length });
+  const day = berlinDay(snap.at);
+  const second = await db.batch([
+    // Namen und Qualität: nur neue Gegenstände und geänderte Namen werden geschrieben.
+    db.prepare(`INSERT INTO items (id, name, quality)
+      SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')
+      FROM json_each(?1, '$.items') WHERE true
+      ON CONFLICT (id) DO UPDATE SET name = coalesce(excluded.name, items.name), quality = coalesce(excluded.quality, items.quality)
+      WHERE (excluded.name IS NOT NULL AND items.name IS NOT excluded.name)
+         OR (excluded.quality IS NOT NULL AND items.quality IS NOT excluded.quality)`).bind(text),
+    // Ein Tag pro Gegenstand und Haus: low ist der niedrigste Preis aller Scans des Tages, last, units und
+    // offers sind die des neuesten Scans. Eine Zeile ohne Änderung wird nicht geschrieben.
+    db.prepare(`INSERT INTO daily (item, house, day, low, last, units, offers, seen)
+      SELECT json_extract(value, '$[0]'), ?2, ?3, json_extract(value, '$[3]'), json_extract(value, '$[3]'),
+             json_extract(value, '$[4]'), json_extract(value, '$[5]'), ?4
+      FROM json_each(?1, '$.items') WHERE true
+      ON CONFLICT (item, house, day) DO UPDATE SET
+        low = min(daily.low, excluded.low),
+        last = iif(excluded.seen >= daily.seen, excluded.last, daily.last),
+        units = iif(excluded.seen >= daily.seen, excluded.units, daily.units),
+        offers = iif(excluded.seen >= daily.seen, excluded.offers, daily.offers),
+        seen = max(daily.seen, excluded.seen)
+      WHERE excluded.low < daily.low
+         OR (excluded.seen > daily.seen AND (excluded.last IS NOT daily.last OR excluded.units IS NOT daily.units
+             OR excluded.offers IS NOT daily.offers))`).bind(text, house, day, snap.at),
+    db.prepare("DELETE FROM scans WHERE house = ?1 AND at < (SELECT max(at) FROM scans WHERE house = ?1) - ?2")
+      .bind(house, KEEP_SCAN_DAYS * 86400),
+  ]);
+  return json({
+    ok: true, house, at: snap.at, day, items: snap.items.length,
+    written: { items: second[0].meta.changes, days: second[1].meta.changes, removedScans: second[2].meta.changes },
+  });
+}
+
+async function status(env) {
+  const db = env.DB;
+  const [houses, scans] = await db.batch([
+    db.prepare(`SELECT h.id, h.key, h.kind, s.at, s.listings, s.items FROM houses h
+      LEFT JOIN scans s ON s.id = (SELECT id FROM scans WHERE house = h.id ORDER BY at DESC LIMIT 1) ${HOUSE_ORDER}`),
+    db.prepare("SELECT house, at, listings, items FROM scans ORDER BY at DESC LIMIT 200"),
+  ]);
+  return json({ houses: houses.results, scans: scans.results, now: Math.floor(Date.now() / 1000) });
+}
+
+async function search(env, url) {
+  const q = (url.searchParams.get("q") || "").trim().slice(0, 60);
+  if (!q) return json({ items: [] });
+  const db = env.DB;
+  if (/^\d+$/.test(q)) {
+    const { results } = await db.prepare("SELECT id, name, quality FROM items WHERE id = ?1").bind(Number(q)).all();
+    return json({ items: results });
+  }
+  const like = "%" + q.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
+  const { results } = await db.prepare(`SELECT id, name, quality FROM items WHERE name LIKE ?1 ESCAPE '\\'
+    ORDER BY (name LIKE ?2 ESCAPE '\\') DESC, length(name), name LIMIT 50`).bind(like, like.slice(1)).all();
+  return json({ items: results });
+}
+
+async function item(env, id) {
+  const db = env.DB;
+  const [items, houses, days] = await db.batch([
+    db.prepare("SELECT id, name, quality FROM items WHERE id = ?1").bind(id),
+    db.prepare(`SELECT h.id, h.key, h.kind, max(s.at) AS at FROM houses h LEFT JOIN scans s ON s.house = h.id GROUP BY h.id ${HOUSE_ORDER}`),
+    db.prepare("SELECT house, day, low, last, units, offers, seen FROM daily WHERE item = ?1 ORDER BY day, house").bind(id),
+  ]);
+  if (!items.results.length) return fail(404, "Diesen Gegenstand hat noch kein Scan gesehen.");
+  return json({ item: items.results[0], houses: houses.results, days: days.results.map((d) => [d.house, d.day, d.low, d.last, d.units, d.offers, d.seen]) });
+}
+
+async function scan(env, url) {
+  const house = Number(url.searchParams.get("house"));
+  const before = Number(url.searchParams.get("before") || 0);
+  if (!Number.isInteger(house) || house < 1) return fail(400, "house fehlt");
+  const db = env.DB;
+  const row = before > 0
+    ? await db.prepare("SELECT at, data FROM scans WHERE house = ?1 AND at <= ?2 ORDER BY at DESC LIMIT 1").bind(house, before).first()
+    : await db.prepare("SELECT at, data FROM scans WHERE house = ?1 ORDER BY at DESC LIMIT 1").bind(house).first();
+  if (!row) return fail(404, "Kein Scan für dieses Haus in diesem Zeitraum.");
+  return new Response(row.data, {
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "private, max-age=300", "X-Scan-At": String(row.at) },
+  });
+}
+
+async function login(request, env) {
+  const token = tokenOf(env);
+  if (!token) return fail(503, "Auf dem Worker fehlt das Secret AH_TOKEN (mindestens 20 Zeichen).");
+  let given = "";
+  try {
+    given = String((await request.json()).token || "").trim();
+  } catch {
+    return fail(400, "Token fehlt");
+  }
+  if (!(await same(given, token))) return fail(403, "Falscher Token.");
+  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+  return json({ ok: true }, 200, {
+    "Set-Cookie": `${COOKIE}=${await sessionValue(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000${secure}`,
+  });
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    if (!path.startsWith("/api/")) return env.ASSETS ? env.ASSETS.fetch(request) : new Response("Nicht gefunden", { status: 404 });
+    try {
+      if (path === "/api/login" && request.method === "POST") return await login(request, env);
+      if (path === "/api/logout" && request.method === "POST") {
+        return json({ ok: true }, 200, { "Set-Cookie": `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
+      }
+      if (!tokenOf(env)) return fail(503, "Auf dem Worker fehlt das Secret AH_TOKEN (mindestens 20 Zeichen).");
+      if (!(await authorized(request, env))) return fail(401, "Bitte anmelden.");
+      await ensureSchema(env.DB);
+      if (path === "/api/upload" && request.method === "POST") return await upload(request, env);
+      if (request.method !== "GET") return fail(405, "Nur GET");
+      if (path === "/api/status") return await status(env);
+      if (path === "/api/search") return await search(env, url);
+      if (path === "/api/scan") return await scan(env, url);
+      const match = path.match(/^\/api\/item\/(\d{1,9})$/);
+      if (match) return await item(env, Number(match[1]));
+      return fail(404, "Unbekannter Pfad");
+    } catch (err) {
+      console.error(err);
+      return fail(500, "Fehler im Worker: " + (err && err.message ? err.message : String(err)));
+    }
+  },
+};
