@@ -1,8 +1,14 @@
 // Die Daten fürs Addon: EldoUI_MarketData/Data.lua nach dem Vertrag von conUI (Format 1, byte-genau nach
 // „Byte-exact rules“ in docs/wiki/auction-market-data.md im conUI-Repo, Commit f53674b; Beispiel dort
 // tools/marketdata/fixtures/example.lua = tests/fixtures/marketdata-example.lua). Der Server rendert die fertige Datei; der Uploader auf dem PC
-// lädt sie nur herunter, prüft Kopf- und Endzeile und schreibt sie. Benutzt von src/worker.js (GET /api/addon-data),
-// läuft also bei Cloudflare und auf dem eigenen Server.
+// lädt sie herunter, prüft sie Zeile für Zeile streng gegen diesen Aufbau (sie ist Lua-Code, den das Spiel ausführt)
+// und schreibt sie nur dann. Benutzt von src/worker.js (GET /api/addon-data); dort nur an, wo ADDON_DATA=1 gesetzt
+// ist (der eigene Server setzt es selbst, bei Cloudflare ist es aus, siehe unten „Kosten“).
+//
+// Hausschlüssel: Nur Schlüssel nach ADDON_KEY kommen in die Datei („Region-PvE - Horde“: Buchstaben, Ziffern,
+// Leerzeichen, . _ ' -, dann „ - Fraktion“). Der Uploader nimmt nur solche an, damit in einem Schlüssel nie Lua-Code
+// stehen kann. Ein Haus mit anderem Schlüssel lässt der Server weg, statt ihn zu escapen: Mit einem escapten
+// Schlüssel lehnte der Uploader die ganze Datei ab, und alle Häuser fehlten.
 //
 // Je Haus eine Zeile pro Gegenstand: id,preis,stück,angebote,d0,…,d13. preis/stück/angebote aus dem letzten Scan
 // (leer, wenn der Gegenstand dort fehlt), dK der Tagestiefstwert des UTC-Tags (day − K), day = floor(at / 86400).
@@ -13,13 +19,19 @@
 // (das Kleinere von beiden). Kein dK zeigt auf einen Tag nach day.
 //
 // Kosten: Ein Aufbau liest die letzten Scans (je Haus eine Zeile, ~200 KB Text) und die Zeilen von daily der letzten
-// 15 Tage (ohne Index auf day: einmal die ganze Tabelle). Danach gilt ein Cache im Speicher, bis ein neuer Scan da
-// ist; ein Abruf mit passendem ETag kostet eine kleine Abfrage. Bei D1 zählen die gelesenen Zeilen (Free: 5 Mio. am
-// Tag); die Rechenzeit des Aufbaus liegt über den 10 ms des Free-Plans.
+// 15 Tage, zusammengefasst je Gegenstand und Haus (ohne Index auf day: einmal die ganze Tabelle). Danach gilt ein Cache
+// im Speicher, bis ein neuer Scan da ist; ein Abruf mit passendem ETag kostet eine kleine Abfrage.
+// Gemessen (3 Häuser × 6.500 Gegenstände, node:sqlite): 14 Tage daily (273.000 Zeilen) 0,2 s und 31 MB Heap, 183 Tage
+// (3,6 Mio. Zeilen) 0,3 s und 31 MB. Ein Index auf daily(day) macht es langsamer (GROUP BY muss dann sortieren), ein
+// abdeckender kaum schneller bei +60 % Dateigröße; darum keiner. Bei D1 zählten aber alle 3,6 Mio. Zeilen als
+// Lesezeilen (Free: 5 Mio. am Tag), und die Rechenzeit liegt weit über den 10 ms des Free-Plans: Darum ist der
+// Endpunkt bei Cloudflare aus (ADDON_DATA, src/worker.js).
 
 export const ADDON_VERSION = 1;
 export const ADDON_DAYS = 14;
 export const PET_CAGE = 82800;
+// Erlaubte Hausschlüssel (dasselbe Muster prüft der Uploader).
+export const ADDON_KEY = /^[A-Za-z0-9 ._'-]+ - (Alliance|Horde|Neutral)$/;
 const DAY_S = 86400;
 
 // Der Datenstand: der neueste Scan. Ein neuer Scan (und nur er) ändert die Datei; Namen stehen nicht darin.
@@ -40,24 +52,32 @@ const whole = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : null);
 
 // Die Daten als Objekt:
 //   { made, days, houses: [{ key, at, day, items: [{ id, price, units, offers, lows: [d0 … d13] }] }] }
-// Häuser ohne Scan fehlen (conUI verlangt at und day). price/units/offers null, wenn der Gegenstand im letzten
-// Scan fehlt; lows[k] null für einen Tag ohne Wert.
+// Häuser ohne Scan fehlen (conUI verlangt at und day), ebenso Häuser, deren Schlüssel nicht zu ADDON_KEY passt.
+// price/units/offers null, wenn der Gegenstand im letzten Scan fehlt; lows[k] null für einen Tag ohne Wert.
 export async function buildAddonData(db, { days = ADDON_DAYS, now = Math.floor(Date.now() / 1000) } = {}) {
-  const { results: houses } = await db.prepare(`SELECT h.id, h.key, s.at, s.data FROM houses h
+  const { results: all } = await db.prepare(`SELECT h.id, h.key, s.at, s.data FROM houses h
     JOIN scans s ON s.id = (SELECT id FROM scans WHERE house = h.id ORDER BY at DESC LIMIT 1)
     ORDER BY h.key`).all();
+  const houses = all.filter((h) => ADDON_KEY.test(h.key));
   if (!houses.length) return { made: now, days, houses: [] };
   const dayOf = (at) => Math.floor(at / DAY_S);
   const lo = Math.min(...houses.map((h) => dayOf(h.at))) - days + 1;
   const hi = Math.max(...houses.map((h) => dayOf(h.at))) + 1;
-  const { results: dailyRows } = await db.prepare("SELECT house, item, day, low FROM daily WHERE day >= ?1 AND day <= ?2").bind(lo, hi).all();
+  // Je Gegenstand und Haus eine Zeile mit „tag:tief,tag:tief,…“ statt einer Zeile je Tag: ein Vierzehntel der
+  // Zeilenobjekte (die kosten die meiste Zeit und den meisten Speicher). GROUP BY item, house folgt dem
+  // Primärschlüssel, braucht also keine Sortierung; die Reihenfolge in der Liste ist egal.
+  const { results: dailyRows } = await db.prepare(`SELECT item, house, group_concat(day || ':' || low) AS v FROM daily
+    WHERE day >= ?1 AND day <= ?2 GROUP BY item, house`).bind(lo, hi).all();
   const dailyByHouse = new Map();
   for (const r of dailyRows) {
     let m = dailyByHouse.get(r.house);
     if (!m) dailyByHouse.set(r.house, (m = new Map()));
-    let byDay = m.get(r.item);
-    if (!byDay) m.set(r.item, (byDay = new Map()));
-    byDay.set(r.day, r.low);
+    const byDay = new Map();
+    for (const pair of String(r.v).split(",")) {
+      const i = pair.indexOf(":");
+      byDay.set(Number(pair.slice(0, i)), Number(pair.slice(i + 1)));
+    }
+    m.set(r.item, byDay);
   }
   const out = [];
   for (const h of houses) {
@@ -109,7 +129,7 @@ export function itemLine(it) {
   return f.join(",");
 }
 
-// Ein Lua-String in doppelten Anführungszeichen (für die Hausschlüssel), nur ASCII: \ und " mit Backslash,
+// Ein Lua-String in doppelten Anführungszeichen (für die Hausschlüssel; nach ADDON_KEY bleiben sie unverändert), nur ASCII: \ und " mit Backslash,
 // Steuerzeichen und jedes Byte über 127 (UTF-8) als \ddd.
 export function luaString(text) {
   let out = '"';
@@ -125,6 +145,7 @@ export function luaString(text) {
 // Die ganze Data.lua. Erste Zeile „-- EldoUI_MarketData 1 <etag>“, letzte „-- end“.
 export function renderAddonLua(data, etag) {
   if (!/^[A-Za-z0-9._-]+$/.test(etag)) throw new Error("Data.lua: Tag nur aus A-Z a-z 0-9 . _ -");
+  for (const h of data.houses) if (!ADDON_KEY.test(h.key)) throw new Error("Data.lua: Hausschlüssel passt nicht: " + JSON.stringify(h.key));
   const out = [`-- EldoUI_MarketData ${ADDON_VERSION} ${etag}`,
     "EldoUI_MarketData = {",
     `\tversion = ${ADDON_VERSION},`,

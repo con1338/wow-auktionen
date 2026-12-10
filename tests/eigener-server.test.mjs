@@ -53,6 +53,22 @@ test("settings: defaults for the container, overridable by environment", () => {
   assert.equal(settings({ TRUST_PROXY: "true" }).trustProxy, false, "only exactly 1");
 });
 
+test("addon data: on by default on the own server, ADDON_DATA=0 turns it off", async () => {
+  assert.equal(settings({}).workerEnv.ADDON_DATA, "1");
+  assert.equal(settings({ ADDON_DATA: "0" }).workerEnv.ADDON_DATA, "0");
+  const path = join(DIR, "addon-index.db");
+  for (const [workerEnv, status] of [[{ AH_TOKEN: TOKEN }, 200], [{ AH_TOKEN: TOKEN, ADDON_DATA: "0" }, 501]]) {
+    const s = buildServer({ db: path, workerEnv });
+    await new Promise((ok) => s.listen(0, "127.0.0.1", ok));
+    try {
+      const res = await fetch(`http://127.0.0.1:${s.address().port}/api/addon-data`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+      assert.equal(res.status, status);
+    } finally {
+      await new Promise((ok) => s.close(ok));
+    }
+  }
+});
+
 // ---------------------------------------------------------------------------
 // HTTP
 // ---------------------------------------------------------------------------

@@ -10,6 +10,7 @@
 //   KEEP_SCAN_DAYS, KEEP_DAILY_DAYS  Standard 30 und 183
 //   TRUST_PROXY=1                  X-Forwarded-Proto: https gilt (Secure-Cookie); nur hinter einem Proxy setzen
 //   MAX_BODY_MB                    größte Anfrage, Standard 8 (der Worker selbst nimmt Scans bis 5 MB)
+//   ADDON_DATA                     Standard 1: GET /api/addon-data (Data.lua fürs Addon) an; 0 schaltet es aus
 
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
@@ -68,6 +69,7 @@ export function settings(env = process.env) {
       LESE_TOKENS: env.LESE_TOKENS,
       KEEP_SCAN_DAYS: env.KEEP_SCAN_DAYS || "30",
       KEEP_DAILY_DAYS: env.KEEP_DAILY_DAYS || "183",
+      ADDON_DATA: env.ADDON_DATA === "0" ? "0" : "1",
     },
   };
 }
@@ -75,7 +77,7 @@ export function settings(env = process.env) {
 // Baut den Server. db ist eine D1-Nachbildung (oder ihr Pfad); publicDir der Ordner der Seiten.
 export function buildServer({ db, publicDir = join(ROOT, "public"), workerEnv = {}, trustProxy = false, maxBody = 8 * 1024 * 1024 }) {
   const d1 = typeof db === "string" ? new D1(db) : db;
-  const env = { ...workerEnv, DB: d1 };
+  const env = { ADDON_DATA: "1", ...workerEnv, DB: d1 };
   const pub = resolve(publicDir);
   let rules = [];
   try { rules = parseHeaders(readFileSync(join(pub, "_headers"), "utf8")); } catch { /* ohne _headers */ }

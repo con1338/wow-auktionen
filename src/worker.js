@@ -9,7 +9,8 @@
 //   POST /api/names           Namen von Blizzards API {"items": [[ID, Name, Qualität], ...]}, nur mit AH_TOKEN;
 //                             füllt nur Lücken, Namen aus Spiel-Scans gehen vor
 //   GET  /api/addon-data      die fertige Data.lua fürs Addon EldoUI_MarketData, Format 1 nach dem Vertrag von conUI
-//                             (ETag, 304; src/addon.js)
+//                             (ETag, 304; src/addon.js). Nur mit ADDON_DATA=1 (der eigene Server setzt es); bei
+//                             Cloudflare sonst 501, denn ein Aufbau liest ganz daily (D1-Lesezeilen, CPU-Grenze).
 //   GET  /api/item/2589
 //   GET  /api/scan?house=1[&before=<Unix-Zeit>]   der ganze Scan als JSON, wie conUI ihn schrieb
 // Die Seiten selbst (public/) liefert Cloudflare ohne diesen Worker aus; sie enthalten keine Daten.
@@ -377,7 +378,11 @@ async function namesUpload(request, env) {
 // Die Data.lua fürs Addon. Gebaut wird nur, wenn ein neuer Scan da ist; sonst kommt sie aus dem Speicher, und ein
 // passendes If-None-Match bekommt 304 ohne Körper. Derselbe ETag steht in der ersten Zeile der Datei.
 const addonCache = new WeakMap();
+export const addonDataOn = (env) => env.ADDON_DATA === "1";
 async function addonData(request, env) {
+  if (!addonDataOn(env)) {
+    return fail(501, "Die Marktdaten fürs Addon gibt es auf diesem Server nicht (nur auf dem eigenen Server, ADDON_DATA=1).");
+  }
   const tag = addonEtag(await addonStamp(env.DB));
   const etag = `"${tag}"`;
   const headers = { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, no-cache", ETag: etag };
