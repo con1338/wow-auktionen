@@ -9,6 +9,9 @@
   "observability": {
     "enabled": true
   },
+  // Variablen, die im Dashboard gesetzt sind (z. B. AH_TOKEN als „Text“ statt „Secret“), überstehen
+  // so jeden Deploy aus GitHub. Secrets bleiben ohnehin.
+  "keep_vars": true,
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
