@@ -16,7 +16,9 @@ Restart=on-failure
 RestartSec=5
 
 # Härtung, die in einem unprivilegierten LXC mit Nesting läuft. Startet der Dienst mit
-# „status=226/NAMESPACE“ nicht, die Zeilen ab ProtectSystem auskommentieren.
+# „status=226/NAMESPACE“ nicht, ProtectSystem, ReadWritePaths, PrivateTmp und ProtectHome abschalten
+# (alle vier: auch ReadWritePaths braucht einen eigenen Mount-Namespace), am besten per
+# „systemctl edit“, siehe docs/eigener-server.md unter Typische Fehler.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/wow-auktionen

@@ -15,7 +15,8 @@ EnvironmentFile=/etc/wow-auktionen.env
 ExecStart=/usr/bin/node scripts/blizzard-abruf.mjs --upload http://127.0.0.1:8787
 TimeoutStartSec=10min
 
-# Härtung wie beim Server; der Abruf schreibt nichts auf die Platte.
+# Härtung wie beim Server; der Abruf schreibt nichts auf die Platte. Bei „status=226/NAMESPACE“
+# dieselben Zeilen abschalten wie beim Server (docs/eigener-server.md, Typische Fehler).
 NoNewPrivileges=yes
 ProtectSystem=strict
 PrivateTmp=yes

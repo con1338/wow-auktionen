@@ -24,10 +24,10 @@ Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container a
 
 - [ ] B1 `git pull`
 - [ ] B2 Server als Dienst starten, lokal prüfen
-- [ ] B3 Daten von Cloudflare umziehen (vor dem ersten Abruf)
+- [ ] B3 Daten von Cloudflare umziehen (vor dem ersten Abruf; bringt die Gegenstandsnamen)
 - [ ] B4 Abruf einmal von Hand, dann den Timer einschalten
 - [ ] B5 Seite über die Domain prüfen
-- [ ] B6 Uploader auf dem PC abschalten (oder umstellen), Export in conUI aus
+- [ ] B6 Uploader auf dem PC auf die neue Adresse umstellen (für Namen neuer Gegenstände) oder abschalten
 - [ ] B7 Freunde über `LESE_TOKENS`
 
 **Danach:** [Prüfen](#prüfen) und, wenn nötig, [typische Fehler](#typische-fehler).
@@ -134,11 +134,11 @@ TRUST_PROXY=1
 # Freiwillig, das sind die Vorgaben:
 # KEEP_SCAN_DAYS=30
 # KEEP_DAILY_DAYS=183
-# PORT=8787
-# DB_PATH=/var/lib/wow-auktionen/auktionen.db
 ```
 
 Speichern mit Strg+O, Enter, Strg+X.
+
+`PORT` und `DB_PATH` gibt es auch, aber hier bitte nicht ändern: Port 8787 steht fest in der Abruf-Unit und im Tunnel, der Pfad der Datenbank im Import (B3). Wer sie doch ändert, muss dort mitziehen.
 
 ### A6 cloudflared und Tunnel
 
@@ -160,13 +160,15 @@ echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudf
 apt update && apt install -y cloudflared
 ```
 
-Im Cloudflare-Dashboard: *Zero Trust* › *Networks* › *Tunnels* › *Create a tunnel* › *Cloudflared*, Name `wow-auktionen`. Das Dashboard zeigt einen Befehl mit einem langen Token; davon nur diesen Teil im Container ausführen:
+Voraussetzung: Deine Domain liegt schon als Zone bei Cloudflare (Nameserver bei Cloudflare).
+
+Im Cloudflare-Dashboard *Networking* › *Tunnels* › Tunnel anlegen, Art *Cloudflared*, Name `wow-auktionen`. (Cloudflare benennt Menüs gelegentlich um; die Begriffe *Tunnels*, *Routes* und *Published application* findet man über die Suche im Dashboard.) Das Dashboard zeigt einen Befehl mit einem langen Token; davon nur diesen Teil im Container ausführen:
 
 ```sh
 cloudflared service install <TOKEN>
 ```
 
-Im Dashboard steht der Tunnel dann auf *Healthy*. Weiter im Tunnel unter *Public Hostname* › *Add*: Subdomain `auktionen`, Domain `<deine-domain>`, *Service Type* `HTTP`, *URL* `127.0.0.1:8787`.
+Im Dashboard steht der Tunnel dann auf *Healthy*. Weiter im Tunnel unter *Routes* › *Add route* › *Published application*: Subdomain `auktionen`, Domain `<deine-domain>`, *Service URL* `http://127.0.0.1:8787` (mit `http://`, nicht https).
 
 Bis Teil B läuft, antwortet `https://auktionen.<deine-domain>` mit einem Fehler 502: Der Tunnel steht, der Server noch nicht.
 
@@ -210,7 +212,7 @@ Den Timer noch nicht einschalten: Der Import in B3 geht nur in eine Datenbank oh
 
 ### B3 Daten von Cloudflare umziehen
 
-Wer den bisherigen Verlauf nicht braucht, überspringt das.
+**Wichtig für die Namen:** Blizzards Daten bringen keine Gegenstandsnamen mit. Die Namen auf der Seite stammen aus den bisherigen conUI-Scans, also aus diesem Import. Ohne B3 zeigt die Seite „Gegenstand 25093“ statt eines Namens, und die Suche nach Namen findet nichts. Gegenstände, die neu dazukommen, bekommen erst einen Namen, wenn ein conUI-Scan sie mitbringt (siehe B6). Namen über die API zu holen, kommt später.
 
 **Export auf dem PC**, im Ordner dieses Repos (Node ist dort für `npm test` ohnehin da; `wrangler login` öffnet den Browser). Vorher keinen Vollscan mehr hochladen, damit nichts dazwischenkommt:
 
@@ -224,10 +226,22 @@ npx wrangler d1 export wow-auktionen --remote --output d1.sql
 
 Während des Exports beantwortet D1 kurz keine anderen Anfragen. (Im Container ginge es auch, braucht dann aber `npm ci` und ein API-Token mit D1-Leserecht in `CLOUDFLARE_API_TOKEN` und `CLOUDFLARE_ACCOUNT_ID`.)
 
+Prüfsumme auf dem PC notieren:
+
+```powershell
+Get-FileHash d1.sql
+```
+
 **In den Container**, vom Proxmox-Host aus (Datei vorher vom PC auf den Host kopieren, z. B. mit `scp`; `<ID>` ist die Nummer des Containers):
 
 ```sh
 pct push <ID> d1.sql /var/lib/wow-auktionen/d1.sql
+```
+
+Im Container die Prüfsumme vergleichen; sie muss dieselbe sein wie auf dem PC (PowerShell zeigt sie in Großbuchstaben). Eine abgebrochene Übertragung fiele sonst nur auf, wenn sie mitten in einer Zeile endet:
+
+```sh
+sha256sum /var/lib/wow-auktionen/d1.sql
 ```
 
 **Einspielen**, im Container:
@@ -244,7 +258,7 @@ chown auktionen:auktionen /var/lib/wow-auktionen/d1.sql
 runuser -u auktionen -- node --disable-warning=ExperimentalWarning /opt/wow-auktionen/app/scripts/d1-import.mjs /var/lib/wow-auktionen/d1.sql
 ```
 
-Es meldet die Zeilen je Tabelle und `Prüfung: ok`. Meldet es „enthält schon Daten“, lief schon ein Abruf; dann die Datenbank wegräumen und noch einmal:
+Es meldet die Zahl der Anweisungen, die Zeilen je Tabelle und `Prüfung: ok`. Die Datei wird Stück für Stück gelesen; auch ein Export von mehreren hundert MB passt in die 2 GB. Meldet es „enthält schon Daten“, lief schon ein Abruf; dann die Datenbank wegräumen und noch einmal:
 
 ```sh
 mkdir -p /var/lib/wow-auktionen/alt && mv /var/lib/wow-auktionen/auktionen.db* /var/lib/wow-auktionen/alt/
@@ -288,18 +302,18 @@ War der Container zur Minute 45 aus, holt `Persistent=true` den Abruf nach dem S
 
 ### B6 Uploader und conUI
 
-Mit dem stündlichen Abruf braucht es die Spiel-Scans nicht mehr. Auf dem PC im Ordner des Repos den Autostart entfernen:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Entfernen
-```
-
-In conUI: Einstellungen › Auktionshaus › *Vollscans für eine Webseite speichern* aus.
-
-Wer doch weiter Spiel-Scans schicken will, stellt den Uploader stattdessen auf die neue Adresse um (der Token in `uploader\config.json` muss dann dem `AH_TOKEN` im Container entsprechen; mit Cloudflare Access den Bypass für `/api/upload` nicht vergessen):
+Die Preise kommen jetzt jede Stunde vom Abruf. Die **Namen** neuer Gegenstände kommen aber nur aus conUI-Scans (siehe B3). Empfohlen ist deshalb, den Uploader auf die neue Adresse umzustellen und ab und zu (z. B. einmal die Woche) einen Vollscan im Spiel zu machen:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Url https://auktionen.<deine-domain>
+```
+
+Der Token in `uploader\config.json` muss dem `AH_TOKEN` im Container entsprechen (derselbe wie bisher, dann passt es). Mit Cloudflare Access den Bypass für `/api/upload` nicht vergessen.
+
+Wer auf Namen neuer Gegenstände verzichtet, schaltet stattdessen ganz ab: Autostart entfernen und in conUI Einstellungen › Auktionshaus › *Vollscans für eine Webseite speichern* aus.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Entfernen
 ```
 
 ### B7 Freunde
@@ -346,6 +360,8 @@ journalctl -u wow-auktionen.service -f
 
 Nach der nächsten Minute 45: Auf der Übersicht steht bei jedem Haus ein Scan von vor wenigen Minuten (Blizzards Stand ist von etwa :37).
 
+In die Datenbank schauen geht jederzeit (nur lesen, z. B. `sqlite3 /var/lib/wow-auktionen/auktionen.db "SELECT count(*) FROM scans"`). **Vor jedem Schreiben mit sqlite3** (UPDATE, DELETE, …) den Dienst stoppen: Eine fremde Schreibsperre hält den Server bis zu 5 s an, danach schlägt ein Upload fehl.
+
 Größe der Datenbank:
 
 ```sh
@@ -372,13 +388,14 @@ systemctl restart wow-auktionen.service
 systemctl edit wow-auktionen.service
 ```
 
-dort eintragen, speichern, und dasselbe für `wow-auktionen-abruf.service`:
+dort eintragen, speichern, und dasselbe für `wow-auktionen-abruf.service`. Das leere `ReadWritePaths=` gehört dazu: Es richtet sonst selbst einen eigenen Mount-Namespace ein, und der Fehler bliebe.
 
 ```ini
 [Service]
 ProtectSystem=no
 ProtectHome=no
 PrivateTmp=no
+ReadWritePaths=
 ```
 
 ```sh
@@ -403,7 +420,7 @@ systemctl restart wow-auktionen.service
 
 ## Cloudflare-Worker später stilllegen
 
-Bis der eigene Server eine Weile stabil läuft, bleibt der Worker bei Cloudflare als Rückfall stehen. Seine D1-Daten sind nach dem Umzug eingefroren: Der Abruf schickt nur an den eigenen Server, und der Uploader ist ab (B6). Stilllegen, wenn es so weit ist:
+Bis der eigene Server eine Weile stabil läuft, bleibt der Worker bei Cloudflare als Rückfall stehen. Seine D1-Daten sind nach dem Umzug eingefroren: Der Abruf schickt nur an den eigenen Server, und der Uploader schickt an die neue Adresse oder ist ab (B6). Stilllegen, wenn es so weit ist:
 
 1. **Keine Deploys mehr:** Cloudflare-Dashboard › *Workers & Pages* › `wow-auktionen` › *Settings* › *Build* › die Verbindung zum Git-Repository trennen. Dann baut ein Push auf `main` nichts mehr bei Cloudflare.
 2. **Worker löschen:** dieselbe Seite › *Settings* › ganz unten *Delete*. Die Adresse `wow-auktionen.<subdomain>.workers.dev` antwortet danach nicht mehr.
