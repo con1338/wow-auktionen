@@ -42,10 +42,13 @@ async function status(fresh) {
 }
 
 const scanCache = new Map();
-// Der neueste Scan eines Hauses, oder der neueste bis `before` (Unix-Zeit).
+// Der neueste Scan eines Hauses bis `before` (Unix-Zeit). Für den letzten Scan `before` = h.at aus einem
+// frischen Status: so ändert sich die Antwort zu einem Schlüssel nie, und ein offener Tab zeigt keinen alten
+// Scan unter neuer Uhrzeit. Höchstens 8 Scans im Speicher, die ältesten fliegen raus.
 async function scanOf(house, before) {
-  const key = house + "|" + (before || "");
+  const key = house + "|" + before;
   if (!scanCache.has(key)) {
+    while (scanCache.size >= 8) scanCache.delete(scanCache.keys().next().value);
     const promise = api(`/api/scan?house=${house}` + (before ? `&before=${before}` : "")).catch((err) => {
       scanCache.delete(key);
       throw err;
@@ -308,11 +311,12 @@ async function pageItem(id) {
     const before = mine.length > 1 ? mine[mine.length - 2] : null;
     const lows = mine.slice(-14).map((r) => r.low).sort((a, b) => a - b);
     const median = lows.length ? (lows.length % 2 ? lows[(lows.length - 1) / 2] : (lows[lows.length / 2 - 1] + lows[lows.length / 2]) / 2) : null;
-    const stale = h.at && latest.seen < h.at - 3600 ? `<div class="up small">Im letzten Scan (${stamp(h.at)}) nicht gesehen.</div>` : "";
+    // daily.seen ist der letzte Scan, der etwas geändert hat; ob er im neuesten Scan steht, sagt h.present.
+    const stale = h.at && !h.present ? `<div class="up small">Im letzten Scan (${stamp(h.at)}) nicht gesehen.</div>` : "";
     return `<div class="card house-${esc(h.kind)}">
       <h2>${esc(houseName(h))}</h2>
       <div class="big">${money(latest.last)}</div>
-      <div class="dim small">Stand ${stamp(latest.seen)}${before ? ` · zum Vortag ${change(latest.low, before.low)}` : ""}</div>${stale}
+      <div class="dim small">Stand ${stamp(h.at && h.present ? h.at : latest.seen)}${before ? ` · zum Vortag ${change(latest.low, before.low)}` : ""}</div>${stale}
       <dl class="kv" style="margin-top:.6rem">
         <dt>Tiefstpreis heute</dt><dd>${money(latest.low)}</dd>
         <dt>Mittel 14 Tage</dt><dd>${money(median)}</dd>
@@ -391,11 +395,11 @@ const compareState = { text: "", minGold: 0, both: true, minUnits: 0 };
 
 async function pageCompare() {
   setNav("vergleich");
-  const st = await status();
+  const st = await status(true);
   const houses = st.houses.filter((h) => h.at);
   if (!houses.length) return message("Noch kein Scan. Siehe Übersicht.");
   view.innerHTML = '<h1>Beide Häuser</h1><p class="dim">Lade die letzten Scans …</p>';
-  const scans = await Promise.all(houses.map((h) => scanOf(h.id)));
+  const scans = await Promise.all(houses.map((h) => scanOf(h.id, h.at)));
   const rows = new Map();
   scans.forEach((scan, i) => {
     for (const [id, name, quality, low, units, offers] of scan.items) {
@@ -467,7 +471,7 @@ const changeState = { house: null, period: "1", mode: "down", minGold: 0.1, minU
 
 async function pageChanges() {
   setNav("aenderungen");
-  const st = await status();
+  const st = await status(true);
   const houses = st.houses.filter((h) => h.at);
   if (!houses.length) return message("Noch kein Scan. Siehe Übersicht.");
   if (!houses.some((h) => h.id === changeState.house)) changeState.house = houses[0].id;
@@ -488,7 +492,7 @@ async function pageChanges() {
     const house = houses.find((h) => h.id === changeState.house);
     $("#chInfo").textContent = "Lade …";
     $("#chTable").innerHTML = "";
-    const now = await scanOf(house.id);
+    const now = await scanOf(house.id, house.at);
     const before = changeState.period === "scan" ? now.at - 1 : now.at - Number(changeState.period) * 86400 + 1800;
     let then;
     try {

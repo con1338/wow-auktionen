@@ -25,6 +25,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 function Write-Protokoll([string]$text) {
+  # Fehlermeldungen von .NET enthalten den ganzen Pfad; der Kontoordner kommt nicht ins Protokoll.
+  $text = $text -replace '(?i)(\\Account\\)[^\\*]+', '$1<Konto>'
   $line = "{0:yyyy-MM-dd HH:mm:ss}  {1}" -f (Get-Date), $text
   Write-Host $line
   try {
@@ -84,7 +86,8 @@ function Get-ScanExporte([string]$text) {
 }
 
 function Read-Datei([string]$path) {
-  $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+  # Delete erlaubt WoW, die Datei umzubenennen (EldoUI.lua.bak), während der Uploader liest.
+  $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
   try {
     $reader = New-Object System.IO.StreamReader($fs, (New-Object System.Text.UTF8Encoding($false)))
     return $reader.ReadToEnd()
@@ -145,8 +148,17 @@ function Invoke-Datei($config, [string]$path, [ref]$sent) {
       $sent.Value = @($sent.Value) + $id
       Save-Zustand $sent.Value
     } catch {
-      Write-Protokoll ("{0}: Senden fehlgeschlagen: {1}" -f $scan.Art, (Get-Fehlertext $_))
-      $ok = $false
+      $code = 0
+      if ($_.Exception.Response) { try { $code = [int]$_.Exception.Response.StatusCode } catch { } }
+      if ($code -eq 400 -or $code -eq 413) {
+        # Die Seite lehnt diesen Scan ab; ein neuer Versuch ändert daran nichts. Einmal melden, dann erledigt.
+        Write-Protokoll ("{0}: Scan abgelehnt, wird nicht erneut geschickt: {1}" -f $scan.Art, (Get-Fehlertext $_))
+        $sent.Value = @($sent.Value) + $id
+        Save-Zustand $sent.Value
+      } else {
+        Write-Protokoll ("{0}: Senden fehlgeschlagen, neuer Versuch in 60 s: {1}" -f $scan.Art, (Get-Fehlertext $_))
+        $ok = $false
+      }
     }
   }
   return $ok

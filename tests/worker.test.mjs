@@ -125,6 +125,7 @@ test("dev: scans, days, search, item, both houses", async () => {
 
   r = await upload(snap(N, "Neutral", t10, [[2589, "Leinenstoff", 1, 40, 30, 3]]));
   assert.equal(r.data.duplicate, true, "the same scan twice is stored once");
+  assert.deepEqual([r.data.written.days, r.data.written.items], [0, 0], "and its rows again change nothing");
 
   // Später am Tag: günstiger, dann teurer. low bleibt das Tagestief, last folgt dem neuesten Scan.
   r = await upload(snap(N, "Neutral", t14, [[2589, "Leinenstoff", 1, 35, 20, 2], [9999, "Seltsam", 3, 500, 1, 1]]));
@@ -148,9 +149,13 @@ test("dev: scans, days, search, item, both houses", async () => {
   assert.equal(days.find((d) => d.house === neutral && d.day === DAY + 1).last, 50);
   assert.equal(days.length, 3);
 
+  const presentIn = (data, id) => data.houses.find((h) => h.id === id).present;
+  assert.equal(presentIn(item.data, neutral), 1, "in the newest neutral scan");
   const odd = await call("/api/item/9999");
   assert.equal(odd.data.item.name, "Seltsam");
   assert.equal(odd.data.item.quality, 3);
+  assert.equal(presentIn(odd.data, neutral), 0, "not in the newest neutral scan");
+  assert.equal(presentIn(odd.data, horde), 0, "never in a horde scan");
   const big = await call("/api/item/19019");
   assert.equal(big.data.days[0][2], 3000000000, "prices above 2^31 stay whole");
   assert.equal((await call("/api/item/4242")).status, 404);
@@ -213,6 +218,10 @@ test("dev: a full-size scan (7,000 items) in one upload", async () => {
   const again = await upload(snap(H, "Horde", at + 900, items, 25000));
   assert.equal(again.data.written.days, 0, "a second scan without changes writes no day rows");
   assert.equal(again.data.written.items, 0);
+  // Die Tageszeile bleibt beim ersten Scan stehen, der Gegenstand gilt trotzdem als im neuesten Scan.
+  const one = await call("/api/item/100005");
+  const horde = one.data.houses.find((h) => h.kind === "Horde");
+  assert.deepEqual([horde.at, horde.present, one.data.days.at(-1)[6]], [at + 900, 1, at]);
 });
 
 test("dev: the uploader sends a scan from an EldoUI.lua (Windows)", { skip: process.platform !== "win32" }, async () => {
@@ -222,7 +231,10 @@ test("dev: the uploader sends a scan from an EldoUI.lua (Windows)", { skip: proc
   const at = D + 41 * 86400;
   const json = JSON.stringify(snap(N, "Neutral", at, [[2589, "Leinenstoff", 1, 41, 12, 2], [3820, 'Würgetang "groß"', 1, 75, 1, 1]]));
   const lua = (s) => '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n") + '"';
-  writeFileSync(join(saved, "EldoUI.lua"), ["EldoUIDB = {", "}", "EldoUIAuctionExport = {", `["${N}"] = ${lua(json)},`, "}", ""].join("\r\n"), "utf8");
+  // Dazu ein Scan, den die Seite ablehnt (Qualität 12): einmal gemeldet, dann nicht jede Minute neu geschickt.
+  const bad = JSON.stringify(snap(H, "Horde", at, [[2589, "Leinenstoff", 12, 41, 12, 2]]));
+  writeFileSync(join(saved, "EldoUI.lua"), ["EldoUIDB = {", "}", "EldoUIAuctionExport = {", `["${N}"] = ${lua(json)},`,
+    `["${H}"] = ${lua(bad)},`, "}", ""].join("\r\n"), "utf8");
   const config = join(TMP, "config.json");
   writeFileSync(config, JSON.stringify({ url: BASE, token: TOKEN, wow }));
   const state = join(TMP, "state.json"), log = join(TMP, "uploader.log");
@@ -232,11 +244,13 @@ test("dev: the uploader sends a scan from an EldoUI.lua (Windows)", { skip: proc
   let res = run();
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /2 Gegenst/);
+  assert.match(res.stdout, /Horde: Scan abgelehnt, wird nicht erneut geschickt: .*Qualit/);
   const item = await call("/api/item/3820");
   assert.equal(item.data.item.name, 'Würgetang "groß"');
   res = run();
   assert.equal(res.status, 0);
   assert.doesNotMatch(res.stdout, /geschickt/, "a sent scan is not sent again");
+  assert.doesNotMatch(res.stdout, /abgelehnt/, "a rejected scan is not sent again");
   // Nichts Persönliches: das Protokoll und die Anfrage nennen den Kontoordner nicht.
   assert.ok(existsSync(log));
   assert.doesNotMatch(readFileSync(log, "utf8"), /TESTKONTO/);

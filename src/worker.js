@@ -135,17 +135,16 @@ async function upload(request, env) {
   const problem = checkSnapshot(snap);
   if (problem) return fail(400, "Scan abgelehnt: " + problem);
   const db = env.DB;
-  const first = await db.batch([
+  const day = berlinDay(snap.at);
+  const houseOf = (param) => `(SELECT id FROM houses WHERE key = ${param})`;
+  // Alles in einem Batch, und der ist bei D1 eine Transaktion: schlägt ein Teil fehl, steht auch der Scan
+  // nicht in scans, und der nächste Versuch des Uploaders schreibt ihn ganz. Kommt ein Scan ein zweites Mal,
+  // laufen die Tageszeilen trotzdem durch; sie ändern dann nichts und schreiben keine Zeile.
+  const done = await db.batch([
     db.prepare("INSERT INTO houses (key, kind) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING").bind(snap.house, snap.kind),
     db.prepare(`INSERT INTO scans (house, at, listings, items, data)
       SELECT id, ?2, ?3, ?4, ?5 FROM houses WHERE key = ?1
       ON CONFLICT (house, at) DO NOTHING`).bind(snap.house, snap.at, snap.listings, snap.items.length, text),
-    db.prepare("SELECT id FROM houses WHERE key = ?1").bind(snap.house),
-  ]);
-  const house = first[2].results[0].id;
-  if (!first[1].meta.changes) return json({ ok: true, duplicate: true, house, at: snap.at, items: snap.items.length });
-  const day = berlinDay(snap.at);
-  const second = await db.batch([
     // Namen und Qualität: nur neue Gegenstände und geänderte Namen werden geschrieben.
     db.prepare(`INSERT INTO items (id, name, quality)
       SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')
@@ -156,7 +155,7 @@ async function upload(request, env) {
     // Ein Tag pro Gegenstand und Haus: low ist der niedrigste Preis aller Scans des Tages, last, units und
     // offers sind die des neuesten Scans. Eine Zeile ohne Änderung wird nicht geschrieben.
     db.prepare(`INSERT INTO daily (item, house, day, low, last, units, offers, seen)
-      SELECT json_extract(value, '$[0]'), ?2, ?3, json_extract(value, '$[3]'), json_extract(value, '$[3]'),
+      SELECT json_extract(value, '$[0]'), ${houseOf("?2")}, ?3, json_extract(value, '$[3]'), json_extract(value, '$[3]'),
              json_extract(value, '$[4]'), json_extract(value, '$[5]'), ?4
       FROM json_each(?1, '$.items') WHERE true
       ON CONFLICT (item, house, day) DO UPDATE SET
@@ -167,14 +166,16 @@ async function upload(request, env) {
         seen = max(daily.seen, excluded.seen)
       WHERE excluded.low < daily.low
          OR (excluded.seen > daily.seen AND (excluded.last IS NOT daily.last OR excluded.units IS NOT daily.units
-             OR excluded.offers IS NOT daily.offers))`).bind(text, house, day, snap.at),
-    db.prepare("DELETE FROM scans WHERE house = ?1 AND at < (SELECT max(at) FROM scans WHERE house = ?1) - ?2")
-      .bind(house, KEEP_SCAN_DAYS * 86400),
+             OR excluded.offers IS NOT daily.offers))`).bind(text, snap.house, day, snap.at),
+    db.prepare(`DELETE FROM scans WHERE house = ${houseOf("?1")}
+      AND at < (SELECT max(at) FROM scans WHERE house = ${houseOf("?1")}) - ?2`)
+      .bind(snap.house, KEEP_SCAN_DAYS * 86400),
+    db.prepare("SELECT id FROM houses WHERE key = ?1").bind(snap.house),
   ]);
-  return json({
-    ok: true, house, at: snap.at, day, items: snap.items.length,
-    written: { items: second[0].meta.changes, days: second[1].meta.changes, removedScans: second[2].meta.changes },
-  });
+  const house = done[5].results[0].id;
+  const written = { items: done[2].meta.changes, days: done[3].meta.changes, removedScans: done[4].meta.changes };
+  const duplicate = !done[1].meta.changes;
+  return json({ ok: true, ...(duplicate ? { duplicate } : {}), house, at: snap.at, day, items: snap.items.length, written });
 }
 
 async function status(env) {
@@ -205,7 +206,12 @@ async function item(env, id) {
   const db = env.DB;
   const [items, houses, days] = await db.batch([
     db.prepare("SELECT id, name, quality FROM items WHERE id = ?1").bind(id),
-    db.prepare(`SELECT h.id, h.key, h.kind, max(s.at) AS at FROM houses h LEFT JOIN scans s ON s.house = h.id GROUP BY h.id ${HOUSE_ORDER}`),
+    // present: ob der Gegenstand im letzten Scan des Hauses steht. daily.seen sagt das nicht, denn ein
+    // späterer Scan ohne Änderung schreibt die Tageszeile nicht neu.
+    db.prepare(`SELECT h.id, h.key, h.kind, s.at,
+        EXISTS (SELECT 1 FROM json_each(s.data, '$.items') WHERE json_extract(value, '$[0]') = ?1) AS present
+      FROM houses h LEFT JOIN scans s ON s.id = (SELECT id FROM scans WHERE house = h.id ORDER BY at DESC LIMIT 1)
+      ${HOUSE_ORDER}`).bind(id),
     db.prepare("SELECT house, day, low, last, units, offers, seen FROM daily WHERE item = ?1 ORDER BY day, house").bind(id),
   ]);
   if (!items.results.length) return fail(404, "Diesen Gegenstand hat noch kein Scan gesehen.");
@@ -222,7 +228,8 @@ async function scan(env, url) {
     : await db.prepare("SELECT at, data FROM scans WHERE house = ?1 ORDER BY at DESC LIMIT 1").bind(house).first();
   if (!row) return fail(404, "Kein Scan für dieses Haus in diesem Zeitraum.");
   return new Response(row.data, {
-    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "private, max-age=300", "X-Scan-At": String(row.at) },
+    // Mit before ändert sich die Antwort nicht mehr (die Seite fragt den letzten Scan mit before = seine Zeit).
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": before > 0 ? "private, max-age=3600" : "no-store", "X-Scan-At": String(row.at) },
   });
 }
 

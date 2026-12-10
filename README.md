@@ -59,7 +59,9 @@ Dann den Autostart einrichten: eine Aufgabe „WoW Auktionen Uploader“ in der 
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Autostart
 ```
 
-Die Aufgabe startet den Uploader selbst mit `-ExecutionPolicy Bypass`, dafür muss also nichts umgestellt werden. Was er tut, steht in `uploader\uploader.log`. Wieder entfernen: dasselbe mit `-Entfernen` statt `-Autostart`.
+Die Aufgabe startet den Uploader selbst mit `-ExecutionPolicy Bypass`, dafür muss also nichts umgestellt werden, und über `conhost --headless` ganz ohne Fenster. Wer den Autostart vor dieser Änderung (10.12.2026) eingerichtet hat und bei der Anmeldung kurz ein PowerShell-Fenster sieht: denselben Befehl noch einmal ausführen, er ersetzt die Aufgabe.
+
+Was er tut, steht in `uploader\uploader.log`. Kann er nicht senden (kein Netz, Cloudflare gestört), versucht er es nach 60 s wieder. Lehnt die Seite einen Scan ab (steht mit Grund im Protokoll), schickt er ihn nicht noch einmal; der nächste Vollscan geht wieder normal. Wieder entfernen: dasselbe mit `-Entfernen` statt `-Autostart`.
 
 ### 5. Im Browser
 

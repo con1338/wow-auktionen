@@ -35,9 +35,9 @@ if ($Entfernen) {
   if (Get-ScheduledTask -TaskName $Aufgabe -ErrorAction SilentlyContinue) {
     Stop-ScheduledTask -TaskName $Aufgabe -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $Aufgabe -Confirm:$false
-    Write-Host "Aufgabe „$Aufgabe“ entfernt."
+    Write-Host "Aufgabe '$Aufgabe' entfernt."
   } else {
-    Write-Host "Keine Aufgabe „$Aufgabe“ vorhanden."
+    Write-Host "Keine Aufgabe '$Aufgabe' vorhanden."
   }
   return
 }
@@ -69,7 +69,14 @@ if ($newToken) {
 if ($Autostart) {
   $ps = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
   $arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Skript`""
-  $action = New-ScheduledTaskAction -Execute $ps -Argument $arguments -WorkingDirectory $PSScriptRoot
+  # powershell.exe allein blitzt bei jeder Anmeldung kurz als Fenster auf, auch mit -WindowStyle Hidden.
+  # conhost --headless startet es ganz ohne Fenster (Windows 10 ab 1809); ältere Windows wie bisher.
+  $conhost = Join-Path $env:SystemRoot "System32\conhost.exe"
+  if ((Test-Path $conhost) -and [Environment]::OSVersion.Version.Build -ge 17763) {
+    $action = New-ScheduledTaskAction -Execute $conhost -Argument "--headless `"$ps`" $arguments" -WorkingDirectory $PSScriptRoot
+  } else {
+    $action = New-ScheduledTaskAction -Execute $ps -Argument $arguments -WorkingDirectory $PSScriptRoot
+  }
   $trigger = New-ScheduledTaskTrigger -AtLogOn -User ("{0}\{1}" -f $env:USERDOMAIN, $env:USERNAME)
   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
     -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
@@ -77,5 +84,5 @@ if ($Autostart) {
   Register-ScheduledTask -TaskName $Aufgabe -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
     -Description "Schickt neue conUI-Vollscans aus den WoW-SavedVariables an die Auktionshaus-Seite." -Force | Out-Null
   Start-ScheduledTask -TaskName $Aufgabe
-  Write-Host "Aufgabe „$Aufgabe“ eingerichtet und gestartet. Protokoll: $(Join-Path $PSScriptRoot 'uploader.log')"
+  Write-Host "Aufgabe '$Aufgabe' eingerichtet und gestartet. Protokoll: $(Join-Path $PSScriptRoot 'uploader.log')"
 }

@@ -65,5 +65,17 @@ Check "no block: nothing" ((Get-ScanExporte (($file[0..8]) -join "`n")).Count -e
 Check "cut off: nothing" ((Get-ScanExporte (($file[0..10]) -join "`n")).Count -eq 0)
 Check "export = nil: nothing" ((Get-ScanExporte "EldoUIDB = {`n}`n").Count -eq 0)
 
+# Das Protokoll nennt den Kontoordner nicht, auch wenn eine .NET-Meldung den ganzen Pfad enthält.
+$Protokoll = Join-Path ([IO.Path]::GetTempPath()) ("ah-uploader-test-{0}.log" -f [guid]::NewGuid())
+try {
+  Write-Protokoll 'Kann EldoUI.lua nicht lesen: Zugriff auf "D:\wow\WTF\Account\GEHEIM123\SavedVariables\EldoUI.lua" verweigert.' 6>$null
+  Write-Protokoll 'Uploader gestartet; schaut nach D:\wow\WTF\Account\*\SavedVariables\EldoUI.lua.' 6>$null
+  $logText = Get-Content $Protokoll -Raw -Encoding UTF8
+  Check "log: no account folder" ($logText -notmatch "GEHEIM123") $logText
+  Check "log: the path stays readable" ($logText -match 'Account\\<Konto>\\SavedVariables' -and $logText -match 'Account\\\*\\SavedVariables') $logText
+} finally {
+  Remove-Item $Protokoll -ErrorAction SilentlyContinue
+}
+
 Write-Host ("Uploader: {0} passed, {1} failed" -f $script:passed, $script:failed)
 if ($script:failed -gt 0) { exit 1 }
