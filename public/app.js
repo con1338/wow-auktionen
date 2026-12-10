@@ -43,6 +43,7 @@ async function status(fresh) {
     // Ein neuer Scan kann neue Namen gebracht haben.
     if (statusCache && next.scans[0]?.at !== statusCache.scans[0]?.at) namesCache = null;
     statusCache = next;
+    $("#access").textContent = next.access === "read" ? "Mit Lesezugang angemeldet · " : "";
   }
   return statusCache;
 }
@@ -250,7 +251,7 @@ function showLogin() {
   view.innerHTML = `<form class="card login" id="login">
     <h1>Anmelden</h1>
     <p class="dim small">Der Token steht in <code>uploader\\config.json</code> auf deinem PC (Feld <code>token</code>).
-    Der Browser merkt sich die Anmeldung ein Jahr lang.</p>
+    Mit einem Lesezugang: den Token, den du bekommen hast. Der Browser merkt sich die Anmeldung ein Jahr lang.</p>
     <input id="token" type="password" autocomplete="current-password" placeholder="Token" required>
     <button class="primary" type="submit">Anmelden</button>
     <p id="loginErr" class="up small" hidden></p>
@@ -278,6 +279,7 @@ $("#logout").addEventListener("click", async (ev) => {
   statusCache = null;
   namesCache = null;
   scanCache.clear();
+  $("#access").textContent = "";
   showLogin();
 });
 

@@ -9,12 +9,15 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import worker, { checkSnapshot, berlinDay } from "../src/worker.js";
+import worker, { checkSnapshot, berlinDay, readerTokens } from "../src/worker.js";
 import { umrechnen, hochladen } from "../scripts/blizzard-abruf.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const TMP = join(ROOT, "tests", "tmp");
 const TOKEN = "test-token-0123456789-abcdefghij";
+// Lesezugänge für wrangler dev: zwei gültige, davor ein kaputter Eintrag und einer mit zu kurzem Token.
+const FRIEND = "freund-token-0123456789-abcdefghij", SECOND = "zweiter-token-0123456789-abcdefghij";
+const READERS = `kaputt,Kurz:zu-kurz,Freund:${FRIEND},Zweiter:${SECOND}`;
 const PORT = 8790 + Math.floor(Math.random() * 100);
 const BASE = `http://127.0.0.1:${PORT}`;
 
@@ -54,6 +57,45 @@ test("uploader: reading SavedVariables (tests/uploader.test.ps1)", { skip: proce
   assert.match(res.stdout, /0 failed/);
 });
 
+test("readerTokens: Name:Token by comma or line, broken entries left out", () => {
+  assert.deepEqual(readerTokens(READERS).map((r) => r.name), ["Freund", "Zweiter"]);
+  assert.deepEqual(readerTokens(` Anna : ${FRIEND} \r\n\n:${SECOND}\nBen:mit leerzeichen-0123456789-abc\nCarla:${SECOND}:x`),
+    [{ name: "Anna", token: FRIEND }, { name: "Carla", token: SECOND + ":x" }]);
+  assert.deepEqual(readerTokens(undefined), []);
+  assert.deepEqual(readerTokens(""), []);
+});
+
+test("read access: no upload, and removing the token from LESE_TOKENS ends that login at once", async () => {
+  const env = (readers) => ({ AH_TOKEN: TOKEN, LESE_TOKENS: readers, DB: null });
+  const req = (path, headers = {}, body) => new Request("https://x.test" + path, { method: body ? "POST" : "GET", headers, body });
+  const login = async (token, e) => worker.fetch(req("/api/login", { "Content-Type": "application/json" }, JSON.stringify({ token })), e);
+  const both = env(`Freund:${FRIEND}\nZweiter:${SECOND}`);
+  const res = await login(FRIEND, both);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).access, "read");
+  const cookie = res.headers.get("set-cookie").split(";")[0];
+  // Der Upload wird abgelehnt, bevor die Datenbank (hier keine) gefragt wird.
+  const up = (headers, e) => worker.fetch(req("/api/upload", headers, "{}"), e);
+  assert.equal((await up({ Cookie: cookie }, both)).status, 403);
+  assert.equal((await up({ Authorization: "Bearer " + FRIEND }, both)).status, 403);
+  // Eintrag gelöscht: dasselbe Cookie ist nicht mehr angemeldet, der andere Freund schon.
+  const onlySecond = env(`Zweiter:${SECOND}`);
+  assert.equal((await up({ Cookie: cookie }, onlySecond)).status, 401);
+  assert.equal((await up({ Authorization: "Bearer " + FRIEND }, onlySecond)).status, 401);
+  assert.equal((await login(FRIEND, onlySecond)).status, 403);
+  const second = (await login(SECOND, onlySecond)).headers.get("set-cookie").split(";")[0];
+  assert.equal((await up({ Cookie: second }, onlySecond)).status, 403, "still logged in, still no upload");
+  // Ohne LESE_TOKENS bleibt alles wie vorher: der AH_TOKEN meldet voll an, ein Lese-Cookie gilt nicht.
+  const full = await login(TOKEN, env(undefined));
+  assert.equal((await full.json()).access, "full");
+  // Das Cookie des vollen Zugangs ist dasselbe wie vor den Lesezugängen: bestehende Anmeldungen bleiben gültig.
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(TOKEN), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const old = Buffer.from(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode("ah-sitzung-v1"))).toString("base64url");
+  assert.equal(full.headers.get("set-cookie").split(";")[0], "ah_sitzung=" + old);
+  assert.equal((await up({ Cookie: cookie }, env(undefined))).status, 401);
+  assert.equal((await login(FRIEND, env(undefined))).status, 403);
+});
+
 test("without the AH_TOKEN secret the API stays closed", async () => {
   const res = await worker.fetch(new Request("https://x.test/api/status"), { DB: null });
   assert.equal(res.status, 503);
@@ -70,7 +112,7 @@ before(async () => {
   mkdirSync(TMP, { recursive: true });
   const bin = join(ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
   dev = spawn(process.execPath, [bin, "dev", "--port", String(PORT), "--ip", "127.0.0.1", "--persist-to", join(TMP, "state"),
-    "--var", `AH_TOKEN:${TOKEN}`, "--log-level", "warn", "--show-interactive-dev-session=false"], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+    "--var", `AH_TOKEN:${TOKEN}`, "--var", `LESE_TOKENS:${READERS}`, "--log-level", "warn", "--show-interactive-dev-session=false"], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   dev.stdout.on("data", (d) => { out += d; });
   dev.stderr.on("data", (d) => { out += d; });
@@ -202,6 +244,31 @@ test("dev: login in the browser with the token, logout", async () => {
   assert.equal((await call("/api/status", { headers: { Cookie: session.replace(/.$/, "x") } })).status, 401);
   const out = await call("/api/logout", { method: "POST", headers: {} });
   assert.match(out.headers.get("set-cookie"), /Max-Age=0/);
+});
+
+test("dev: friends with a read token read everything and upload nothing", async () => {
+  const ok = await call("/api/login", { method: "POST", body: { token: FRIEND }, headers: {} });
+  assert.equal(ok.status, 200, ok.text);
+  assert.equal(ok.data.access, "read");
+  const cookie = { Cookie: ok.headers.get("set-cookie").split(";")[0] };
+  const st = await call("/api/status", { headers: cookie });
+  assert.equal(st.status, 200);
+  assert.equal(st.data.access, "read");
+  assert.equal((await call("/api/item/2589", { headers: cookie })).status, 200);
+  assert.equal((await call("/api/search?q=leinen", { headers: cookie })).status, 200);
+  const scan = snap(N, "Neutral", D + 20 * 86400, [[2589, "Leinenstoff", 1, 1, 1, 1]]);
+  const byCookie = await call("/api/upload", { method: "POST", body: scan, headers: cookie });
+  assert.equal(byCookie.status, 403);
+  assert.match(byCookie.data.error, /Lesezugang/);
+  assert.equal((await call("/api/upload", { method: "POST", body: scan, headers: { Authorization: `Bearer ${FRIEND}` } })).status, 403);
+  assert.equal((await call("/api/status", { headers: { Authorization: `Bearer ${SECOND}` } })).data.access, "read", "the broken entries do not disturb the others");
+  assert.equal((await call("/api/login", { method: "POST", body: { token: "zu-kurz" }, headers: {} })).status, 403);
+  // Der AH_TOKEN und sein Cookie bleiben voller Zugang.
+  assert.equal((await call("/api/status")).data.access, "full");
+  const full = await call("/api/login", { method: "POST", body: { token: TOKEN }, headers: {} });
+  assert.equal(full.data.access, "full");
+  assert.equal((await call("/api/status", { headers: { Cookie: full.headers.get("set-cookie").split(";")[0] } })).data.access, "full");
+  assert.equal((await call("/api/scan?house=1", { headers: cookie })).status, 200);
 });
 
 test("dev: scans older than 21 days leave, the days stay", async () => {

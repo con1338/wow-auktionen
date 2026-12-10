@@ -14,7 +14,7 @@ Ein Addon kann nichts senden und keine Datei schreiben. conUI legt deshalb jeden
 
 | Pfad | Was |
 |---|---|
-| `src/worker.js` | Der Worker: Upload mit Token, Anmeldung, Daten-API, Tabellen in D1. |
+| `src/worker.js` | Der Worker: Upload mit Token, Anmeldung (voll oder nur lesen), Daten-API, Tabellen in D1. |
 | `public/` | Die Seite (HTML, CSS, JS ohne Bibliotheken). Enthält keine Daten; die kommen nach der Anmeldung von `/api/`. |
 | `uploader/ah-uploader.ps1` | Der Uploader. Läuft mit dem Windows PowerShell, das in Windows steckt. |
 | `uploader/einrichten.ps1` | Legt `uploader/config.json` mit einem neuen Token an und richtet den Autostart ein. |
@@ -85,6 +85,20 @@ Die Seite fragt einmal nach dem Token und merkt sich die Anmeldung ein Jahr (Coo
 ## Was der Uploader schickt
 
 Nur den JSON-Text aus `EldoUIAuctionExport`: das Haus (z. B. `Region-PvE - Neutral`), die Zeit des Scans und pro Gegenstand ID, Name, Qualität, niedrigsten Stückpreis, Stück und Angebote. Keinen Konto- oder Ordnernamen, keinen Charakternamen. Das Token geht nur im `Authorization`-Header an deine eigene Worker-Adresse.
+
+## Freunde einladen (Lesezugang)
+
+Ein Freund kann die Seite ansehen, ohne den `AH_TOKEN` zu bekommen. Mit einem Lese-Token sieht er alles, kann aber nichts hochladen. Den Zugang beendest du für ihn allein, ohne dass sich sonst etwas ändert. Er braucht weder conUI noch den Uploader. Die Seite zeigt die Häuser, die du schickst, also nur deine PvE-Häuser.
+
+1. **Token erzeugen**, z. B. in PowerShell (32 zufällige Zeichen, ohne Komma, Doppelpunkt und Leerzeichen):
+   ```powershell
+   $b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [Convert]::ToBase64String($b).TrimEnd("=").Replace("+","-").Replace("/","_")
+   ```
+2. **Secret eintragen:** Worker `wow-auktionen` › *Settings* › *Variables and Secrets* › Secret **`LESE_TOKENS`**. Ein Eintrag pro Freund, `Name:Token`, getrennt durch Komma oder Zeilenumbruch, z. B. `Anna:3hQx…,Ben:Zp9_…`. Der Name ist nur für dich. Ein Token muss mindestens 20 Zeichen haben; ungültige Einträge werden übergangen. Mit Node geht es auch so: `npx wrangler secret put LESE_TOKENS`.
+3. **Anmelden:** Der Freund öffnet die Seite und gibt seinen Token ein. Unten auf der Seite steht dann „Mit Lesezugang angemeldet“.
+4. **Zugang beenden:** den Eintrag aus `LESE_TOKENS` löschen. Seine Anmeldung gilt dann sofort nicht mehr, alle anderen bleiben.
+
+Den Token gibst du dem Freund am besten auf einem anderen Weg als den Link zur Seite. Hochladen kann weiterhin nur der `AH_TOKEN`.
 
 ## Über Blizzards Web-API (in Arbeit)
 
