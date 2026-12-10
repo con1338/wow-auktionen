@@ -7,16 +7,19 @@
 // Anfrage, nach ID sortiert), für wenige der Einzelabruf (/data/wow/item/{id}).
 // Was in keiner Quelle steht, merkt sich ein Negativ-Cache (Datei) und fragt erst nach 7 Tagen wieder.
 
-import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync, mkdirSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 
 export const NAMESPACES = ["static-forever", "static-classic1x"];
 export const QUALITY = { POOR: 0, COMMON: 1, UNCOMMON: 2, RARE: 3, EPIC: 4, LEGENDARY: 5, ARTIFACT: 6, HEIRLOOM: 7, WOW_TOKEN: 8 };
 export const RETRY_MISSING_DAYS = 7;
-// Wartezeiten, in Tests auf 0 gesetzt.
-export const timing = { backoffMs: 1000 };
+// Wartezeiten und Zeitlimit je Anfrage; Tests setzen sleep auf eine Funktion, die nur mitschreibt.
+export const timing = { backoffMs: 1000, timeoutMs: 30_000, sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
+// So viele Namen je POST an den Server.
+export const POST_CHUNK = 20_000;
+export const MAX_RETRY_AFTER_S = 30;
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) => timing.sleep(ms);
 
 // Name auf Deutsch: der Einzelabruf mit locale liefert einen String, die Such-API immer alle Sprachen.
 export function germanName(name) {
@@ -26,27 +29,28 @@ export function germanName(name) {
 }
 export const qualityOf = (q) => (q && typeof q.type === "string" && q.type in QUALITY ? QUALITY[q.type] : null);
 
-// Ein GET mit Backoff für 429 und 5xx (Retry-After wird beachtet). 404 ist eine Antwort, kein Fehler.
+// Ein GET mit Zeitlimit und Backoff: Netzfehler, Zeitüberschreitung, 429 und 5xx werden bis zu tries-mal
+// versucht (Retry-After wird beachtet, höchstens 30 s). 404 ist eine Antwort, kein Fehler.
 export async function apiFetch(url, token, { tries = 4 } = {}) {
+  const path = new URL(url).pathname;
   for (let i = 1; ; i++) {
-    let res;
+    let wait = timing.backoffMs * 2 ** (i - 1), final = null, retry = null;
     try {
-      res = await fetch(url, { headers: { Authorization: "Bearer " + token } });
-    } catch (err) {
-      if (i >= tries) throw err;
-      await sleep(timing.backoffMs * 2 ** (i - 1));
-      continue;
-    }
-    if (res.status === 200) return { status: 200, data: await res.json() };
-    if (res.status === 404) return { status: 404, data: null };
-    if ((res.status === 429 || res.status >= 500) && i < tries) {
-      const after = Number(res.headers.get("retry-after"));
+      const res = await fetch(url, { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(timing.timeoutMs) });
+      if (res.status === 200) return { status: 200, data: await res.json() };
       await res.arrayBuffer().catch(() => {});
-      await sleep(Number.isFinite(after) && after > 0 ? Math.min(after, 30) * 1000 : timing.backoffMs * 2 ** (i - 1));
-      continue;
+      if (res.status === 404) return { status: 404, data: null };
+      if (res.status === 429 || res.status >= 500) {
+        const after = Number(res.headers.get("retry-after"));
+        if (Number.isFinite(after) && after > 0) wait = Math.min(after, MAX_RETRY_AFTER_S) * 1000;
+        retry = `HTTP ${res.status}`;
+      } else final = `HTTP ${res.status}`;
+    } catch (err) {
+      retry = err?.name === "TimeoutError" ? `keine Antwort nach ${timing.timeoutMs / 1000} s` : err?.message || String(err);
     }
     // Pfad nennen, nie die Header (darin steht der Token).
-    throw new Error(`${new URL(url).pathname}: HTTP ${res.status}`);
+    if (final || i >= tries) throw new Error(`${path}: ${final || retry}`);
+    await sleep(wait);
   }
 }
 
@@ -106,10 +110,13 @@ export function loadMissing(path) {
     return {};
   }
 }
+// Schreibt über eine .neu-Datei und rename, damit ein Abbruch nie eine halbe Datei hinterlässt. Eine
+// übrig gebliebene .neu (z. B. von root) wird vorher entfernt.
 export function saveMissing(path, missing) {
   if (!path) return;
   mkdirSync(dirname(path), { recursive: true });
   const tmp = path + ".neu";
+  rmSync(tmp, { force: true });
   writeFileSync(tmp, JSON.stringify({ v: 1, missing }));
   renameSync(tmp, path);
 }
@@ -130,17 +137,23 @@ export async function fetchNames(token, region, ids, { full = false, maxIds = 30
   if (!full) todo = todo.slice(0, maxIds);
   const names = [];
   const notFound = [];
+  const failed = []; // nach allen Versuchen gescheitert: beim nächsten Lauf wieder, nicht in den Negativ-Cache
+  const warnings = [];
   let requests = 0;
 
   if (full) {
     let rest = new Set(todo);
     for (const ns of NAMESPACES) {
       if (!rest.size) break;
-      const r = await searchNamespace(token, region, ns, rest);
-      requests += r.requests;
-      for (const [id, row] of r.found) {
-        names.push(row);
-        rest.delete(id);
+      try {
+        const r = await searchNamespace(token, region, ns, rest);
+        requests += r.requests;
+        for (const [id, row] of r.found) {
+          names.push(row);
+          rest.delete(id);
+        }
+      } catch (err) {
+        warnings.push(`Suche in ${ns}: ${err.message}`);
       }
     }
     // Was die Suche nicht kennt, einzeln nachfragen (der Suchindex hinkt manchmal hinterher).
@@ -152,7 +165,14 @@ export async function fetchNames(token, region, ids, { full = false, maxIds = 30
     while (next < todo.length) {
       if (!full && Date.now() - started > budgetMs) { timedOut = true; return; }
       const id = todo[next++];
-      const { row, requests: n } = await lookupItem(token, region, id);
+      let row, n;
+      try {
+        ({ row, requests: n } = await lookupItem(token, region, id));
+      } catch (err) {
+        failed.push(id);
+        if (failed.length <= 3) warnings.push(`ID ${id}: ${err.message}`);
+        continue;
+      }
       requests += n;
       if (row) {
         names.push(row);
@@ -165,21 +185,27 @@ export async function fetchNames(token, region, ids, { full = false, maxIds = 30
   };
   await Promise.all(Array.from({ length: Math.max(1, Math.min(parallel, todo.length)) }, worker));
   for (const [id] of names) delete missing[id];
-  saveMissing(cachePath, missing);
-  return { names, notFound, skipped, requests, timedOut, ms: Date.now() - started };
+  try {
+    saveMissing(cachePath, missing);
+  } catch (err) {
+    warnings.push(`Negativ-Cache ${cachePath}: ${err.message}`);
+  }
+  if (failed.length > 3) warnings.push(`… insgesamt ${failed.length} IDs gescheitert`);
+  return { names, notFound, failed, warnings, skipped, requests, timedOut, ms: Date.now() - started };
 }
 
 // Fragt den Server, welche IDs noch keinen Namen haben, holt sie und schickt die gefundenen zurück.
 export async function fillNames({ serverUrl, ahToken, token, region, ...options }) {
   const auth = { Authorization: "Bearer " + ahToken };
-  const res = await fetch(new URL("/api/names?missing=1", serverUrl), { headers: auth });
+  const res = await fetch(new URL("/api/names?missing=1", serverUrl), { headers: auth, signal: AbortSignal.timeout(60_000) });
   if (!res.ok) throw new Error(`Namen: /api/names?missing=1: HTTP ${res.status}`);
   const { ids } = await res.json();
   const r = await fetchNames(token, region, Array.isArray(ids) ? ids : [], options);
   let written = 0;
-  for (let i = 0; i < r.names.length; i += 20000) {
-    const part = r.names.slice(i, i + 20000);
-    const up = await fetch(new URL("/api/names", serverUrl), { method: "POST", headers: { ...auth, "Content-Type": "application/json" }, body: JSON.stringify({ items: part }) });
+  for (let i = 0; i < r.names.length; i += POST_CHUNK) {
+    const part = r.names.slice(i, i + POST_CHUNK);
+    const up = await fetch(new URL("/api/names", serverUrl), { method: "POST", headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ items: part }), signal: AbortSignal.timeout(120_000) });
     const data = await up.json().catch(() => ({}));
     if (!up.ok) throw new Error(`Namen hochladen: HTTP ${up.status} ${data.error ?? ""}`);
     written += data.written ?? 0;

@@ -103,22 +103,35 @@ export function buildServer({ db, publicDir = join(ROOT, "public"), workerEnv = 
     const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
     const headers = { ...base, "Content-Type": TYPES[extname(file)] || "application/octet-stream", "Cache-Control": "no-cache", ETag: etag };
     if (req.headers["if-none-match"] === etag) return send(res, 304, headers, "");
-    res.writeHead(200, { ...headers, "Content-Length": st.size });
-    if (req.method === "HEAD") return res.end();
-    // Fehler beim Lesen (keine Rechte, Datei mitten im git pull verschwunden) dürfen den Server nicht beenden.
+    if (req.method === "HEAD") return send(res, 200, { ...headers, "Content-Length": st.size }, undefined);
+    // Status und Kopf erst, wenn die Datei wirklich Daten liefert: Scheitert schon das Öffnen oder das erste Lesen
+    // (keine Rechte, Datei mitten im git pull verschwunden), gibt es 500; scheitert es später, bricht die Antwort ab.
+    // In keinem Fall endet der Server.
     const stream = createReadStream(file);
+    const begin = () => { if (!res.headersSent) res.writeHead(200, { ...headers, "Content-Length": st.size }); };
+    stream.on("data", (chunk) => {
+      begin();
+      if (!res.write(chunk)) {
+        stream.pause();
+        res.once("drain", () => stream.resume());
+      }
+    });
+    stream.on("end", () => { begin(); res.end(); });
     stream.on("error", (err) => {
       console.error(`Datei ${file}: ${err.message}`);
       if (!res.headersSent) send(res, 500, base, "Fehler beim Lesen");
       else res.destroy();
     });
-    stream.pipe(res);
+    res.on("close", () => stream.destroy());
   }
 
   // Kleine Grenze für die Anmeldung (ein Token), die große nur für Uploads.
   const limitFor = (path) => (path === "/api/login" ? Math.min(LOGIN_MAX_BODY, maxBody) : maxBody);
-  const tooBig = (res, base) => send(res, 413, { ...base, "Content-Type": "application/json; charset=utf-8", Connection: "close" },
-    JSON.stringify({ error: "Anfrage zu groß" }));
+  // 413 ohne Stacktrace: eine Zeile im Journal genügt.
+  const tooBig = (req, res, base, path, limit) => {
+    console.warn(`413: ${req.method} ${path} größer als ${limit} Bytes`);
+    send(res, 413, { ...base, "Content-Type": "application/json; charset=utf-8", Connection: "close" }, JSON.stringify({ error: "Anfrage zu groß" }));
+  };
 
   async function serveApi(req, res, path) {
     const base = headersFor(rules, path);
@@ -126,7 +139,7 @@ export function buildServer({ db, publicDir = join(ROOT, "public"), workerEnv = 
     let body, size = 0, over = false, ended = false;
     if (req.method !== "GET" && req.method !== "HEAD") {
       if (Number(req.headers["content-length"] || 0) > limit) {
-        tooBig(res, base);
+        tooBig(req, res, base, path, limit);
         req.destroy();
         return;
       }
@@ -136,8 +149,10 @@ export function buildServer({ db, publicDir = join(ROOT, "public"), workerEnv = 
         transform(chunk, ctl) {
           size += chunk.byteLength;
           if (size > limit) {
+            // Den Strom einfach beenden statt mit Fehler: Der Worker sieht dann nur einen kaputten Körper (400,
+            // ohne Stacktrace im Log); die Antwort ersetzt der Server unten durch 413.
             over = true;
-            ctl.error(new Error("Anfrage zu groß"));
+            ctl.terminate();
             return;
           }
           ctl.enqueue(chunk);
@@ -153,7 +168,7 @@ export function buildServer({ db, publicDir = join(ROOT, "public"), workerEnv = 
     const request = new Request(`${proto}://${host}${req.url}`, { method: req.method, headers, body, duplex: body ? "half" : undefined });
     const response = await worker.fetch(request, env);
     if (over) {
-      tooBig(res, base);
+      tooBig(req, res, base, path, limit);
       req.destroy();
       return;
     }

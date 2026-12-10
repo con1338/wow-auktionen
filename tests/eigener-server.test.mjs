@@ -329,7 +329,9 @@ test("static: a file that fails while reading does not stop the server", async (
   console.error = (...a) => errors.push(a.join(" "));
   try {
     const url = `http://127.0.0.1:${s.address().port}`;
-    await fetch(url + "/kaputt.txt").then((r) => r.text()).catch(() => null);
+    const broken = await fetch(url + "/kaputt.txt");
+    assert.equal(broken.status, 500, "a read error before the first byte gives 500, not a broken connection");
+    assert.equal(broken.headers.get("x-test"), "ja");
     const after = await fetch(url + "/");
     assert.equal(after.status, 200, "still serving");
     assert.equal(after.headers.get("x-test"), "ja");
@@ -426,7 +428,10 @@ test("d1-import: after the names from Blizzard, the export merges into items (ga
   const dump = [...SCHEMA.map((sql) => sql.replace("IF NOT EXISTS ", "") + ";"),
     `INSERT INTO "items" ("id","name","quality") VALUES(2589,'Leinenstoff',1);`,
     `INSERT INTO "items" ("id","name","quality") VALUES(1080,NULL,NULL);`,
-    `INSERT INTO "items" ("id","name","quality") VALUES(3820,'Würgetang',1);`].join("\n");
+    `INSERT INTO "items" ("id","name","quality") VALUES(3820,'Würgetang',1);`,
+    `INSERT INTO "houses" ("id","key","kind") VALUES(1,'Region-PvE - Horde','Horde');`,
+    `INSERT INTO "scans" ("id","house","at","listings","items","data") VALUES(1,1,1796910000,1,1,'{}');`,
+    `INSERT INTO "daily" ("item","house","day","low","last","units","offers","seen") VALUES(2589,1,20797,25,25,40,3,1796910000);`].join("\n");
   const r = await importDump(dump, path);
   assert.equal(r.counts.items, 3);
   const { DatabaseSync } = await import("node:sqlite");
@@ -434,4 +439,46 @@ test("d1-import: after the names from Blizzard, the export merges into items (ga
   assert.deepEqual(raw.prepare("SELECT id, name, quality FROM items ORDER BY id").all().map((x) => [x.id, x.name, x.quality]),
     [[1080, "Kristallglas", 2], [2589, "Leinenstoff", 1], [3820, "Würgetang", 1]]);
   raw.close();
+});
+
+test("d1-import: a file cut exactly at a line ending is caught (tables missing or empty), nothing is kept", async () => {
+  const { importDump } = await import("../scripts/d1-import.mjs");
+  const lines = [...SCHEMA.map((sql) => sql.replace("IF NOT EXISTS ", "").replace(/\s+/g, " ") + ";"),
+    `INSERT INTO "houses" ("id","key","kind") VALUES(1,'Region-PvE - Horde','Horde');`,
+    `INSERT INTO "items" ("id","name","quality") VALUES(2589,'Leinenstoff',1);`,
+    `INSERT INTO "scans" ("id","house","at","listings","items","data") VALUES(1,1,1796910000,1,1,'{}');`,
+    `INSERT INTO "daily" ("item","house","day","low","last","units","offers","seen") VALUES(2589,1,20797,25,25,40,3,1796910000);`];
+  // Reihenfolge wie im echten Export: CREATE houses, items, scans, daily, meta, dann die Zeilen. Hier nach items abgeschnitten.
+  const schema = lines.slice(0, SCHEMA.length);
+  const cases = [
+    [[schema[0], schema[1], lines[SCHEMA.length], lines[SCHEMA.length + 1]], /Tabelle scans fehlt/],
+    [[...schema, lines[SCHEMA.length], lines[SCHEMA.length + 1]], /items hat Zeilen, scans keine/],
+    [[...schema, ...lines.slice(SCHEMA.length, SCHEMA.length + 3)], /scans hat Zeilen, daily keine/],
+  ];
+  for (const [i, [part, why]] of cases.entries()) {
+    const path = join(DIR, `kurz-${i}.db`);
+    await assert.rejects(importDump(part.join("\n") + "\n", path), why);
+    const { DatabaseSync } = await import("node:sqlite");
+    const raw = new DatabaseSync(path);
+    assert.equal(raw.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table'").get().n, 0, "rolled back, not even the tables");
+    raw.close();
+  }
+  const ok = await importDump(lines.join("\n"), join(DIR, "kurz-ok.db"));
+  assert.deepEqual(ok.counts, { houses: 1, items: 1, scans: 1, daily: 1, meta: 0 });
+});
+
+test("body limit: an announced Content-Length over the limit gets 413 before any body arrives", async () => {
+  const { connect } = await import("node:net");
+  const answer = await new Promise((resolve, reject) => {
+    const sock = connect(server.address().port, "127.0.0.1", () => {
+      // Nur der Kopf, kein Körper: Ohne Vorprüfung wartete der Server hier auf die angekündigten Bytes.
+      sock.write(`POST /api/upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${TOKEN}\r\nContent-Length: ${70 * 1024}\r\n\r\n`);
+    });
+    let text = "";
+    sock.on("data", (d) => { text += d; });
+    sock.on("close", () => resolve(text));
+    sock.on("error", reject);
+    setTimeout(() => { sock.destroy(); reject(new Error("keine Antwort ohne Körper")); }, 2000);
+  });
+  assert.match(answer, /^HTTP\/1\.1 413/);
 });

@@ -36,7 +36,8 @@ export const STANDARD = { region: "eu", regelsatz: "PvE", locale: "de_DE" };
 
 // Wartezeiten, in Tests auf 0 gesetzt: Pause vor einer Wiederholung (mal Versuch) und vor dem erneuten Abruf
 // eines Hauses, dessen Gegenstände und Waren aus verschiedenen Ständen kamen.
-export const zeiten = { wiederholungMs: 2000, neuAbrufMs: 60000 };
+// Zeitlimits je Anfrage: Token 30 s, Scans 120 s (30–50 MB). Eine Zeitüberschreitung wird wiederholt.
+export const zeiten = { wiederholungMs: 2000, neuAbrufMs: 60000, tokenTimeoutMs: 30_000, scanTimeoutMs: 120_000 };
 // Liegen die Last-Modified von Gegenständen und Waren weiter auseinander, sind es zwei Stände.
 export const MAX_STAND_ABSTAND = 600;
 
@@ -88,29 +89,38 @@ export function umrechnen({ auctions = [], commodities = [], house, kind, at, at
 // Abruf
 // ---------------------------------------------------------------------------
 
+// Führt tun() bis zu versuche-mal aus. tun wirft mit .final = true, wenn sich Wiederholen nicht lohnt (4xx).
 async function mitWiederholung(tun, versuche = 3) {
   for (let i = 1; ; i++) {
     try {
-      const res = await tun();
-      if ((res.status === 429 || res.status >= 500) && i < versuche) throw new Error("HTTP " + res.status);
-      return res;
+      return await tun();
     } catch (err) {
-      if (i >= versuche) throw err;
+      if (err.final || i >= versuche) throw err;
       await new Promise((r) => setTimeout(r, zeiten.wiederholungMs * i));
     }
   }
 }
+const abrufFehler = (text, final = false) => Object.assign(new Error(text), { final });
+const zeitText = (err, ms) => (err?.name === "TimeoutError" ? `keine Antwort nach ${ms / 1000} s` : err?.message || String(err));
 
 export async function holeToken(region, id = process.env.BLIZZARD_CLIENT_ID, secret = process.env.BLIZZARD_CLIENT_SECRET) {
   if (!id || !secret) throw new Error("BLIZZARD_CLIENT_ID und BLIZZARD_CLIENT_SECRET fehlen in der Umgebung");
   const host = region === "cn" ? "https://oauth.battlenet.com.cn" : "https://oauth.battle.net";
-  const res = await mitWiederholung(() => fetch(host + "/token", {
-    method: "POST",
-    headers: { Authorization: "Basic " + Buffer.from(`${id}:${secret}`).toString("base64"), "Content-Type": "application/x-www-form-urlencoded" },
-    body: "grant_type=client_credentials",
-  }));
-  if (!res.ok) throw new Error(`Token: HTTP ${res.status}`);
-  const data = await res.json();
+  const data = await mitWiederholung(async () => {
+    let res;
+    try {
+      res = await fetch(host + "/token", {
+        method: "POST",
+        headers: { Authorization: "Basic " + Buffer.from(`${id}:${secret}`).toString("base64"), "Content-Type": "application/x-www-form-urlencoded" },
+        body: "grant_type=client_credentials",
+        signal: AbortSignal.timeout(zeiten.tokenTimeoutMs),
+      });
+      if (res.ok) return await res.json();
+    } catch (err) {
+      throw abrufFehler(`Token: ${zeitText(err, zeiten.tokenTimeoutMs)}`);
+    }
+    throw abrufFehler(`Token: HTTP ${res.status}`, !(res.status === 429 || res.status >= 500));
+  });
   if (!data.access_token) throw new Error("Token: keine access_token in der Antwort");
   return data.access_token;
 }
@@ -122,13 +132,20 @@ async function apiGet(token, region, pfad, { namespace, locale, seit } = {}) {
   if (locale) url.searchParams.set("locale", locale);
   const headers = { Authorization: "Bearer " + token };
   if (seit) headers["If-Modified-Since"] = seit;
-  const res = await mitWiederholung(() => fetch(url, { headers }));
-  const lastModified = res.headers.get("last-modified");
-  if (res.status === 304) return { status: 304, daten: null, lastModified, bytes: 0 };
-  // Den Pfad melden, nie die Header (darin steht der Token).
-  if (!res.ok) throw new Error(`${pfad}: HTTP ${res.status}`);
-  const text = await res.text();
-  return { status: 200, daten: JSON.parse(text), lastModified, bytes: Buffer.byteLength(text) };
+  // Den Pfad melden, nie die Header (darin steht der Token). Das Zeitlimit gilt auch fürs Lesen des Körpers.
+  return mitWiederholung(async () => {
+    let res, text;
+    try {
+      res = await fetch(url, { headers, signal: AbortSignal.timeout(zeiten.scanTimeoutMs) });
+      if (res.status === 304) return { status: 304, daten: null, lastModified: res.headers.get("last-modified"), bytes: 0 };
+      if (res.ok) text = await res.text();
+      else await res.arrayBuffer().catch(() => {});
+    } catch (err) {
+      throw abrufFehler(`${pfad}: ${zeitText(err, zeiten.scanTimeoutMs)}`);
+    }
+    if (!res.ok) throw abrufFehler(`${pfad}: HTTP ${res.status}`, !(res.status === 429 || res.status >= 500));
+    return { status: 200, daten: JSON.parse(text), lastModified: res.headers.get("last-modified"), bytes: Buffer.byteLength(text) };
+  });
 }
 
 const unix = (httpDatum) => {
@@ -264,10 +281,14 @@ export async function main(argv = process.argv.slice(2)) {
     maxIds: opt.namenMax ?? 300, cachePath: opt.namenCache ?? process.env.NAMEN_CACHE ?? null });
   const namenZeile = (r) => `Namen: ${r.missingBefore} ohne Namen, ${r.names.length} gefunden, ${r.notFound.length} bei Blizzard unbekannt` +
     (r.skipped ? `, ${r.skipped} erst später wieder (Negativ-Cache)` : "") + `, ${r.written} geschrieben, ${r.requests} Anfragen, ${(r.ms / 1000).toFixed(1)} s` +
+    (r.failed?.length ? `, ${r.failed.length} gescheitert (nächster Lauf)` : "") +
     (r.timedOut ? ", Zeitgrenze erreicht (Rest beim nächsten Lauf)" : "");
-  if (opt.nurNamen) {
-    const r = await namen(true);
+  const namenMelden = (r) => {
     console.log(namenZeile(r));
+    for (const w of r.warnings ?? []) console.error(`Namen: ${w}`);
+  };
+  if (opt.nurNamen) {
+    namenMelden(await namen(true));
     return 0;
   }
   if (opt.out) mkdirSync(resolve(opt.out), { recursive: true });
@@ -300,7 +321,7 @@ export async function main(argv = process.argv.slice(2)) {
   // Fehlende Namen nach den Scans, begrenzt. Scheitert das, bleiben die Scans, wie sie sind.
   if (opt.upload && !opt.ohneNamen && (opt.namenMax ?? 300) > 0) {
     try {
-      console.log(namenZeile(await namen(false)));
+      namenMelden(await namen(false));
     } catch (err) {
       console.error(`Namen: ${err.message} (die Scans sind davon nicht betroffen)`);
     }

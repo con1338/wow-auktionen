@@ -120,6 +120,10 @@ export async function importStatements(source, dbPath) {
       else for await (const chunk of source) run(splitter.push(chunk));
       // Eine abgeschnittene Datei endet mitten in einer Anweisung: dann nichts übernehmen.
       if (splitter.rest()) throw new Error("Die Datei endet mitten in einer Anweisung (abgeschnitten?). Nichts eingespielt.");
+      // Genau an einer Zeilengrenze abgeschnitten fällt das nicht auf; dann fehlen aber hintere Tabellen oder
+      // sind leer, obwohl die vorderen Zeilen haben (der Export schreibt houses, items, scans, daily, meta).
+      const problems = incomplete(db);
+      if (problems.length) throw new Error(`Der Export ist unvollständig (abgeschnitten?): ${problems.join("; ")}. Nichts eingespielt.`);
       db.exec("COMMIT");
     } catch (err) {
       db.exec("ROLLBACK");
@@ -127,11 +131,26 @@ export async function importStatements(source, dbPath) {
     }
     db.exec("PRAGMA journal_mode = WAL");
     const check = db.prepare("PRAGMA integrity_check").get();
-    const counts = Object.fromEntries(TABLES.filter(has).map((t) => [t, db.prepare(`SELECT count(*) AS n FROM ${t}`).get().n]));
+    const counts = countTables(db);
     return { counts, statements, integrity: Object.values(check)[0] };
   } finally {
     db.close();
   }
+}
+
+// Zeilen je erwarteter Tabelle; null, wenn es sie nicht gibt.
+function countTables(db) {
+  const has = (t) => db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?").get(t).n > 0;
+  return Object.fromEntries(TABLES.map((t) => [t, has(t) ? db.prepare(`SELECT count(*) AS n FROM ${t}`).get().n : null]));
+}
+
+function incomplete(db) {
+  const c = countTables(db), problems = [];
+  for (const t of ["houses", "items", "scans", "daily"]) if (c[t] === null) problems.push(`Tabelle ${t} fehlt`);
+  if (c.items > 0 && c.scans === 0) problems.push("items hat Zeilen, scans keine");
+  if (c.scans > 0 && c.daily === 0) problems.push("scans hat Zeilen, daily keine");
+  if (c.scans > 0 && c.houses === 0) problems.push("scans hat Zeilen, houses keine");
+  return problems;
 }
 
 export const importDump = (sqlText, dbPath) => importStatements(sqlText, dbPath);
@@ -161,8 +180,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const started = Date.now();
     const r = await importFile(opt.file, opt.db);
     console.log(`${opt.db}: ${r.statements} Anweisungen eingespielt`);
-    for (const [t, n] of Object.entries(r.counts)) console.log(`  ${t.padEnd(7)} ${n} Zeilen`);
+    for (const [t, n] of Object.entries(r.counts)) console.log(`  ${t.padEnd(7)} ${n === null ? "fehlt" : n + " Zeilen"}`);
     console.log(`Prüfung: ${r.integrity}; ${((Date.now() - started) / 1000).toFixed(1)} s`);
+    // meta steht im Export ganz am Ende. Fehlt sie, kann die Datei mitten in daily abgeschnitten sein, oder die D1
+    // stammt von einem Worker ohne meta (vor Dezember 2026). Das lässt sich hier nicht unterscheiden.
+    if (r.counts.meta === null) console.log("Hinweis: Tabelle meta fehlt im Export. Ist die D1 neuer als dieser Worker, ist die Datei wohl abgeschnitten: Prüfsumme mit dem PC vergleichen (docs/eigener-server.md, B3).");
     if (r.integrity !== "ok") process.exitCode = 1;
   } catch (err) {
     console.error(err.message);

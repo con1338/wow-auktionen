@@ -11,7 +11,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import worker, { checkSnapshot, berlinDay, readerTokens, parseReaderTokens } from "../src/worker.js";
+import worker, { checkSnapshot, checkNames, berlinDay, readerTokens, parseReaderTokens } from "../src/worker.js";
 import { umrechnen, hochladen } from "../scripts/blizzard-abruf.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -46,6 +46,19 @@ test("checkSnapshot: conUI's format passes, broken ones name the problem", () =>
   assert.match(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 5, 1, 1e9]]), D), /Angebote/);
   assert.match(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 1e14, 1, 1]]), D), /Preis/);
   assert.equal(checkSnapshot(snap(N, "Neutral", D, [[1, "x", 1, 1e12, 1e9, 1e7]], 5e7), D), null);
+});
+
+test("checkNames: only [ID, name, quality] with sane values", () => {
+  assert.equal(checkNames({ items: [[2589, "Leinenstoff", 1], [25, "x", null]] }), null);
+  for (const [items, why] of [
+    [[[0, "x", 1]], /ID/], [[[1.5, "x", 1]], /ID/], [[["7", "x", 1]], /ID/], [[[-3, "x", 1]], /ID/],
+    [[[1, "", 1]], /Name/], [[[1, null, 1]], /Name/], [[[1, "x".repeat(201), 1]], /Name/],
+    [[[1, "x", -1]], /Qualität/], [[[1, "x", 10]], /Qualität/], [[[1, "x", "3"]], /Qualität/], [[[1, "x", 2.5]], /Qualität/],
+    [[[1, "x"]], /3 Felder/], [[{ id: 1 }], /3 Felder/],
+  ]) assert.match(checkNames({ items }), why, JSON.stringify(items));
+  assert.match(checkNames({}), /items/);
+  assert.match(checkNames(null), /items/);
+  assert.match(checkNames({ items: Array(100001).fill([1, "x", 1]) }), /items/);
 });
 
 test("berlinDay: the calendar day in Berlin, also in summer time", () => {
@@ -420,6 +433,10 @@ test("dev: names from Blizzard fill only gaps, game names win, nothing is writte
   assert.equal(r.data.written, 1);
   const it = (await call("/api/item/4711")).data.item;
   assert.deepEqual([it.name, it.quality], ["Spielname", 2]);
+  // Eine ID, die kein Scan kennt, legt dieser Weg nicht an.
+  r = await post([[987654, "Gibt es nicht", 1]]);
+  assert.equal(r.data.written, 0);
+  assert.equal((await call("/api/item/987654")).status, 404);
   // Dieselben Namen noch einmal: keine Zeile geschrieben (wichtig für die D1-Grenze).
   r = await post([[1080, "Schwarzes Kristallglas", 2], [2589, "Leinenstoff (API)", 3]]);
   assert.equal(r.data.written, 0);

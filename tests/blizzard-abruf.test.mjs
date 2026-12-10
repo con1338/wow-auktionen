@@ -239,3 +239,41 @@ test("--upload: a broken address stops before any download", async (t) => {
   }
   assert.equal(calls.mock.callCount(), 0);
 });
+
+test("timeouts: a hanging token request or scan download gives up after the time limit, with retries", async (t) => {
+  const before = { ...zeiten };
+  Object.assign(zeiten, { tokenTimeoutMs: 20, scanTimeoutMs: 20 });
+  const keep = setInterval(() => {}, 1000); // AbortSignal.timeout hält den Prozess nicht am Leben
+  const hang = (init) => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+  const calls = { token: 0, scan: 0 };
+  let tokenHangs = true;
+  t.mock.method(globalThis, "fetch", async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.hostname === "oauth.battle.net") {
+      calls.token++;
+      return tokenHangs ? hang(init) : Response.json({ access_token: "a" });
+    }
+    calls.scan++;
+    return hang(init);
+  });
+  const errs = [];
+  t.mock.method(console, "error", (...a) => errs.push(a.join(" ")));
+  t.mock.method(console, "log", () => {});
+  Object.assign(process.env, { BLIZZARD_CLIENT_ID: "id", BLIZZARD_CLIENT_SECRET: "s" });
+  const out = mkdtempSync(join(tmpdir(), "blizzard-abruf-"));
+  try {
+    await assert.rejects(main(["--out", out, "--haeuser", "117:Neutral"]), /Token: keine Antwort nach 0\.02 s/);
+    assert.equal(calls.token, 3, "retried");
+    tokenHangs = false;
+    assert.equal(await main(["--out", out, "--haeuser", "117:Neutral"]), 1);
+    assert.match(errs.join("\n"), /Haus 117 \(Neutral\): .*keine Antwort nach 0\.02 s/);
+    assert.equal(calls.scan, 6, "both endpoints, 3 tries each");
+    assert.deepEqual(readdirSync(out), []);
+  } finally {
+    clearInterval(keep);
+    Object.assign(zeiten, before);
+    rmSync(out, { recursive: true, force: true });
+    delete process.env.BLIZZARD_CLIENT_ID;
+    delete process.env.BLIZZARD_CLIENT_SECRET;
+  }
+});

@@ -349,8 +349,9 @@ export function checkNames(body) {
   return null;
 }
 
-// Namen von Blizzards API: nur dort, wo noch keiner steht (Spiel-Scans gehen vor, und ein späterer Spiel-Scan
-// überschreibt sie). Eine Zeile wird nur geschrieben, wenn sie neu ist oder eine Lücke füllt.
+// Namen von Blizzards API: nur für Gegenstände, die ein Scan schon kennt, und nur dort, wo noch keiner steht
+// (Spiel-Scans gehen vor, und ein späterer Spiel-Scan überschreibt sie). Eine Zeile wird nur geschrieben, wenn
+// sie eine Lücke füllt; unbekannte IDs legt dieser Weg nicht an.
 async function namesUpload(request, env) {
   const text = await request.text();
   if (text.length > 5_000_000) return fail(413, "Liste zu groß");
@@ -362,11 +363,10 @@ async function namesUpload(request, env) {
   }
   const problem = checkNames(body);
   if (problem) return fail(400, "Namen abgelehnt: " + problem);
-  const done = await env.DB.prepare(`INSERT INTO items (id, name, quality)
-    SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')
-    FROM json_each(?1, '$.items') WHERE true
-    ON CONFLICT (id) DO UPDATE SET name = coalesce(items.name, excluded.name), quality = coalesce(items.quality, excluded.quality)
-    WHERE items.name IS NULL OR (items.quality IS NULL AND excluded.quality IS NOT NULL)`).bind(text).run();
+  const done = await env.DB.prepare(`UPDATE items SET name = coalesce(items.name, n.name), quality = coalesce(items.quality, n.quality)
+    FROM (SELECT json_extract(value, '$[0]') AS id, json_extract(value, '$[1]') AS name, json_extract(value, '$[2]') AS quality
+          FROM json_each(?1, '$.items')) AS n
+    WHERE items.id = n.id AND (items.name IS NULL OR (items.quality IS NULL AND n.quality IS NOT NULL))`).bind(text).run();
   return json({ ok: true, items: body.items.length, written: done.meta.changes });
 }
 
