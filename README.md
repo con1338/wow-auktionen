@@ -18,7 +18,8 @@ Ein Addon kann nichts senden und keine Datei schreiben. conUI legt deshalb jeden
 | `public/` | Die Seite (HTML, CSS, JS ohne Bibliotheken). Enthält keine Daten; die kommen nach der Anmeldung von `/api/`. |
 | `uploader/ah-uploader.ps1` | Der Uploader. Läuft mit dem Windows PowerShell, das in Windows steckt. |
 | `uploader/einrichten.ps1` | Legt `uploader/config.json` mit einem neuen Token an und richtet den Autostart ein. |
-| `tests/` | `npm test`: Worker gegen eine lokale D1 (wrangler dev), Uploader gegen eine nachgebaute EldoUI.lua. |
+| `scripts/blizzard-abruf.mjs` | Holt die Auktionshäuser über Blizzards Web-API und rechnet sie in conUI's Format um (siehe unten). |
+| `tests/` | `npm test`: Worker gegen eine lokale D1 (wrangler dev), Uploader gegen eine nachgebaute EldoUI.lua, Umrechnung der API-Daten. |
 | `wrangler.jsonc` | Cloudflare: Worker `wow-auktionen`, Seiten aus `public/`, D1-Datenbank `wow-auktionen`. |
 
 ## Einrichten (einmal)
@@ -85,6 +86,10 @@ Die Seite fragt einmal nach dem Token und merkt sich die Anmeldung ein Jahr (Coo
 
 Nur den JSON-Text aus `EldoUIAuctionExport`: das Haus (z. B. `Region-PvE - Neutral`), die Zeit des Scans und pro Gegenstand ID, Name, Qualität, niedrigsten Stückpreis, Stück und Angebote. Keinen Konto- oder Ordnernamen, keinen Charakternamen. Das Token geht nur im `Authorization`-Header an deine eigene Worker-Adresse.
 
+## Über Blizzards Web-API (in Arbeit)
+
+Die drei Häuser lassen sich auch ohne Spiel holen: `scripts/blizzard-abruf.mjs` fragt die Game-Data-API von Blizzard (`dynamic-forever-eu`) und macht aus jedem Haus einen Scan im selben Format und mit demselben Schlüssel wie conUI (`Region-PvE - Alliance`, `- Horde`, `- Neutral`). Es braucht einen eigenen API-Client von Blizzard (`BLIZZARD_CLIENT_ID`, `BLIZZARD_CLIENT_SECRET`) und schreibt mit `--out <ordner>` Dateien oder schickt mit `--upload <worker-url>` (und `AH_TOKEN`) an den Worker. Noch läuft es nicht von selbst, und der Worker unterscheidet API- und Spiel-Scans noch nicht. Was die API liefert, welche Haus-IDs wozu gehören und was der Worker dafür noch braucht: [docs/blizzard-api.md](docs/blizzard-api.md).
+
 ## Optional: Cloudflare Access
 
 Statt (oder zusätzlich zu) der Anmeldung mit dem Token kann Cloudflare Access die Seite nur für deine E-Mail öffnen (Worker › *Settings* › *Domains & Routes* › workers.dev › *Cloudflare Access*). Der Uploader kommt dann nicht mehr durch, außer der Pfad `/api/upload` bekommt in der Access-Anwendung eine *Bypass*-Regel; den Token prüft der Worker dort weiterhin.
@@ -93,6 +98,6 @@ Statt (oder zusätzlich zu) der Anmeldung mit dem Token kann Cloudflare Access d
 
 ```powershell
 npm install
-npm test          # Worker + lokale D1 + Uploader
+npm test          # Worker + lokale D1 + Uploader (nur Windows) + API-Umrechnung
 npm run dev       # http://127.0.0.1:8787, Token aus .dev.vars (AH_TOKEN=...)
 ```

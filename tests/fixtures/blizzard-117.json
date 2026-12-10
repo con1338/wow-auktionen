@@ -1,0 +1,39 @@
+{
+ "_hinweis": "Von Hand gekürzter Ausschnitt aus /data/wow/ruleset/2/auctions/117 (+ /commodities), dynamic-forever-eu, Last-Modified Thu, 10 Dec 2026 14:37:13 GMT. Ein Gebots-Eintrag ohne Sofortkauf stammt aus Haus 111 (117 hatte keinen). Die Auktion 900000001 (Haustier im Käfig, Item 82800) ist erfunden: Die echten Daten enthielten keins. Die API nennt keine Verkäufer.",
+ "lastModified": "Thu, 10 Dec 2026 14:37:13 GMT",
+ "auctions": [
+  {"id":547835757,"item":{"id":727,"bonus_lists":[12920]},"buyout":400,"quantity":1,"time_left":"LONG"},
+  {"id":548098862,"item":{"id":727,"bonus_lists":[12726]},"buyout":2000,"quantity":1,"time_left":"LONG"},
+  {"id":549572204,"item":{"id":727,"bonus_lists":[12720]},"buyout":2000,"quantity":1,"time_left":"VERY_LONG"},
+  {"id":542725431,"item":{"id":3193,"context":1,"bonus_lists":[12726],"modifiers":[{"type":28,"value":5240}]},"buyout":2988,"quantity":1,"time_left":"LONG"},
+  {"id":539399920,"item":{"id":16685,"context":1,"modifiers":[{"type":28,"value":5248}]},"buyout":74990,"quantity":1,"time_left":"LONG"},
+  {"id":534456727,"item":{"id":15297},"buyout":100,"quantity":1,"time_left":"LONG"},
+  {"id":536438987,"item":{"id":15285},"buyout":9000,"quantity":1,"time_left":"LONG"},
+  {"id":545527713,"item":{"id":14465},"buyout":42900,"quantity":1,"time_left":"VERY_LONG"},
+  {"id":542942353,"item":{"id":13133},"buyout":304700,"quantity":1,"time_left":"LONG"},
+  {"id":545767278,"item":{"id":3937},"buyout":2599,"quantity":1,"time_left":"SHORT"},
+  {"id":534418504,"item":{"id":25,"context":75},"buyout":9000,"quantity":1,"time_left":"LONG"},
+  {"id":545259162,"item":{"id":10577},"bid":29616,"buyout":37020,"quantity":1,"time_left":"VERY_LONG"},
+  {"id":534062246,"item":{"id":10573,"context":1,"modifiers":[{"type":28,"value":5245}]},"bid":50000,"buyout":129700,"quantity":1,"time_left":"LONG"},
+  {"id":539996064,"item":{"id":1933},"bid":889,"quantity":1,"time_left":"LONG"},
+  {"id":900000001,"item":{"id":82800,"modifiers":[{"type":3,"value":39},{"type":4,"value":16842753},{"type":5,"value":1},{"type":6,"value":1}]},"buyout":50000,"quantity":1,"time_left":"LONG"}
+ ],
+ "commodities": [
+  {"id":534799398,"item":{"id":1080},"quantity":1,"unit_price":1490,"time_left":"LONG"},
+  {"id":534863456,"item":{"id":1080},"quantity":19,"unit_price":1450,"time_left":"LONG"},
+  {"id":547397571,"item":{"id":1080},"quantity":6,"unit_price":1450,"time_left":"VERY_LONG"},
+  {"id":547947963,"item":{"id":1080},"quantity":2,"unit_price":1450,"time_left":"LONG"},
+  {"id":550520392,"item":{"id":1080},"quantity":49,"unit_price":1450,"time_left":"MEDIUM"},
+  {"id":550615886,"item":{"id":1080},"quantity":1,"unit_price":1435,"time_left":"LONG"},
+  {"id":549741897,"item":{"id":1179},"quantity":2,"unit_price":99,"time_left":"LONG"},
+  {"id":549938245,"item":{"id":1179},"quantity":10,"unit_price":98,"time_left":"VERY_LONG"},
+  {"id":550404471,"item":{"id":1179},"quantity":2,"unit_price":98,"time_left":"VERY_LONG"},
+  {"id":547365213,"item":{"id":1478},"quantity":1,"unit_price":100,"time_left":"VERY_LONG"},
+  {"id":549382140,"item":{"id":1478},"quantity":1,"unit_price":99,"time_left":"LONG"},
+  {"id":550024921,"item":{"id":1478},"quantity":1,"unit_price":99,"time_left":"MEDIUM"},
+  {"id":550504088,"item":{"id":1478},"quantity":11,"unit_price":495,"time_left":"LONG"},
+  {"id":541936024,"item":{"id":537},"quantity":1,"unit_price":200,"time_left":"LONG"},
+  {"id":549574946,"item":{"id":724},"quantity":1,"unit_price":2520,"time_left":"LONG"},
+  {"id":550536707,"item":{"id":771},"quantity":1,"unit_price":100,"time_left":"MEDIUM"}
+ ]
+}

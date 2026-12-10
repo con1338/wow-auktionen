@@ -10,6 +10,7 @@ import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import worker, { checkSnapshot, berlinDay } from "../src/worker.js";
+import { umrechnen, hochladen } from "../scripts/blizzard-abruf.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const TMP = join(ROOT, "tests", "tmp");
@@ -230,6 +231,23 @@ test("dev: a full-size scan (7,000 items) in one upload", async () => {
   const one = await call("/api/item/100005");
   const horde = one.data.houses.find((h) => h.kind === "Horde");
   assert.deepEqual([horde.at, horde.present, one.data.days.at(-1)[6]], [at + 900, 1, at]);
+});
+
+test("dev: a scan from the Blizzard API (scripts/blizzard-abruf.mjs) goes in like a game scan", async () => {
+  const fixture = JSON.parse(readFileSync(join(ROOT, "tests", "fixtures", "blizzard-117.json"), "utf8"));
+  const house = "Region-API - Neutral", at = D + 42 * 86400;
+  const scan = umrechnen({ auctions: fixture.auctions, commodities: fixture.commodities, house, kind: "Neutral", at });
+  const r = await hochladen(BASE, TOKEN, scan);
+  assert.deepEqual([r.ok, r.items, r.written.days], [true, 17, 17]);
+  const item = await call("/api/item/1080");
+  assert.equal(item.data.item.name, null, "no name from the API, none invented");
+  assert.deepEqual(item.data.days[0].slice(2, 6), [1435, 1435, 78, 6]);
+  // Ein zusätzliches Feld (z. B. für die Herkunft des Scans) lässt der heutige Worker durch und speichert es mit.
+  const extra = await upload({ ...scan, at: at + 3600, src: "api" });
+  assert.equal(extra.status, 200, extra.text);
+  const stored = await call(`/api/scan?house=${r.house}`);
+  assert.equal(stored.data.src, "api");
+  await assert.rejects(hochladen(BASE, "falsch-falsch-falsch-falsch", scan), /HTTP 401/);
 });
 
 test("dev: the uploader sends a scan from an EldoUI.lua (Windows)", { skip: process.platform !== "win32" }, async () => {
