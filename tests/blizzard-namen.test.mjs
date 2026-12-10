@@ -4,7 +4,7 @@
 //   npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fetchNames, fillNames, searchNamespace, germanName, qualityOf, apiFetch, saveMissing, timing, POST_CHUNK } from "../scripts/blizzard-namen.mjs";
@@ -155,6 +155,12 @@ test("names: the negative cache is written atomically; a leftover .neu file is r
     saveMissing(cachePath, { 7: NOW });
     assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")), { v: 1, missing: { 7: NOW } });
     assert.ok(!existsSync(cachePath + ".neu"));
+    // Eine .neu, die sich nicht beschreiben lässt (im Betrieb: von root, hier ein Verweis auf /proc/version),
+    // wird vorher entfernt statt durch sie hindurch zu schreiben.
+    symlinkSync("/proc/version", cachePath + ".neu");
+    saveMissing(cachePath, { 8: NOW });
+    assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")), { v: 1, missing: { 8: NOW } });
+    saveMissing(cachePath, { 7: NOW });
     // .neu lässt sich nicht ersetzen (hier: ein Ordner mit Inhalt): die alte Datei bleibt ganz, der Lauf geht weiter.
     mkdirSync(cachePath + ".neu");
     writeFileSync(join(cachePath + ".neu", "x"), "");
