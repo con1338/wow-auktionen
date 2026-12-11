@@ -54,7 +54,7 @@ export function badFiles() {
     "data-letters": b(replaceOnce(ex, "2772,,,,,900,950\n", "2772,,,,,900,95e\n")),
     "data-empty-line": b(replaceOnce(ex, "2772,,,,,900,950\n", "2772,,,,,900,950\n\n")),
     "items-wrong": b(replaceOnce(ex, "items = 3,", "items = 4,")),
-    "nul": b(replaceOnce(ex, "2772,,,,,900,950\n", "2772,,,,,900,950\0\n")),
+    "zero-byte": b(replaceOnce(ex, "2772,,,,,900,950\n", "2772,,,,,900,950\0\n")),
     "crlf": b(ex.replace(/\n/g, "\r\n")),
     "bom": Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), b(ex)]),
     "half-plus-end": b(ex.slice(0, ex.indexOf("14047,")) + "-- end\n"),
