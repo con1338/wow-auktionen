@@ -11,9 +11,9 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-// Reservierte Gerätenamen unter Windows, auch mit Endung (nul.lua) und in jeder Schreibweise. Maßgeblich ist der
-// Teil vor dem ersten Punkt, ohne Leerzeichen am Ende.
-const RESERVED = new Set(["con", "prn", "aux", "nul", ...[...Array(10).keys()].flatMap((n) => [`com${n}`, `lpt${n}`])]);
+// Reservierte Gerätenamen unter Windows (auch conin$, conout$ und com¹–³, lpt¹–³), auch mit Endung (nul.lua) und in
+// jeder Schreibweise. Maßgeblich ist der Teil vor dem ersten Punkt, ohne Leerzeichen am Ende.
+const RESERVED = new Set(["con", "prn", "aux", "nul", "conin$", "conout$", ...[..."0123456789¹²³"].flatMap((n) => [`com${n}`, `lpt${n}`])]);
 
 // Die Probleme eines Pfads (mit / getrennt) unter Windows, leer, wenn er passt.
 export function windowsProblems(path) {
@@ -72,7 +72,7 @@ test("repo: the check catches reserved names, forbidden characters, trailing dot
   // Gegenprobe mit dem Namen, der Git for Windows scheitern ließ.
   assert.match(checkPaths(["tests/fixtures/marketdata-bad/nul.lua"]).join("\n"), /tests\/fixtures\/marketdata-bad\/nul\.lua: .*reservierter Name/);
   for (const bad of ["CON", "a/prn.txt", "Aux.tar.gz", "x/COM1.lua", "lpt9", "com0.md", "nul .lua", "a/b<c", "a:b", 'a"b', "a|b", "a?b", "a*b",
-    "a\\b", "a\tb", "a\x01b", "dir./x", "x/datei ", "datei."]) {
+    "a\\b", "a\tb", "a\x01b", "dir./x", "x/datei ", "datei.", "conout$.log", "CONIN$", "com¹.txt", "x/LPT³"]) {
     assert.notDeepEqual(checkPaths([bad]), [], bad);
   }
   for (const ok of ["zero-byte.lua", "nullwert.lua", "console.md", "auxiliary/x", "com10.lua", "lpt.md", "a.b.c", "tests/fixtures/x.lua"]) {
