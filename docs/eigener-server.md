@@ -385,6 +385,14 @@ systemctl restart wow-auktionen.service
 
 **Die Domain zeigt 502:** Der Tunnel steht, der Server antwortet nicht. `systemctl status wow-auktionen.service` und lokal mit `curl` prüfen (B2). Im Tunnel unter *Routes* muss die *Service URL* `http://127.0.0.1:8787` sein (mit `http://`, nicht https).
 
+**`einrichten.ps1 -Autostart` meldet „Zugriff verweigert“** (B5): Die Aufgabe „WoW Auktionen Uploader“ wurde wohl früher aus einer PowerShell mit Administratorrechten angelegt, und ohne diese Rechte lässt sie sich nicht ändern. Der Uploader läuft dann weiter: Das Skript startet die bisherige Aufgabe wieder oder, wenn das nicht geht, den Uploader direkt bis zur Abmeldung, und sagt es. Zum Ändern eine PowerShell mit Rechtsklick › *Als Administrator ausführen* öffnen, mit `whoami` prüfen, dass dort derselbe Benutzer angemeldet ist, und den Befehl wiederholen (den Pfad zeigt die Meldung):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "<Pfad zum Repo>\uploader\einrichten.ps1" -Autostart
+```
+
+Stimmt die bestehende Aufgabe schon (dasselbe Skript, derselbe Ordner, derselbe Benutzer), ändert `-Autostart` nichts an ihr und startet nur den Uploader neu; dafür braucht es keine Administratorrechte.
+
 **Cookie ohne `Secure`** (in den Entwicklerwerkzeugen des Browsers zu sehen): `TRUST_PROXY=1` fehlt oder der Server wurde danach nicht neu gestartet. Die Anmeldung klappt auch so, das Cookie ginge dann nur auch über http mit.
 
 ## Alte Cloudflare-Seite abbauen

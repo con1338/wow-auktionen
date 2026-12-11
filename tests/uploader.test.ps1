@@ -5,7 +5,8 @@
 # zwischen anderen Variablen, mehrere Häuser, kein Block, ein abgeschnittener Block; das Protokoll ohne Kontoordner;
 # die Adresse (nur https); die Prüfung der Data.lua (Beispiel und Renderer-Datei angenommen, jede Datei in
 # tests/fixtures/marketdata-bad abgelehnt) und ihre Obergrenzen; atomares Schreiben; Update-Marktdaten mit nachgebautem
-# Abruf (auch 302 und zu groß); 403 beim Upload (nur die Meldung des Servers heißt Lesezugang).
+# Abruf (auch 302 und zu groß); 403 beim Upload (nur die Meldung des Servers heißt Lesezugang); einrichten.ps1 -Autostart
+# (Vergleich mit der bestehenden Aufgabe, Zugriff verweigert, der Uploader bleibt nie gestoppt zurück).
 $ErrorActionPreference = "Stop"
 . ([System.IO.Path]::Combine($PSScriptRoot, "..", "uploader", "ah-uploader.ps1"))
 
@@ -282,6 +283,124 @@ try {
   Check "upload 500: the scan stays open" (-not (Invoke-Datei $config $saved ([ref]$sent) 6>$null) -and $sent.Count -eq 0)
 } finally {
   Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ---------------------------------------------------------------------------
+# einrichten.ps1 -Autostart: Vergleich mit der bestehenden Aufgabe und Fehlerbehandlung (Aufgabenplanung nachgebaut)
+# ---------------------------------------------------------------------------
+# In einem eigenen Gültigkeitsbereich: einrichten.ps1 hat eigene Variablen ($Konfig, $Skript, ...). Geladen wird eine
+# Kopie in einem Temp-Ordner: Liefe der Hauptteil doch (Wächter fürs Dot-Sourcing kaputt), legte er dort eine
+# config.json an, nie in uploader/.
+$einrichtenDir = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "einrichten-test-" + [guid]::NewGuid())
+[void][System.IO.Directory]::CreateDirectory($einrichtenDir)
+Copy-Item -LiteralPath ([System.IO.Path]::Combine($PSScriptRoot, "..", "uploader", "einrichten.ps1")) -Destination $einrichtenDir
+try {
+& {
+  . ([System.IO.Path]::Combine($einrichtenDir, "einrichten.ps1"))
+  # Der Wächter: nur die Funktionen geladen, der Hauptteil (config.json, Token, Aufgabe) lief nicht.
+  Check "einrichten: dot-sourcing runs nothing" (-not (Get-Variable -Name changed -Scope 0 -ErrorAction SilentlyContinue) -and
+    -not [System.IO.File]::Exists([System.IO.Path]::Combine($einrichtenDir, "config.json")))
+  Check "einrichten: the functions are there" ((Test-Path function:Install-Autostart) -and (Test-Path function:Test-AufgabeGleich))
+  $exe = "C:\Windows\System32\conhost.exe"
+  $arg = '--headless "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "C:\wow-auktionen\uploader\ah-uploader.ps1"'
+  $soll = @{ Execute = $exe; Arguments = $arg; WorkingDirectory = "C:\wow-auktionen\uploader"; User = "PC\Anna" }
+  function New-Aufgabe($execute = $exe, $arguments = $arg, $dir = "C:\wow-auktionen\uploader", $user = "PC\Anna", $runLevel = "Limited",
+      $trigger = "MSFT_TaskLogonTrigger", $triggerUser = "PC\Anna", [int]$actions = 1) {
+    $action = [pscustomobject]@{ Execute = $execute; Arguments = $arguments; WorkingDirectory = $dir }
+    return [pscustomobject]@{
+      Actions = @(1..$actions | ForEach-Object { $action })
+      Principal = [pscustomobject]@{ UserId = $user; RunLevel = $runLevel }
+      Triggers = @([pscustomobject]@{ CimClass = [pscustomobject]@{ CimClassName = $trigger }; UserId = $triggerUser })
+      Description = "irgendwas"
+    }
+  }
+  Check "task: the same" (Test-AufgabeGleich (New-Aufgabe) $soll)
+  Check "task: the same with user without domain, folder with \, other case of the program" `
+    (Test-AufgabeGleich (New-Aufgabe -execute $exe.ToUpper() -dir "c:\wow-auktionen\uploader\" -user "anna" -triggerUser "ANNA") $soll)
+  Check "task: other script" (-not (Test-AufgabeGleich (New-Aufgabe -arguments $arg.Replace("ah-uploader.ps1", "alt.ps1")) $soll))
+  Check "task: other folder" (-not (Test-AufgabeGleich (New-Aufgabe -dir "D:\alt\uploader") $soll))
+  Check "task: other arguments" (-not (Test-AufgabeGleich (New-Aufgabe -arguments $arg.Replace(" -WindowStyle Hidden", "")) $soll))
+  Check "task: other program" (-not (Test-AufgabeGleich (New-Aufgabe -execute "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe") $soll))
+  Check "task: arguments differing only in case are the same" (Test-AufgabeGleich (New-Aufgabe -arguments $arg.Replace("C:\wow-auktionen", "c:\WOW-Auktionen")) $soll)
+  Check "task: other user" (-not (Test-AufgabeGleich (New-Aufgabe -user "PC\Ben" -triggerUser "PC\Ben") $soll))
+  Check "task: other user only in the trigger" (-not (Test-AufgabeGleich (New-Aufgabe -triggerUser "PC\Ben") $soll))
+  Check "task: other user only in the principal" (-not (Test-AufgabeGleich (New-Aufgabe -user "PC\Ben") $soll))
+  Check "task: run level highest" (-not (Test-AufgabeGleich (New-Aufgabe -runLevel "Highest") $soll))
+  Check "task: not at logon" (-not (Test-AufgabeGleich (New-Aufgabe -trigger "MSFT_TaskTimeTrigger") $soll))
+  Check "task: two actions" (-not (Test-AufgabeGleich (New-Aufgabe -actions 2) $soll))
+  Check "task: none" (-not (Test-AufgabeGleich $null $soll))
+
+  $verweigert = New-Object System.UnauthorizedAccessException "Zugriff verweigert"
+  Check "access denied: UnauthorizedAccessException" (Test-ZugriffVerweigert (New-Object System.Management.Automation.ErrorRecord $verweigert, "x", "PermissionDenied", $null))
+  Check "access denied: HRESULT in the error id" (Test-ZugriffVerweigert (New-Object System.Management.Automation.ErrorRecord (New-Object Exception "x"), "HRESULT 0x80070005,Register-ScheduledTask", "NotSpecified", $null))
+  Check "access denied: not for other errors" (-not (Test-ZugriffVerweigert (New-Object System.Management.Automation.ErrorRecord (New-Object Exception "x"), "y", "InvalidOperation", $null)))
+
+  # Die Aufgabenplanung nachgebaut: Funktionen gehen in PowerShell vor cmdlets.
+  $script:aufrufe = New-Object System.Collections.ArrayList
+  $script:vorhanden = $null
+  $script:registerFehler = $null
+  $script:startFehler = $false
+  $script:direktFehler = $false
+  $script:direkt = $null
+  function Start-Process($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle) {
+    [void]$script:aufrufe.Add("direkt")
+    if ($script:direktFehler) { throw "Start-Process geht nicht" }
+    $script:direkt = @{ FilePath = $FilePath; ArgumentList = $ArgumentList; WorkingDirectory = $WorkingDirectory; WindowStyle = $WindowStyle }
+  }
+  function Get-ScheduledTask { [void]$script:aufrufe.Add("get"); return $script:vorhanden }
+  function Register-ScheduledTask { [void]$script:aufrufe.Add("register"); if ($script:registerFehler) { throw $script:registerFehler } }
+  function Start-ScheduledTask { [void]$script:aufrufe.Add("start"); if ($script:startFehler) { throw "Start geht nicht" } }
+  function Stop-Uploader { [void]$script:aufrufe.Add("stop") }
+  $teile = @{ Soll = $soll; Action = "a"; Trigger = "t"; Settings = "s"; Principal = "p" }
+  function Invoke-Fall($vorhanden, $registerFehler = $null, [bool]$startFehler = $false, [bool]$direktFehler = $false) {
+    $script:aufrufe.Clear()
+    $script:vorhanden = $vorhanden
+    $script:registerFehler = $registerFehler
+    $script:startFehler = $startFehler
+    $script:direktFehler = $direktFehler
+    $script:direkt = $null
+    $out = @(Install-Autostart $teile 6>&1)
+    return @{
+      Code = @($out | Where-Object { $_ -is [int] })
+      Text = (@($out | Where-Object { $_ -isnot [int] } | ForEach-Object { "$_" }) -join "`n")
+      Aufrufe = ($script:aufrufe -join ",")
+    }
+  }
+
+  $r = Invoke-Fall (New-Aufgabe)
+  Check "autostart unchanged: not registered again, restarted" ($r.Code.Count -eq 1 -and $r.Code[0] -eq 0 -and $r.Aufrufe -eq "get,stop,start") "$($r.Aufrufe) $($r.Code)"
+  Check "autostart unchanged: says so" ($r.Text -match 'besteht schon unverändert, Uploader neu gestartet') $r.Text
+  $r = Invoke-Fall (New-Aufgabe -dir "D:\alt")
+  Check "autostart changed: registered and started" ($r.Code[0] -eq 0 -and $r.Aufrufe -eq "get,stop,register,start" -and $r.Text -match 'eingerichtet und gestartet') "$($r.Aufrufe) $($r.Text)"
+  $r = Invoke-Fall $null
+  Check "autostart new: registered and started" ($r.Code[0] -eq 0 -and $r.Aufrufe -eq "get,stop,register,start")
+  $r = Invoke-Fall (New-Aufgabe -dir "D:\alt") $verweigert
+  Check "autostart denied: exit code 1, the old task runs again" ($r.Code[0] -eq 1 -and $r.Aufrufe -eq "get,stop,register,start") "$($r.Aufrufe) $($r.Code)"
+  Check "autostart denied: says what to do" ($r.Text -match 'Zugriff verweigert' -and $r.Text -match 'Als Administrator ausführen' -and $r.Text -match 'whoami' -and
+    $r.Text -match 'einrichten\.ps1" -Autostart' -and $r.Text -match 'PC\\Anna' -and $r.Text -match 'wieder gestartet') $r.Text
+  $r = Invoke-Fall (New-Aufgabe -dir "D:\alt") $verweigert $true
+  Check "autostart denied, task start fails: the old task's action is started directly" ($r.Code[0] -eq 1 -and $r.Aufrufe -eq "get,stop,register,start,direkt" -and
+    $r.Text -match 'Als Administrator ausführen' -and $r.Text -match 'Uploader direkt gestartet \(läuft bis zur Abmeldung; danach übernimmt die Aufgabe\)' -and
+    $script:direkt.FilePath -eq $exe -and $script:direkt.ArgumentList -eq $arg -and $script:direkt.WorkingDirectory -eq "D:\alt" -and $script:direkt.WindowStyle -eq "Hidden") "$($r.Aufrufe) $($r.Text)"
+  $r = Invoke-Fall (New-Aufgabe -dir "D:\alt") $verweigert $true $true
+  Check "autostart denied, task and direct start fail: says the uploader is not running" ($r.Code[0] -eq 1 -and $r.Aufrufe -eq "get,stop,register,start,direkt" -and
+    $r.Text -match 'läuft gerade nicht.*nächsten Windows-Anmeldung' -and $r.Text -notmatch 'direkt gestartet') $r.Text
+  $r = Invoke-Fall $null "Etwas anderes ging schief"
+  Check "autostart new, other error: no admin hint, started directly without a task" ($r.Code[0] -eq 1 -and $r.Aufrufe -eq "get,stop,register,direkt" -and
+    $r.Text -match 'Etwas anderes ging schief' -and $r.Text -notmatch 'Administrator' -and $r.Text -match 'eine Aufgabe für die nächste Anmeldung gibt es nicht' -and
+    $script:direkt.WorkingDirectory -eq "C:\wow-auktionen\uploader") "$($r.Aufrufe) $($r.Text)"
+  $r = Invoke-Fall $null "Etwas anderes ging schief" $false $true
+  Check "autostart new, other error, direct start fails: how to start by hand" ($r.Code[0] -eq 1 -and $r.Text -match 'Von Hand starten' -and $r.Text -match 'ah-uploader\.ps1') $r.Text
+  $r = Invoke-Fall (New-Aufgabe) $null $true
+  Check "autostart unchanged, start fails: started directly, exit code 1" ($r.Code[0] -eq 1 -and $r.Aufrufe -eq "get,stop,start,direkt" -and $r.Text -match 'direkt gestartet') "$($r.Aufrufe) $($r.Text)"
+  $r = Invoke-Fall (New-Aufgabe) $null $true $true
+  Check "autostart unchanged, both starts fail: not running until the next logon" ($r.Code[0] -eq 1 -and $r.Text -match 'läuft gerade nicht.*nächsten Windows-Anmeldung') $r.Text
+  $r = Invoke-Fall $null $null $true
+  Check "autostart new, start fails: started directly, exit code 1" ($r.Code[0] -eq 1 -and $r.Aufrufe -eq "get,stop,register,start,direkt" -and
+    $r.Text -match 'eingerichtet, ließ sich aber nicht gleich starten' -and $r.Text -match 'danach übernimmt die Aufgabe') "$($r.Aufrufe) $($r.Text)"
+}
+} finally {
+  Remove-Item -LiteralPath $einrichtenDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host ("Uploader: {0} passed, {1} failed" -f $script:passed, $script:failed)
