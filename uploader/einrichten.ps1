@@ -58,7 +58,8 @@ function Get-KurzName([string]$user) {
 }
 
 # Ob eine bestehende Aufgabe in allem Wichtigen dem Soll entspricht: genau eine Aktion mit demselben Programm,
-# denselben Argumenten und demselben Arbeitsordner, derselbe Benutzer mit RunLevel Limited, genau ein Trigger bei der
+# denselben Argumenten und demselben Arbeitsordner (alles ohne Rücksicht auf Groß-/Kleinschreibung: die Schreibweise
+# der Pfade hängt am cd beim Einrichten), derselbe Benutzer mit RunLevel Limited, genau ein Trigger bei der
 # Anmeldung dieses Benutzers. Die Beschreibung und die Einstellungen zählen nicht.
 # $soll: @{ Execute; Arguments; WorkingDirectory; User }
 function Test-AufgabeGleich($task, $soll) {
@@ -67,7 +68,7 @@ function Test-AufgabeGleich($task, $soll) {
   if ($actions.Count -ne 1) { return $false }
   $a = $actions[0]
   if (-not [string]::Equals([string]$a.Execute, [string]$soll.Execute, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
-  if (-not [string]::Equals([string]$a.Arguments, [string]$soll.Arguments, [System.StringComparison]::Ordinal)) { return $false }
+  if (-not [string]::Equals([string]$a.Arguments, [string]$soll.Arguments, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
   $dirIst = ([string]$a.WorkingDirectory).TrimEnd('\', '/')
   $dirSoll = ([string]$soll.WorkingDirectory).TrimEnd('\', '/')
   if (-not [string]::Equals($dirIst, $dirSoll, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
@@ -96,22 +97,53 @@ function Test-ZugriffVerweigert($err) {
   return $false
 }
 
+# Startet den Uploader direkt (ohne Aufgabenplanung), mit Programm, Argumenten und Ordner einer Aufgabenaktion:
+# conhost --headless, also ohne Fenster, als derselbe Benutzer. Läuft bis zur Abmeldung; der Mutex im Uploader
+# verhindert eine zweite Instanz. Gibt $true zurück, wenn der Start geklappt hat.
+function Start-UploaderDirekt($aktion) {
+  if (-not $aktion -or -not $aktion.Execute) { return $false }
+  try {
+    $p = @{ FilePath = [string]$aktion.Execute; WindowStyle = "Hidden" }
+    if ($aktion.Arguments) { $p.ArgumentList = [string]$aktion.Arguments }
+    if ($aktion.WorkingDirectory) { $p.WorkingDirectory = [string]$aktion.WorkingDirectory }
+    Start-Process @p
+    return $true
+  } catch {
+    Write-Host ("Direkter Start ging auch nicht: {0}" -f $_.Exception.Message)
+    return $false
+  }
+}
+
+# Wenn die Aufgabe nicht gestartet werden konnte: den Uploader direkt starten, sonst sagen, dass er nicht läuft.
+# $aktion: woraus direkt gestartet wird; $aufgabe: ob es eine Aufgabe gibt, die ihn bei der nächsten Anmeldung startet.
+function Start-Ersatz($aktion, [bool]$aufgabe) {
+  if (Start-UploaderDirekt $aktion) {
+    if ($aufgabe) { Write-Host "Uploader direkt gestartet (läuft bis zur Abmeldung; danach übernimmt die Aufgabe)." }
+    else { Write-Host "Uploader direkt gestartet (läuft bis zur Abmeldung; eine Aufgabe für die nächste Anmeldung gibt es nicht)." }
+    return
+  }
+  if ($aufgabe) { Write-Host "Der Uploader läuft gerade nicht; er startet bei der nächsten Windows-Anmeldung wieder." }
+  else {
+    Write-Host "Der Uploader läuft gerade nicht. Von Hand starten (läuft, bis das Fenster geschlossen wird):"
+    Write-Host ("  powershell -NoProfile -ExecutionPolicy Bypass -File `"{0}`"" -f $Skript)
+  }
+}
+
 # Richtet die Aufgabe ein (oder lässt sie, wenn sie schon stimmt) und startet den Uploader. Gibt den Exit-Code zurück.
-# Den laufenden Uploader beendet erst der Schritt unmittelbar davor; schlägt das Einrichten fehl, wird die bisherige
-# Aufgabe wieder gestartet: Der Uploader bleibt nie gestoppt zurück, ohne dass es dasteht.
-# $teile: @{ Soll; Action; Trigger; Settings; Principal }
+# Den laufenden Uploader beendet erst der Schritt unmittelbar davor; schlägt das Einrichten oder der Start fehl, wird
+# die bisherige Aufgabe wieder gestartet oder der Uploader direkt: Er bleibt nie gestoppt zurück, ohne dass es dasteht.
+# $teile: @{ Soll; Action; Trigger; Settings; Principal } (Soll: Execute, Arguments, WorkingDirectory, User)
 function Install-Autostart($teile) {
-  $log = $Protokolldatei
   $vorhanden = Get-ScheduledTask -TaskName $Aufgabe -ErrorAction SilentlyContinue
   if ($vorhanden -and (Test-AufgabeGleich $vorhanden $teile.Soll)) {
     Stop-Uploader
     try {
       Start-ScheduledTask -TaskName $Aufgabe
-      Write-Host "Aufgabe '$Aufgabe' besteht schon unverändert, Uploader neu gestartet. Protokoll: $log"
+      Write-Host "Aufgabe '$Aufgabe' besteht schon unverändert, Uploader neu gestartet. Protokoll: $Protokolldatei"
       return 0
     } catch {
       Write-Host ("Aufgabe '{0}' besteht unverändert, ließ sich aber nicht starten: {1}" -f $Aufgabe, $_.Exception.Message)
-      Write-Host "Der Uploader läuft gerade nicht; er startet bei der nächsten Windows-Anmeldung wieder."
+      Start-Ersatz $teile.Soll $true
       return 1
     }
   }
@@ -131,20 +163,17 @@ function Install-Autostart($teile) {
     } else {
       Write-Host ("Aufgabe '{0}' ließ sich nicht einrichten: {1}" -f $Aufgabe, $err.Exception.Message)
     }
-    $laeuft = $false
     if ($vorhanden) {
       try {
         Start-ScheduledTask -TaskName $Aufgabe
-        $laeuft = $true
         Write-Host "Die bisherige Aufgabe ist wieder gestartet; der Uploader läuft weiter wie vorher."
+        return 1
       } catch { }
-    }
-    if (-not $laeuft) {
-      if ($vorhanden) { Write-Host "Der Uploader läuft gerade nicht; er startet bei der nächsten Windows-Anmeldung wieder." }
-      else {
-        Write-Host "Der Uploader läuft gerade nicht. Von Hand starten (läuft, bis das Fenster geschlossen wird):"
-        Write-Host ("  powershell -NoProfile -ExecutionPolicy Bypass -File `"{0}`"" -f $Skript)
-      }
+      # Die bisherige Aufgabe startet nicht: ihre Aktion direkt, sonst die neue.
+      $alt = @($vorhanden.Actions)
+      Start-Ersatz $(if ($alt.Count -ge 1) { $alt[0] } else { $teile.Soll }) $true
+    } else {
+      Start-Ersatz $teile.Soll $false
     }
     return 1
   }
@@ -152,10 +181,10 @@ function Install-Autostart($teile) {
     Start-ScheduledTask -TaskName $Aufgabe
   } catch {
     Write-Host ("Aufgabe '{0}' eingerichtet, ließ sich aber nicht gleich starten: {1}" -f $Aufgabe, $_.Exception.Message)
-    Write-Host "Der Uploader läuft gerade nicht; er startet bei der nächsten Windows-Anmeldung."
+    Start-Ersatz $teile.Soll $true
     return 1
   }
-  Write-Host "Aufgabe '$Aufgabe' eingerichtet und gestartet. Protokoll: $log"
+  Write-Host "Aufgabe '$Aufgabe' eingerichtet und gestartet. Protokoll: $Protokolldatei"
   return 0
 }
 

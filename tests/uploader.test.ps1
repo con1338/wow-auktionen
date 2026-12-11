@@ -288,9 +288,19 @@ try {
 # ---------------------------------------------------------------------------
 # einrichten.ps1 -Autostart: Vergleich mit der bestehenden Aufgabe und Fehlerbehandlung (Aufgabenplanung nachgebaut)
 # ---------------------------------------------------------------------------
-# In einem eigenen Gültigkeitsbereich: einrichten.ps1 hat eigene Variablen ($Konfig, $Skript, ...).
+# In einem eigenen Gültigkeitsbereich: einrichten.ps1 hat eigene Variablen ($Konfig, $Skript, ...). Geladen wird eine
+# Kopie in einem Temp-Ordner: Liefe der Hauptteil doch (Wächter fürs Dot-Sourcing kaputt), legte er dort eine
+# config.json an, nie in uploader/.
+$einrichtenDir = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "einrichten-test-" + [guid]::NewGuid())
+[void][System.IO.Directory]::CreateDirectory($einrichtenDir)
+Copy-Item -LiteralPath ([System.IO.Path]::Combine($PSScriptRoot, "..", "uploader", "einrichten.ps1")) -Destination $einrichtenDir
+try {
 & {
-  . ([System.IO.Path]::Combine($PSScriptRoot, "..", "uploader", "einrichten.ps1"))
+  . ([System.IO.Path]::Combine($einrichtenDir, "einrichten.ps1"))
+  # Der Wächter: nur die Funktionen geladen, der Hauptteil (config.json, Token, Aufgabe) lief nicht.
+  Check "einrichten: dot-sourcing runs nothing" (-not (Get-Variable -Name changed -Scope 0 -ErrorAction SilentlyContinue) -and
+    -not [System.IO.File]::Exists([System.IO.Path]::Combine($einrichtenDir, "config.json")))
+  Check "einrichten: the functions are there" ((Test-Path function:Install-Autostart) -and (Test-Path function:Test-AufgabeGleich))
   $exe = "C:\Windows\System32\conhost.exe"
   $arg = '--headless "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "C:\wow-auktionen\uploader\ah-uploader.ps1"'
   $soll = @{ Execute = $exe; Arguments = $arg; WorkingDirectory = "C:\wow-auktionen\uploader"; User = "PC\Anna" }
@@ -311,7 +321,10 @@ try {
   Check "task: other folder" (-not (Test-AufgabeGleich (New-Aufgabe -dir "D:\alt\uploader") $soll))
   Check "task: other arguments" (-not (Test-AufgabeGleich (New-Aufgabe -arguments $arg.Replace(" -WindowStyle Hidden", "")) $soll))
   Check "task: other program" (-not (Test-AufgabeGleich (New-Aufgabe -execute "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe") $soll))
+  Check "task: arguments differing only in case are the same" (Test-AufgabeGleich (New-Aufgabe -arguments $arg.Replace("C:\wow-auktionen", "c:\WOW-Auktionen")) $soll)
   Check "task: other user" (-not (Test-AufgabeGleich (New-Aufgabe -user "PC\Ben" -triggerUser "PC\Ben") $soll))
+  Check "task: other user only in the trigger" (-not (Test-AufgabeGleich (New-Aufgabe -triggerUser "PC\Ben") $soll))
+  Check "task: other user only in the principal" (-not (Test-AufgabeGleich (New-Aufgabe -user "PC\Ben") $soll))
   Check "task: run level highest" (-not (Test-AufgabeGleich (New-Aufgabe -runLevel "Highest") $soll))
   Check "task: not at logon" (-not (Test-AufgabeGleich (New-Aufgabe -trigger "MSFT_TaskTimeTrigger") $soll))
   Check "task: two actions" (-not (Test-AufgabeGleich (New-Aufgabe -actions 2) $soll))
@@ -327,16 +340,25 @@ try {
   $script:vorhanden = $null
   $script:registerFehler = $null
   $script:startFehler = $false
+  $script:direktFehler = $false
+  $script:direkt = $null
+  function Start-Process($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle) {
+    [void]$script:aufrufe.Add("direkt")
+    if ($script:direktFehler) { throw "Start-Process geht nicht" }
+    $script:direkt = @{ FilePath = $FilePath; ArgumentList = $ArgumentList; WorkingDirectory = $WorkingDirectory; WindowStyle = $WindowStyle }
+  }
   function Get-ScheduledTask { [void]$script:aufrufe.Add("get"); return $script:vorhanden }
   function Register-ScheduledTask { [void]$script:aufrufe.Add("register"); if ($script:registerFehler) { throw $script:registerFehler } }
   function Start-ScheduledTask { [void]$script:aufrufe.Add("start"); if ($script:startFehler) { throw "Start geht nicht" } }
   function Stop-Uploader { [void]$script:aufrufe.Add("stop") }
   $teile = @{ Soll = $soll; Action = "a"; Trigger = "t"; Settings = "s"; Principal = "p" }
-  function Invoke-Fall($vorhanden, $registerFehler = $null, [bool]$startFehler = $false) {
+  function Invoke-Fall($vorhanden, $registerFehler = $null, [bool]$startFehler = $false, [bool]$direktFehler = $false) {
     $script:aufrufe.Clear()
     $script:vorhanden = $vorhanden
     $script:registerFehler = $registerFehler
     $script:startFehler = $startFehler
+    $script:direktFehler = $direktFehler
+    $script:direkt = $null
     $out = @(Install-Autostart $teile 6>&1)
     return @{
       Code = @($out | Where-Object { $_ -is [int] })
@@ -357,14 +379,28 @@ try {
   Check "autostart denied: says what to do" ($r.Text -match 'Zugriff verweigert' -and $r.Text -match 'Als Administrator ausführen' -and $r.Text -match 'whoami' -and
     $r.Text -match 'einrichten\.ps1" -Autostart' -and $r.Text -match 'PC\\Anna' -and $r.Text -match 'wieder gestartet') $r.Text
   $r = Invoke-Fall (New-Aufgabe -dir "D:\alt") $verweigert $true
-  Check "autostart denied, start fails too: says the uploader is not running" ($r.Code[0] -eq 1 -and $r.Text -match 'läuft gerade nicht.*nächsten Windows-Anmeldung' -and $r.Text -notmatch 'wieder gestartet') $r.Text
+  Check "autostart denied, task start fails: the old task's action is started directly" ($r.Code[0] -eq 1 -and $r.Aufrufe -eq "get,stop,register,start,direkt" -and
+    $r.Text -match 'Als Administrator ausführen' -and $r.Text -match 'Uploader direkt gestartet \(läuft bis zur Abmeldung; danach übernimmt die Aufgabe\)' -and
+    $script:direkt.FilePath -eq $exe -and $script:direkt.ArgumentList -eq $arg -and $script:direkt.WorkingDirectory -eq "D:\alt" -and $script:direkt.WindowStyle -eq "Hidden") "$($r.Aufrufe) $($r.Text)"
+  $r = Invoke-Fall (New-Aufgabe -dir "D:\alt") $verweigert $true $true
+  Check "autostart denied, task and direct start fail: says the uploader is not running" ($r.Code[0] -eq 1 -and $r.Aufrufe -eq "get,stop,register,start,direkt" -and
+    $r.Text -match 'läuft gerade nicht.*nächsten Windows-Anmeldung' -and $r.Text -notmatch 'direkt gestartet') $r.Text
   $r = Invoke-Fall $null "Etwas anderes ging schief"
-  Check "autostart new, other error: no admin hint, how to start by hand" ($r.Code[0] -eq 1 -and $r.Aufrufe -eq "get,stop,register" -and
-    $r.Text -match 'Etwas anderes ging schief' -and $r.Text -notmatch 'Administrator' -and $r.Text -match 'Von Hand starten' -and $r.Text -match 'ah-uploader\.ps1') $r.Text
+  Check "autostart new, other error: no admin hint, started directly without a task" ($r.Code[0] -eq 1 -and $r.Aufrufe -eq "get,stop,register,direkt" -and
+    $r.Text -match 'Etwas anderes ging schief' -and $r.Text -notmatch 'Administrator' -and $r.Text -match 'eine Aufgabe für die nächste Anmeldung gibt es nicht' -and
+    $script:direkt.WorkingDirectory -eq "C:\wow-auktionen\uploader") "$($r.Aufrufe) $($r.Text)"
+  $r = Invoke-Fall $null "Etwas anderes ging schief" $false $true
+  Check "autostart new, other error, direct start fails: how to start by hand" ($r.Code[0] -eq 1 -and $r.Text -match 'Von Hand starten' -and $r.Text -match 'ah-uploader\.ps1') $r.Text
   $r = Invoke-Fall (New-Aufgabe) $null $true
-  Check "autostart unchanged, start fails: exit code 1, says so" ($r.Code[0] -eq 1 -and $r.Text -match 'läuft gerade nicht') $r.Text
+  Check "autostart unchanged, start fails: started directly, exit code 1" ($r.Code[0] -eq 1 -and $r.Aufrufe -eq "get,stop,start,direkt" -and $r.Text -match 'direkt gestartet') "$($r.Aufrufe) $($r.Text)"
+  $r = Invoke-Fall (New-Aufgabe) $null $true $true
+  Check "autostart unchanged, both starts fail: not running until the next logon" ($r.Code[0] -eq 1 -and $r.Text -match 'läuft gerade nicht.*nächsten Windows-Anmeldung') $r.Text
   $r = Invoke-Fall $null $null $true
-  Check "autostart new, start fails: exit code 1" ($r.Code[0] -eq 1 -and $r.Aufrufe -eq "get,stop,register,start" -and $r.Text -match 'nächsten Windows-Anmeldung') $r.Text
+  Check "autostart new, start fails: started directly, exit code 1" ($r.Code[0] -eq 1 -and $r.Aufrufe -eq "get,stop,register,start,direkt" -and
+    $r.Text -match 'eingerichtet, ließ sich aber nicht gleich starten' -and $r.Text -match 'danach übernimmt die Aufgabe') "$($r.Aufrufe) $($r.Text)"
+}
+} finally {
+  Remove-Item -LiteralPath $einrichtenDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host ("Uploader: {0} passed, {1} failed" -f $script:passed, $script:failed)
