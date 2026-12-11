@@ -31,6 +31,8 @@ $ErrorActionPreference = "Stop"
 $Konfig = Join-Path $PSScriptRoot "config.json"
 $Skript = Join-Path $PSScriptRoot "ah-uploader.ps1"
 $Aufgabe = "WoW Auktionen Uploader"
+$Selbst = Join-Path $PSScriptRoot "einrichten.ps1"
+$Protokolldatei = Join-Path $PSScriptRoot "uploader.log"
 
 function New-Token {
   $bytes = New-Object byte[] 30
@@ -48,6 +50,117 @@ function Stop-Uploader {
     Where-Object { $_.CommandLine -and $_.CommandLine.Contains($Skript) } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
+
+# Nur der Benutzername ohne Domäne/Computer, klein (die Aufgabenplanung speichert „PC\name“ oder nur „name“).
+function Get-KurzName([string]$user) {
+  if (-not $user) { return "" }
+  return ($user -split '\\')[-1].Trim().ToLowerInvariant()
+}
+
+# Ob eine bestehende Aufgabe in allem Wichtigen dem Soll entspricht: genau eine Aktion mit demselben Programm,
+# denselben Argumenten und demselben Arbeitsordner, derselbe Benutzer mit RunLevel Limited, genau ein Trigger bei der
+# Anmeldung dieses Benutzers. Die Beschreibung und die Einstellungen zählen nicht.
+# $soll: @{ Execute; Arguments; WorkingDirectory; User }
+function Test-AufgabeGleich($task, $soll) {
+  if (-not $task) { return $false }
+  $actions = @($task.Actions)
+  if ($actions.Count -ne 1) { return $false }
+  $a = $actions[0]
+  if (-not [string]::Equals([string]$a.Execute, [string]$soll.Execute, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+  if (-not [string]::Equals([string]$a.Arguments, [string]$soll.Arguments, [System.StringComparison]::Ordinal)) { return $false }
+  $dirIst = ([string]$a.WorkingDirectory).TrimEnd('\', '/')
+  $dirSoll = ([string]$soll.WorkingDirectory).TrimEnd('\', '/')
+  if (-not [string]::Equals($dirIst, $dirSoll, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+  $user = Get-KurzName $soll.User
+  if (-not $task.Principal -or (Get-KurzName $task.Principal.UserId) -ne $user) { return $false }
+  if ([string]$task.Principal.RunLevel -ne "Limited") { return $false }
+  $triggers = @($task.Triggers)
+  if ($triggers.Count -ne 1) { return $false }
+  $t = $triggers[0]
+  if (-not $t.CimClass -or $t.CimClass.CimClassName -ne "MSFT_TaskLogonTrigger") { return $false }
+  if ((Get-KurzName $t.UserId) -ne $user) { return $false }
+  return $true
+}
+
+# Ob ein Fehler „Zugriff verweigert“ ist (HRESULT 0x80070005, PermissionDenied).
+function Test-ZugriffVerweigert($err) {
+  if (-not $err) { return $false }
+  if ($err.CategoryInfo -and [string]$err.CategoryInfo.Category -eq "PermissionDenied") { return $true }
+  if ([string]$err.FullyQualifiedErrorId -match '0x80070005') { return $true }
+  $ex = $err.Exception
+  while ($ex) {
+    if ($ex.HResult -eq -2147024891) { return $true }   # 0x80070005
+    if ($ex -is [System.UnauthorizedAccessException]) { return $true }
+    $ex = $ex.InnerException
+  }
+  return $false
+}
+
+# Richtet die Aufgabe ein (oder lässt sie, wenn sie schon stimmt) und startet den Uploader. Gibt den Exit-Code zurück.
+# Den laufenden Uploader beendet erst der Schritt unmittelbar davor; schlägt das Einrichten fehl, wird die bisherige
+# Aufgabe wieder gestartet: Der Uploader bleibt nie gestoppt zurück, ohne dass es dasteht.
+# $teile: @{ Soll; Action; Trigger; Settings; Principal }
+function Install-Autostart($teile) {
+  $log = $Protokolldatei
+  $vorhanden = Get-ScheduledTask -TaskName $Aufgabe -ErrorAction SilentlyContinue
+  if ($vorhanden -and (Test-AufgabeGleich $vorhanden $teile.Soll)) {
+    Stop-Uploader
+    try {
+      Start-ScheduledTask -TaskName $Aufgabe
+      Write-Host "Aufgabe '$Aufgabe' besteht schon unverändert, Uploader neu gestartet. Protokoll: $log"
+      return 0
+    } catch {
+      Write-Host ("Aufgabe '{0}' besteht unverändert, ließ sich aber nicht starten: {1}" -f $Aufgabe, $_.Exception.Message)
+      Write-Host "Der Uploader läuft gerade nicht; er startet bei der nächsten Windows-Anmeldung wieder."
+      return 1
+    }
+  }
+  Stop-Uploader
+  try {
+    Register-ScheduledTask -TaskName $Aufgabe -Action $teile.Action -Trigger $teile.Trigger -Settings $teile.Settings -Principal $teile.Principal `
+      -Description "Schickt neue conUI-Vollscans an die Auktionshaus-Seite und holt die Marktdaten fürs Addon." -Force | Out-Null
+  } catch {
+    $err = $_
+    Write-Host ""
+    if (Test-ZugriffVerweigert $err) {
+      Write-Host "Aufgabe '$Aufgabe' lässt sich nicht ändern: Zugriff verweigert."
+      Write-Host "Sie wurde wohl mit Administratorrechten angelegt. Bitte diesen Befehl einmal in einer PowerShell wiederholen,"
+      Write-Host "die mit Rechtsklick › „Als Administrator ausführen“ geöffnet ist:"
+      Write-Host ("  powershell -NoProfile -ExecutionPolicy Bypass -File `"{0}`" -Autostart" -f $Selbst)
+      Write-Host ("Prüfe dort vorher mit whoami, dass derselbe Benutzer angemeldet ist wie hier ({0})." -f $teile.Soll.User)
+    } else {
+      Write-Host ("Aufgabe '{0}' ließ sich nicht einrichten: {1}" -f $Aufgabe, $err.Exception.Message)
+    }
+    $laeuft = $false
+    if ($vorhanden) {
+      try {
+        Start-ScheduledTask -TaskName $Aufgabe
+        $laeuft = $true
+        Write-Host "Die bisherige Aufgabe ist wieder gestartet; der Uploader läuft weiter wie vorher."
+      } catch { }
+    }
+    if (-not $laeuft) {
+      if ($vorhanden) { Write-Host "Der Uploader läuft gerade nicht; er startet bei der nächsten Windows-Anmeldung wieder." }
+      else {
+        Write-Host "Der Uploader läuft gerade nicht. Von Hand starten (läuft, bis das Fenster geschlossen wird):"
+        Write-Host ("  powershell -NoProfile -ExecutionPolicy Bypass -File `"{0}`"" -f $Skript)
+      }
+    }
+    return 1
+  }
+  try {
+    Start-ScheduledTask -TaskName $Aufgabe
+  } catch {
+    Write-Host ("Aufgabe '{0}' eingerichtet, ließ sich aber nicht gleich starten: {1}" -f $Aufgabe, $_.Exception.Message)
+    Write-Host "Der Uploader läuft gerade nicht; er startet bei der nächsten Windows-Anmeldung."
+    return 1
+  }
+  Write-Host "Aufgabe '$Aufgabe' eingerichtet und gestartet. Protokoll: $log"
+  return 0
+}
+
+# Wird das Skript nur geladen (. .\einrichten.ps1 in den Tests), läuft nichts weiter.
+if ($MyInvocation.InvocationName -eq '.') { return }
 
 if ($Entfernen) {
   if (Get-ScheduledTask -TaskName $Aufgabe -ErrorAction SilentlyContinue) {
@@ -110,9 +223,7 @@ if ($Autostart) {
   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
     -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
   $principal = New-ScheduledTaskPrincipal -UserId ("{0}\{1}" -f $env:USERDOMAIN, $env:USERNAME) -LogonType Interactive -RunLevel Limited
-  Stop-Uploader
-  Register-ScheduledTask -TaskName $Aufgabe -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
-    -Description "Schickt neue conUI-Vollscans an die Auktionshaus-Seite und holt die Marktdaten fürs Addon." -Force | Out-Null
-  Start-ScheduledTask -TaskName $Aufgabe
-  Write-Host "Aufgabe '$Aufgabe' eingerichtet und gestartet. Protokoll: $(Join-Path $PSScriptRoot 'uploader.log')"
+  $soll = @{ Execute = $action.Execute; Arguments = $action.Arguments; WorkingDirectory = $PSScriptRoot; User = ("{0}\{1}" -f $env:USERDOMAIN, $env:USERNAME) }
+  $code = Install-Autostart @{ Soll = $soll; Action = $action; Trigger = $trigger; Settings = $settings; Principal = $principal }
+  exit $code
 }
