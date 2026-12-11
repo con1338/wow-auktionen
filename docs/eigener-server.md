@@ -1,13 +1,13 @@
 # Eigener Server (LXC auf Proxmox)
 
-Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container auf dem eigenen Proxmox statt bei Cloudflare. Damit fallen die Grenzen des Free-Plans weg (100.000 geschriebene D1-Zeilen am Tag, 500 MB, 10 ms CPU). Von außen erreichbar ist die Seite über einen Cloudflare Tunnel unter `https://auktionen.<deine-domain>`.
+Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container auf dem eigenen Proxmox. Von außen erreichbar ist die Seite über einen Cloudflare Tunnel unter `https://auktionen.<deine-domain>`.
 
-- `server/server.mjs` liefert `public/` aus und beantwortet `/api/*` mit demselben `src/worker.js` wie bei Cloudflare, nur mit SQLite (`node:sqlite`) statt D1. Keine Abhängigkeiten, kein `npm ci`.
+- `server/server.mjs` liefert `public/` aus und beantwortet `/api/*` mit `src/worker.js`, die Daten liegen in SQLite (`node:sqlite`). Keine Abhängigkeiten, kein `npm ci`.
 - `scripts/blizzard-abruf.mjs` holt jede Stunde um Minute 45 die drei PvE-Häuser und schickt sie an den Server (`deploy/wow-auktionen-abruf.timer`). Danach holt es fehlende Gegenstandsnamen (Deutsch, mit Qualität) von Blizzards API; einmal am Anfang alle auf einmal (`deploy/wow-auktionen-namen.service`, etwa eine halbe Minute). Gemessen kennt Blizzard 97 % der Gegenstände; der Rest sind neue Forever-Gegenstände, die nur ein conUI-Scan benennen kann.
 - Aufbewahrung: rohe Scans 30 Tage (`KEEP_SCAN_DAYS`), das ist auch der Stundenverlauf; Tageszeilen 183 Tage (`KEEP_DAILY_DAYS`). `daily` wird bei jedem Upload geschrieben (nur geänderte Zeilen), aufgeräumt beim ersten Upload jedes Tages.
-- Der Cloudflare-Worker bleibt vorerst als Rückfall stehen (Workers Builds deployt `main` weiter); wie man ihn später stilllegt, steht [am Ende](#cloudflare-worker-später-stilllegen).
+- Wer die Seite früher bei Cloudflare (Worker und Datenbank) hatte: [Alte Cloudflare-Seite abbauen](#alte-cloudflare-seite-abbauen).
 
-**Nicht selbst ausgeführt** (keine passende Umgebung): Proxmox, alles mit `apt`, `systemctl`, `journalctl`, `runuser`, `cloudflared` und der Export der echten D1 (`--remote`). Die systemd-Dateien sind mit `systemd-analyze verify` geprüft. Server, Abruf mit `--upload` an den Server, Import eines D1-Exports und der Vergleich mit `wrangler dev` (214 Antworten, alle gleich) liefen in einer Linux-Sandbox mit Node 22.
+**Nicht selbst ausgeführt** (keine passende Umgebung): Proxmox, alles mit `apt`, `systemctl`, `journalctl`, `runuser` und `cloudflared`. Die systemd-Dateien sind mit `systemd-analyze verify` geprüft. Server und Abruf mit `--upload` an den Server liefen in einer Linux-Sandbox mit Node 22.
 
 ## Checkliste
 
@@ -24,11 +24,10 @@ Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container a
 
 - [ ] B1 `git pull`
 - [ ] B2 Server als Dienst starten, lokal prüfen
-- [ ] B3 Daten von Cloudflare umziehen (vor dem ersten Abruf; für den bisherigen Verlauf)
-- [ ] B4 Abruf einmal von Hand, Namen einmal füllen, dann den Timer einschalten
-- [ ] B5 Seite über die Domain prüfen
-- [ ] B6 Uploader auf dem PC auf die neue Adresse umstellen (für die letzten Namen) oder abschalten
-- [ ] B7 Freunde über `LESE_TOKENS`
+- [ ] B3 Abruf einmal von Hand, Namen einmal füllen, dann den Timer einschalten
+- [ ] B4 Seite über die Domain prüfen
+- [ ] B5 Uploader auf dem PC auf die neue Adresse umstellen (Marktdaten fürs Addon, die letzten Namen) oder abschalten
+- [ ] B6 Freunde über `LESE_TOKENS`
 
 **Danach:** [Prüfen](#prüfen) und, wenn nötig, [typische Fehler](#typische-fehler).
 
@@ -121,8 +120,8 @@ nano /etc/wow-auktionen.env
 Inhalt (eine Variable pro Zeile, keine Anführungszeichen):
 
 ```sh
-# Pflicht: Anmeldung auf der Seite und Upload. Derselbe Token wie bisher bei Cloudflare
-# (steht in uploader\config.json auf dem PC, Feld "token"): Anmeldungen und Uploader bleiben gültig.
+# Pflicht: Anmeldung auf der Seite und Upload. Derselbe Token wie in uploader\config.json auf dem PC
+# (Feld "token"); einrichten.ps1 erzeugt ihn.
 AH_TOKEN=…
 # Pflicht für den Abruf: dein API-Client bei Blizzard (develop.battle.net).
 BLIZZARD_CLIENT_ID=…
@@ -138,7 +137,7 @@ TRUST_PROXY=1
 
 Speichern mit Strg+O, Enter, Strg+X.
 
-`PORT` und `DB_PATH` gibt es auch, aber hier bitte nicht ändern: Port 8787 steht fest in der Abruf-Unit und im Tunnel, der Pfad der Datenbank im Import (B3). Wer sie doch ändert, muss dort mitziehen.
+`PORT` und `DB_PATH` gibt es auch, aber hier bitte nicht ändern: Port 8787 steht fest in den Abruf-Units und im Tunnel, und die Dienste dürfen nur unter `/var/lib/wow-auktionen` schreiben (`ReadWritePaths`). Wer sie doch ändert, muss dort mitziehen.
 
 ### A6 cloudflared und Tunnel
 
@@ -208,86 +207,7 @@ Lokal prüfen; `401` heißt: läuft und will eine Anmeldung.
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8787/api/status
 ```
 
-Den Timer noch nicht einschalten: Der Import in B3 geht nur in eine Datenbank ohne Scans.
-
-### B3 Daten von Cloudflare umziehen
-
-Empfohlen für den bisherigen Preisverlauf. Für die Namen ist B3 nicht nötig: Die holt B4 von Blizzard. Der Import bringt aber die Namen aus den bisherigen conUI-Scans mit, auch für die wenigen Gegenstände, die Blizzard nicht kennt; Namen aus Spiel-Scans gehen immer vor.
-
-**Export auf dem PC**, im Ordner dieses Repos (Node ist dort für `npm test` ohnehin da; `wrangler login` öffnet den Browser). Vorher keinen Vollscan mehr hochladen, damit nichts dazwischenkommt:
-
-```powershell
-npx wrangler login
-```
-
-```powershell
-npx wrangler d1 export wow-auktionen --remote --output d1.sql
-```
-
-Während des Exports beantwortet D1 kurz keine anderen Anfragen. (Im Container ginge es auch, braucht dann aber `npm ci` und ein API-Token mit D1-Leserecht in `CLOUDFLARE_API_TOKEN` und `CLOUDFLARE_ACCOUNT_ID`.)
-
-Prüfsumme auf dem PC notieren:
-
-```powershell
-Get-FileHash d1.sql
-```
-
-**In den Container**, vom Proxmox-Host aus (Datei vorher vom PC auf den Host kopieren, z. B. mit `scp`; `<ID>` ist die Nummer des Containers):
-
-```sh
-pct push <ID> d1.sql /var/lib/wow-auktionen/d1.sql
-```
-
-Im Container die Prüfsumme vergleichen; sie muss dieselbe sein wie auf dem PC (PowerShell zeigt sie in Großbuchstaben). Eine abgebrochene Übertragung fiele sonst nur auf, wenn sie mitten in einer Zeile endet:
-
-```sh
-sha256sum /var/lib/wow-auktionen/d1.sql
-```
-
-**Einspielen**, im Container:
-
-```sh
-systemctl stop wow-auktionen.service
-```
-
-```sh
-chown auktionen:auktionen /var/lib/wow-auktionen/d1.sql
-```
-
-```sh
-runuser -u auktionen -- node --disable-warning=ExperimentalWarning /opt/wow-auktionen/app/scripts/d1-import.mjs /var/lib/wow-auktionen/d1.sql
-```
-
-Erwartete Ausgabe (die Zahlen sind bei dir andere):
-
-```text
-/var/lib/wow-auktionen/auktionen.db: 27328 Anweisungen eingespielt
-  houses  3 Zeilen
-  items   7666 Zeilen
-  scans   7 Zeilen
-  daily   19647 Zeilen
-  meta    fehlt
-Prüfung: ok; 0.2 s
-Hinweis: Tabelle meta fehlt. Bei einem Export vom bisherigen Cloudflare-Worker ist das normal. Hast du die Prüfsummen in B3 verglichen, ist alles in Ordnung.
-```
-
-`meta fehlt` und der Hinweis sind bei einem Export vom bisherigen Worker normal (er kennt diese Tabelle noch nicht). Wichtig ist `Prüfung: ok` und dass houses, items, scans und daily Zeilen haben. Ist der Export unvollständig, bricht der Import mit „Der Export ist unvollständig … Nichts eingespielt“ ab; dann die Datei neu übertragen (Prüfsumme). Die Datei wird Stück für Stück gelesen; auch ein Export von mehreren hundert MB passt in die 2 GB. Meldet es „enthält schon Daten“, lief schon ein Abruf; dann die Datenbank wegräumen und noch einmal:
-
-```sh
-mkdir -p /var/lib/wow-auktionen/alt && mv /var/lib/wow-auktionen/auktionen.db* /var/lib/wow-auktionen/alt/
-```
-
-Danach:
-
-```sh
-systemctl start wow-auktionen.service
-```
-
-```sh
-rm /var/lib/wow-auktionen/d1.sql
-```
-
-### B4 Abruf von Hand, dann jede Stunde
+### B3 Abruf von Hand, dann jede Stunde
 
 ```sh
 systemctl start wow-auktionen-abruf.service
@@ -321,27 +241,39 @@ systemctl list-timers wow-auktionen-abruf.timer --no-pager
 
 War der Container zur Minute 45 aus, holt `Persistent=true` den Abruf nach dem Start nach.
 
-### B5 Über die Domain
+### B4 Über die Domain
 
 `https://auktionen.<deine-domain>` im Browser öffnen, mit dem `AH_TOKEN` anmelden. Die Übersicht zeigt drei Häuser; *Beide Häuser* vergleicht Horde mit Neutral (oben umstellbar).
 
-### B6 Uploader und conUI
+### B5 Uploader und conUI
 
-Preise und fast alle Namen kommen jetzt von Blizzard. Etwa 3 % der Gegenstände (neue Forever-Gegenstände) kennt Blizzards API nicht; die benennt nur ein conUI-Scan. Wer das will, stellt den Uploader auf die neue Adresse um und macht ab und zu (z. B. einmal die Woche) einen Vollscan im Spiel:
+Der Uploader auf dem PC hat zwei Aufgaben: Er holt etwa alle 10 Minuten die **Marktdaten fürs Addon** von deinem Server (`/api/addon-data`, mit ETag, meist nur „unverändert“) und schreibt sie nach `<WoW>\Interface\AddOns\EldoUI_MarketData\Data.lua`; conUI zeigt die Preise nach dem nächsten Login bzw. `/reload`. Und er schickt conUI-Vollscans, falls du welche machst. Preise und fast alle Namen kommen von Blizzard; etwa 3 % der Gegenstände (neue Forever-Gegenstände) benennt nur ein conUI-Scan, z. B. einmal die Woche.
+
+Uploader auf die Adresse des Servers stellen (die URL in `uploader\config.json` zeigt dann auf deine Domain):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Url https://auktionen.<deine-domain>
 ```
 
-Der Token in `uploader\config.json` muss dem `AH_TOKEN` im Container entsprechen (derselbe wie bisher, dann passt es). Mit Cloudflare Access den Bypass für `/api/upload` nicht vergessen.
+Der Token in `uploader\config.json` muss dem `AH_TOKEN` im Container entsprechen. Die Adresse muss `https://` sein (`http://` nimmt der Uploader nur für localhost an). Mit Cloudflare Access braucht der Uploader eine *Bypass*-Regel für `/api/upload` und `/api/addon-data`; ohne sie antwortet Access mit 403 bzw. einer Weiterleitung, der Uploader meldet das und versucht es später erneut (Scans gehen dabei nicht verloren).
 
-Sonst ganz abschalten: Autostart entfernen und in conUI Einstellungen › Auktionshaus › *Vollscans für eine Webseite speichern* aus.
+Antwortet die Adresse auf `/api/addon-data` mit 404 oder 501 (eine falsche oder alte Adresse), meldet der Uploader einmal „auf diesem Server nicht verfügbar“ und fragt erst nach 6 Stunden wieder; dann die URL prüfen.
+
+Läuft der Uploader schon (Autostart): Nach einem `git pull` auf dem PC läuft der bisherige Uploader-Prozess mit dem alten Code weiter, bis zur nächsten Windows-Anmeldung. Dieser Befehl startet ihn mit der neuen Fassung neu:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Autostart
+```
+
+Im Protokoll (`uploader\uploader.log`) steht dann „Marktdaten: Data.lua geschrieben (… KB)“. „Antwort verworfen (…)“ heißt: Die Datei entsprach nicht dem Vertrag und wurde nicht geschrieben (die alte bleibt); dann ist der Server-Stand älter oder neuer als der Uploader, oder jemand hat die Antwort verfälscht. Fehlt der Ordner `EldoUI_MarketData` (er kommt mit conUI), steht dort einmal ein Hinweis, bis er da ist. Die Marktdaten lassen sich mit `einrichten.ps1 -Marktdaten aus` abschalten.
+
+Wer weder Marktdaten im Addon noch conUI-Scans will, schaltet ganz ab: Autostart entfernen und in conUI Einstellungen › Auktionshaus › *Vollscans für eine Webseite speichern* aus.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Entfernen
 ```
 
-### B7 Freunde
+### B6 Freunde
 
 Einen Token erzeugen (im Container):
 
@@ -353,6 +285,12 @@ In `/etc/wow-auktionen.env` eintragen, z. B. `LESE_TOKENS=Anna:<token>,Ben:<toke
 
 ```sh
 systemctl restart wow-auktionen.service
+```
+
+Mit conUI kann der Freund die Preise auch im Addon sehen: Er richtet den Uploader mit seinem Lese-Token ein; der holt dann nur die Marktdaten (Scans hochladen darf ein Lese-Token nicht):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -Url https://auktionen.<deine-domain> -Token <sein-token> -Wow "<sein WoW-Ordner>"
 ```
 
 Der Freund meldet sich auf `https://auktionen.<deine-domain>` mit seinem Token an; unten steht dann „Mit Lesezugang angemeldet“. Zugang beenden: Eintrag löschen, neu starten. Die Regeln (jeder Token nur einmal, nie der `AH_TOKEN`) stehen in der README unter *Freunde einladen*.
@@ -403,7 +341,7 @@ runuser -u auktionen -- git -C /opt/wow-auktionen/app pull --ff-only
 systemctl restart wow-auktionen.service
 ```
 
-`npm ci` ist nicht nötig: Server und Abruf brauchen nur Node; `node_modules` dient nur den Tests und wrangler. Der Abruf nimmt beim nächsten Lauf von selbst die neue Fassung. Haben sich Dateien in `deploy/` geändert, sie wie in B2 neu kopieren und `systemctl daemon-reload`.
+`npm ci` ist nicht nötig: Das Projekt hat keine Abhängigkeiten, Server, Abruf und Tests brauchen nur Node. Der Abruf nimmt beim nächsten Lauf von selbst die neue Fassung. Haben sich Dateien in `deploy/` geändert, sie wie in B2 neu kopieren und `systemctl daemon-reload`.
 
 ## Typische Fehler
 
@@ -449,14 +387,13 @@ systemctl restart wow-auktionen.service
 
 **Cookie ohne `Secure`** (in den Entwicklerwerkzeugen des Browsers zu sehen): `TRUST_PROXY=1` fehlt oder der Server wurde danach nicht neu gestartet. Die Anmeldung klappt auch so, das Cookie ginge dann nur auch über http mit.
 
-**Import meldet „enthält schon Daten“:** siehe B3.
+## Alte Cloudflare-Seite abbauen
 
-## Cloudflare-Worker später stilllegen
+Nur für den, der die Seite früher bei Cloudflare hatte (Worker `wow-auktionen` mit D1-Datenbank, Deploy über Workers Builds). Der Tunnel und, falls eingerichtet, Access bleiben; sie gehören zum eigenen Server. Im Cloudflare-Dashboard (die Menünamen können sich ändern; im Zweifel die Suche im Dashboard nehmen):
 
-Bis der eigene Server eine Weile stabil läuft, bleibt der Worker bei Cloudflare als Rückfall stehen. Seine D1-Daten sind nach dem Umzug eingefroren: Der Abruf schickt nur an den eigenen Server, und der Uploader schickt an die neue Adresse oder ist ab (B6). Stilllegen, wenn es so weit ist:
-
-1. **Keine Deploys mehr:** Cloudflare-Dashboard › *Workers & Pages* › `wow-auktionen` › *Settings* › *Build* › die Verbindung zum Git-Repository trennen. Dann baut ein Push auf `main` nichts mehr bei Cloudflare.
+1. **Git-Verbindung trennen:** *Workers & Pages* › `wow-auktionen` › *Settings* › *Build* › die Verbindung zum Repository trennen (Workers Builds). Sonst schlägt nach dem Merge jeder Build fehl, denn im Repo gibt es keine `wrangler.jsonc` mehr.
 2. **Worker löschen:** dieselbe Seite › *Settings* › ganz unten *Delete*. Die Adresse `wow-auktionen.<subdomain>.workers.dev` antwortet danach nicht mehr.
-3. **D1 löschen** (erst, wenn der Import geprüft ist und der PBS ein Backup des Containers hat): *Storage & Databases* › *D1* › `wow-auktionen` › *Settings* › *Delete*.
+3. **D1-Datenbank löschen**, frühestens wenn der eigene Server sicher läuft und der PBS ein Backup des Containers hat: *Storage & Databases* › *D1* › `wow-auktionen` › *Settings* › *Delete*. Eine `d1.sql` vom früheren Export auf dem PC als Sicherung behalten oder löschen.
+4. **Uploader:** `uploader\config.json` muss auf die eigene Domain zeigen (B5), nicht mehr auf `*.workers.dev`.
 
-`wrangler.jsonc` und die Cloudflare-Teile der README können im Repo bleiben; sie stören den eigenen Server nicht.
+Den Import eines D1-Exports (`scripts/d1-import.mjs`) gibt es nicht mehr; wer ihn noch braucht, findet ihn in der Git-Historie.
