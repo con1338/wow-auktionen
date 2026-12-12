@@ -139,8 +139,75 @@ export function luaString(text) {
   return out + '"';
 }
 
-// Die ganze Data.lua. Erste Zeile „-- EldoUI_MarketData 1 <etag>“, letzte „-- end“.
-export function renderAddonLua(data, etag) {
+// ---------------------------------------------------------------------------
+// Hinweise aus der Musterauswertung (freiwilliger Teil von Format 1, nur mit ?hints=1)
+// ---------------------------------------------------------------------------
+// Je Haus eine Zeile pro Muster: id,art,a,b,urteil,gewinn, nur Ziffern und Kommas (keine Namen, kein Text; die Texte
+// schreibt conUI selbst). Aus dem neuesten Lauf mit Claudes Urteil (status ok), höchstens HINT_MAX_AGE alt, und nur
+// Muster, die Claude stark oder mittel nennt. Zeiten in Berliner Zeit (die Serverzeit der EU-Realms).
+//   art 1 Wochentag  a, b = Kauf- und Verkaufstag (1 Montag … 7 Sonntag)
+//   art 2 Uhrzeit    a, b = Kauf- und Verkaufsstunde (0–23)
+//   art 3 Häuser     a = Haus zum Verkaufen (1 Allianz, 2 Horde, 3 neutral), b = Anteil der Tage in Prozent
+//   art 4 Einbruch   a = unter wie viel Prozent des Üblichen kaufen, b = nach wie vielen Stunden verkaufen
+//   art 5 Nachfrage  a, b = erste Stunde und Ende (ohne) des 4-Stunden-Fensters mit den meisten Käufen
+//   urteil 1 stark, 2 mittel; gewinn = mittlerer Gewinn je Stück im Backtest in Kupfer nach Gebühr (leer ohne)
+export const HINT_ART = { wochentag: 1, uhrzeit: 2, haeuser: 3, einbruch: 4, nachfrage: 5 };
+export const HINT_URTEIL = { stark: 1, mittel: 2 };
+const HINT_HAUS = { Alliance: 1, Horde: 2, Neutral: 3 };
+export const HINT_MAX_AGE = 14 * DAY_S;
+
+// Der Lauf, aus dem die Hinweise kommen ({ id, at }), oder null.
+export async function hintRun(db, now = Math.floor(Date.now() / 1000)) {
+  return await db.prepare("SELECT id, at FROM muster_laeufe WHERE status = 'ok' AND at > ?1 ORDER BY id DESC LIMIT 1")
+    .bind(now - HINT_MAX_AGE).first();
+}
+
+// Eine Hinweiszeile aus einer Zeile von muster (daten schon geparst), oder null, wenn sie nicht passt.
+export function hintLine(m) {
+  const art = HINT_ART[m.art], urteil = HINT_URTEIL[m.urteil], r = m.daten?.regel || {};
+  if (!art || !urteil || !Number.isSafeInteger(m.item) || m.item < 1 || m.item === PET_CAGE) return null;
+  const ab = {
+    1: [r.kaufTag + 1, r.verkaufTag + 1],
+    2: [r.kaufStunde, r.verkaufStunde],
+    3: [HINT_HAUS[r.verkaufHaus], Math.round((m.daten.traegt ?? 0) * 100)],
+    4: [Math.round((r.unter ?? 0) * 100), Array.isArray(r.verkaufNachStunden) ? r.verkaufNachStunden[0] : null],
+    5: [r.vonStunde, r.bisStunde],
+  }[art];
+  if (!ab.every((x) => whole(x) !== null)) return null;
+  const gewinn = m.daten?.backtest?.schnittGewinn;
+  return [m.item, art, ab[0], ab[1], urteil, whole(gewinn) && gewinn > 0 ? gewinn : ""].join(",");
+}
+
+// Die Hinweise eines Laufs je Haus: [{ key, run, lines }] nach Schlüssel, nur für keys (die Häuser der Datei).
+export async function buildAddonHints(db, run, keys) {
+  if (!run) return [];
+  const { results } = await db.prepare(`SELECT m.art, m.item, m.urteil, m.daten, h.key FROM muster m JOIN houses h ON h.id = m.house
+    WHERE m.lauf = ?1 AND m.urteil IN ('stark', 'mittel')`).bind(run.id).all();
+  const proHaus = new Map();
+  for (const row of results) {
+    if (!keys.has(row.key)) continue;
+    let daten;
+    try {
+      daten = JSON.parse(row.daten);
+    } catch {
+      continue;
+    }
+    const line = hintLine({ ...row, daten });
+    if (!line) continue;
+    if (!proHaus.has(row.key)) proHaus.set(row.key, []);
+    proHaus.get(row.key).push(line);
+  }
+  const num = (l) => l.split(",").slice(0, 4).map(Number);
+  const order = (x, y) => {
+    const a = num(x), b = num(y);
+    return a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3];
+  };
+  return [...proHaus].sort((a, b) => byteCompare(a[0], b[0])).map(([key, lines]) => ({ key, run: run.at, lines: [...new Set(lines)].sort(order) }));
+}
+
+// Die ganze Data.lua. Erste Zeile „-- EldoUI_MarketData 1 <etag>“, letzte „-- end“. hints: [{ key, run, lines }]
+// aus buildAddonHints; leer oder ohne Zeilen fehlt der Block ganz (die Datei ist dann dieselbe wie ohne).
+export function renderAddonLua(data, etag, hints = []) {
   if (!/^[A-Za-z0-9._-]+$/.test(etag)) throw new Error("Data.lua: Tag nur aus A-Z a-z 0-9 . _ -");
   for (const h of data.houses) if (!ADDON_KEY.test(h.key)) throw new Error("Data.lua: Hausschlüssel passt nicht: " + JSON.stringify(h.key));
   const out = [`-- EldoUI_MarketData ${ADDON_VERSION} ${etag}`,
@@ -155,6 +222,17 @@ export function renderAddonLua(data, etag) {
     // Lua überspringt den Zeilenumbruch direkt nach [[; jede Zeile endet mit einem Zeilenumbruch.
     out.push(lines.map((l) => l + "\n").join("") + "]] },");
   }
-  out.push("\t},", "}", "-- end");
+  out.push("\t},");
+  const mitZeilen = hints.filter((h) => h.lines.length);
+  if (mitZeilen.length) {
+    out.push("\thints = {");
+    for (const h of mitZeilen) {
+      if (!ADDON_KEY.test(h.key)) throw new Error("Data.lua: Hausschlüssel passt nicht: " + JSON.stringify(h.key));
+      out.push(`\t\t{ key = ${luaString(h.key)}, run = ${h.run}, data = [[`);
+      out.push(h.lines.map((l) => l + "\n").join("") + "]] },");
+    }
+    out.push("\t},");
+  }
+  out.push("}", "-- end");
   return out.join("\n") + "\n";
 }

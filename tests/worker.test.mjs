@@ -482,9 +482,10 @@ test("server: the uploader sends a scan from an EldoUI.lua and writes Data.lua o
   assert.match(res.stdout, /Horde: Scan abgelehnt, wird nicht erneut geschickt: .*Qualit/);
   const item = await call("/api/item/3820");
   assert.equal(item.data.item.name, 'Würgetang "groß"');
-  // Data.lua: der Platzhalter ist ersetzt, und zwar genau durch das, was der Server liefert.
+  // Data.lua: der Platzhalter ist ersetzt, und zwar genau durch das, was der Server liefert (mit Hinweisen, die der
+  // Uploader ohne "hinweise": false anfragt; ohne Musterlauf dieselbe Datei, nur mit dem ETag auf -h0).
   assert.match(res.stdout, /Data\.lua geschrieben/);
-  const served = await fetch(BASE + "/api/addon-data", { headers: auth });
+  const served = await fetch(BASE + "/api/addon-data?hints=1", { headers: auth });
   const written = readFileSync(dataLua, "utf8");
   assert.equal(written, await served.text());
   assert.ok(written.startsWith(`-- EldoUI_MarketData 1 ${served.headers.get("etag").replace(/"/g, "")}\n`));
@@ -527,7 +528,7 @@ test("server: the uploader against a stand-in (firewall 403, redirect, oversized
       req.resume();
       return res.writeHead(403, { "Content-Type": "text/html" }).end("<html><body>Access denied</body></html>");
     }
-    if (req.url === "/api/addon-data") {
+    if (req.url.split("?")[0] === "/api/addon-data") {
       hits.addon++;
       if (addon === "redirect") return res.writeHead(302, { Location: `http://127.0.0.1:${fake.address().port}/login` }).end();
       res.writeHead(200, { "Content-Type": "text/plain" });

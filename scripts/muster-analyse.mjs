@@ -1,0 +1,309 @@
+#!/usr/bin/env node
+// Musterauswertung: liest die stündlichen Scans aus der Datenbank des Servers, sucht Kandidaten für Muster und prüft
+// sie an der Vergangenheit (src/muster.js), lässt sie von Claude beurteilen (scripts/muster-claude.mjs) und speichert
+// das Ergebnis in muster_laeufe und muster. Die Seite zeigt es unter #/muster. Kauft und verkauft nichts.
+//
+//   node scripts/muster-analyse.mjs                 ein Lauf (auf dem Server alle 2 Tage per systemd-Timer)
+//   weitere Schalter:
+//     --db <datei>              Datenbank (sonst DB_PATH oder /var/lib/wow-auktionen/auktionen.db)
+//     --tage <n>                wie viele Tage zurück (sonst MUSTER_TAGE oder 91)
+//     --max-gegenstaende <n>    je Haus die n umsatzstärksten Gegenstände (sonst 200)
+//     --wenig-daten             kleinere Schwellen für die ersten Tage (Wochentag ab 7 statt 14 Tagen)
+//     --ohne-claude             nur rechnen und speichern, kein Aufruf
+//     --trocken                 rechnen, Token zählen und den schlimmsten Fall zeigen; nichts schicken, nichts speichern
+//     --bericht <datei.md>      den Lauf als Markdown schreiben
+//     --json <datei.json>       den Lauf als JSON schreiben
+//
+// Umgebung: ANTHROPIC_API_KEY (auf dem Server in /etc/wow-auktionen.env; erscheint in keiner Ausgabe),
+//   MUSTER_MODELL (claude-sonnet-5-5), MUSTER_MAX_KOSTEN (0.60 $ je Lauf), MUSTER_MONAT_MAX (10 $ in 30 Tagen).
+// Node 22.13 oder neuer; braucht @anthropic-ai/sdk (npm ci --omit=dev) nur für den Aufruf.
+
+import { DatabaseSync } from "node:sqlite";
+import { writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { SCHEMA } from "../src/worker.js";
+import { Verlauf, kandidaten, marktTage, median, berlinZeit, wochentagName, GEBUEHR } from "../src/muster.js";
+import { bewerten, echterClient, MODELL, PREISE } from "./muster-claude.mjs";
+
+export const BEHALTEN_LAEUFE = 60;
+const TAG = 86400;
+
+// Welche Gegenstände sich lohnen: aus daily der letzten fensterTage je Haus die, die an mindestens 60 % der Tage
+// da waren, mit mindestens 3 Angeboten und 1 Silber im Median; davon die maxJeHaus mit dem größten Preis × Angebote.
+// Ein Gegenstand, der in einem Haus gewählt ist, wird in allen Häusern gesammelt (für die Spanne zwischen Häusern).
+export function waehleGegenstaende(db, { bisTag, fensterTage = 28, maxJeHaus = 200 }) {
+  const zeilen = db.prepare("SELECT item, house, day, low, offers FROM daily WHERE day > ? AND day <= ?").all(bisTag - fensterTage, bisTag);
+  const proHaus = new Map();
+  for (const z of zeilen) {
+    let h = proHaus.get(z.house);
+    if (!h) proHaus.set(z.house, (h = { tage: new Set(), items: new Map() }));
+    h.tage.add(z.day);
+    let it = h.items.get(z.item);
+    if (!it) h.items.set(z.item, (it = { low: [], offers: [] }));
+    it.low.push(z.low);
+    it.offers.push(z.offers);
+  }
+  const gewaehlt = new Set();
+  for (const h of proHaus.values()) {
+    const minTage = Math.max(1, Math.ceil(h.tage.size * 0.6));
+    const liste = [];
+    for (const [id, it] of h.items) {
+      if (it.low.length < minTage) continue;
+      const low = median(it.low), offers = median(it.offers);
+      if (!(offers >= 3 && low >= 100)) continue;
+      liste.push([id, low * offers]);
+    }
+    liste.sort((a, b) => b[1] - a[1]);
+    for (const [id] of liste.slice(0, maxJeHaus)) gewaehlt.add(id);
+  }
+  return gewaehlt;
+}
+
+// Kosten der Läufe in den letzten 30 Tagen (für das Monatsbudget).
+export function kostenBisher(db, jetzt) {
+  try {
+    return db.prepare("SELECT coalesce(sum(kosten), 0) AS k FROM muster_laeufe WHERE at > ?").get(jetzt - 30 * TAG).k;
+  } catch {
+    return 0; // Tabelle fehlt (trocken an einer alten Datenbank)
+  }
+}
+
+const zahl = (v, fallback) => {
+  const n = Number(v);
+  return v !== undefined && v !== "" && Number.isFinite(n) && n >= 0 ? n : fallback;
+};
+
+// Ein Lauf. client: für Tests ein nachgebauter; sonst der echte (erst geladen, wenn er gebraucht wird).
+export async function analyse({
+  db, jetzt = Math.floor(Date.now() / 1000), tage = 91, maxJeHaus = 200, wenigDaten = false, ohneClaude = false, trocken = false,
+  client = null, modell = MODELL, maxKosten = 0.6, monatMax = 10, log = () => {},
+}) {
+  if (!trocken) for (const sql of SCHEMA) db.exec(sql);
+  const houses = db.prepare("SELECT id, key, kind FROM houses ORDER BY kind <> 'Neutral', key").all();
+  const letzte = db.prepare("SELECT max(at) AS at FROM scans").get().at;
+  if (!letzte) throw new Error("Keine Scans in der Datenbank");
+  const von = letzte - tage * TAG;
+  const bisTag = berlinZeit(letzte).tag;
+  const items = waehleGegenstaende(db, { bisTag, maxJeHaus });
+  log(`${items.size} Gegenstände, ${houses.length} Häuser, ab ${new Date(von * 1000).toISOString().slice(0, 10)}`);
+
+  // Die Scans je Haus der Reihe nach; jeder wird gelesen und gleich wieder vergessen (je etwa 300 KB).
+  const verlaeufe = [];
+  let scans = 0;
+  const st = db.prepare("SELECT at, data FROM scans WHERE house = ? AND at >= ? ORDER BY at");
+  for (const h of houses) {
+    const v = new Verlauf(h, items);
+    for (const row of st.iterate(h.id, von)) {
+      let scan;
+      try {
+        scan = JSON.parse(row.data);
+      } catch {
+        continue;
+      }
+      if (v.add(scan)) scans++;
+    }
+    if (v.scans) verlaeufe.push(v);
+  }
+  const tageMitDaten = new Set(verlaeufe.flatMap((v) => v.tag)).size;
+  const erster = verlaeufe.length ? Math.min(...verlaeufe.map((v) => v.at[0])) : letzte;
+  const opt = wenigDaten ? { wochentagTage: 7, uhrzeitTage: 2, haeuserTage: 2, einbruchTage: 3, nachfrageTage: 1 } : {};
+  const k = kandidaten(verlaeufe, opt);
+  const markt = marktTage(verlaeufe);
+  log(`${scans} Scans, ${tageMitDaten} Tage: ${k.gefunden} Kandidaten, ${k.nachFilter} nach Filtern, ${k.kandidaten.length} ausgewählt`);
+
+  const namen = new Map();
+  if (k.kandidaten.length) {
+    const ids = [...new Set(k.kandidaten.map((c) => c.item))];
+    for (const r of db.prepare(`SELECT id, name FROM items WHERE id IN (${ids.map(() => "?").join(",")})`).all(...ids)) namen.set(r.id, r.name);
+  }
+  const kontext = {
+    von: erster, bis: letzte, tage: tageMitDaten, scans,
+    haeuser: verlaeufe.map((v) => ({ id: v.house.id, haus: v.house.kind, scans: v.scans })),
+    gebuehr: GEBUEHR,
+    marktTage: markt.slice(-10).map((m) => ({ ...m, datum: new Date(m.tag * TAG * 1000).toISOString().slice(0, 10), wochentag: wochentagName((((m.tag + 3) % 7) + 7) % 7) })),
+  };
+
+  let claude = null;
+  const bisher = kostenBisher(db, jetzt);
+  if (!k.kandidaten.length) {
+    claude = { status: "keine", kosten: 0 };
+  } else if (ohneClaude) {
+    claude = { status: "ohne-claude", kosten: 0 };
+  } else {
+    try {
+      client = client ?? (await echterClient());
+      claude = await bewerten({ client, kandidaten: k.kandidaten, kontext, namen, modell, maxKosten, monatMax, bisher, nurZaehlen: trocken, log });
+    } catch (err) {
+      // Vor dem Aufruf (SDK fehlt, kein Zugang beim Zählen): nichts geschickt, nichts berechnet.
+      claude = { status: "fehler", modell, kosten: 0, grund: `${err?.status ? `HTTP ${err.status}` : err?.name || "Fehler"}: ${String(err?.message || err).slice(0, 300)}` };
+    }
+  }
+  log(`Claude: ${claude.status}${claude.grund ? ` (${claude.grund})` : ""}${claude.kosten ? `, ${claude.kosten.toFixed(4)} $` : ""}`);
+
+  // Kandidaten mit Claudes Urteil (soweit es eins gibt), sortiert nach Claudes Rang, dann nach dem eigenen Platz.
+  const urteil = new Map((claude.ergebnis?.bewertungen ?? []).map((b) => [b.id, b]));
+  const muster = k.kandidaten.map((c) => {
+    const { id, art, house, item, platz, ...daten } = c;
+    const b = urteil.get(id);
+    return { id, art, house, item, name: namen.get(item) ?? null, platz, urteil: b?.urteil ?? null, rang: b?.rang ?? null,
+      titel: b?.titel ?? null, erklaerung: b?.erklaerung ?? null, handlung: b?.handlung ?? null, risiko: b?.risiko ?? null, daten };
+  }).sort((a, b) => (a.rang ?? 1e9) - (b.rang ?? 1e9) || a.platz - b.platz);
+
+  const info = {
+    gegenstaende: items.size, gefunden: k.gefunden, nachFilter: k.nachFilter, weg: k.weg, gesendet: claude.gesendet ?? 0,
+    schlimmsterFall: claude.schlimmsterFall ?? null, grund: claude.grund ?? null, bisher, monatMax, maxKosten,
+    kostenGeschaetzt: claude.kostenGeschaetzt || undefined, wenigDaten: wenigDaten || undefined, marktTage: kontext.marktTage,
+    tage: tageMitDaten,
+  };
+  const lauf = {
+    at: jetzt, von: erster, bis: letzte, scans, status: claude.status, modell: claude.status === "keine" || claude.status === "ohne-claude" ? null : claude.modell ?? modell,
+    kosten: claude.kosten ?? 0, tokens_ein: claude.usage?.ein ?? null, tokens_aus: claude.usage?.aus ?? null,
+    zusammenfassung: claude.ergebnis?.zusammenfassung ?? null, pruefen: claude.ergebnis?.pruefen ?? [], info,
+  };
+  if (!trocken) lauf.id = speichern(db, lauf, muster);
+  return { lauf, muster, claude };
+}
+
+// Schreibt einen Lauf in einer Transaktion und räumt alte Läufe weg. Gibt die id des Laufs zurück.
+export function speichern(db, lauf, muster) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const r = db.prepare(`INSERT INTO muster_laeufe (at, von, bis, scans, status, modell, kosten, tokens_ein, tokens_aus, zusammenfassung, pruefen, info)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(lauf.at, lauf.von, lauf.bis, lauf.scans, lauf.status, lauf.modell, lauf.kosten,
+      lauf.tokens_ein, lauf.tokens_aus, lauf.zusammenfassung, JSON.stringify(lauf.pruefen), JSON.stringify(lauf.info));
+    const id = Number(r.lastInsertRowid);
+    const ins = db.prepare(`INSERT INTO muster (lauf, id, art, house, item, platz, urteil, rang, titel, erklaerung, handlung, risiko, daten)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (const m of muster) {
+      ins.run(id, m.id, m.art, m.house, m.item, m.platz, m.urteil, m.rang, m.titel, m.erklaerung, m.handlung, m.risiko, JSON.stringify(m.daten));
+    }
+    const alt = `SELECT id FROM muster_laeufe ORDER BY id DESC LIMIT -1 OFFSET ${BEHALTEN_LAEUFE}`;
+    db.exec(`DELETE FROM muster WHERE lauf IN (${alt})`);
+    db.exec(`DELETE FROM muster_laeufe WHERE id IN (${alt})`);
+    db.exec("COMMIT");
+    return id;
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bericht
+// ---------------------------------------------------------------------------
+export function geld(c) {
+  if (!Number.isFinite(c)) return "–";
+  const neg = c < 0 ? "−" : "";
+  c = Math.round(Math.abs(c));
+  const g = Math.floor(c / 10000), s = Math.floor((c % 10000) / 100), k = c % 100;
+  return neg + [g ? `${g}g` : "", s ? `${s}s` : "", k || (!g && !s) ? `${k}c` : ""].filter(Boolean).join(" ");
+}
+const prozent = (x) => (Number.isFinite(x) ? `${Math.round(x * 100)} %` : "–");
+const HAUS = { Alliance: "Allianz", Horde: "Horde", Neutral: "neutral" };
+const datum = (at) => new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", dateStyle: "medium", timeStyle: "short" }).format(new Date(at * 1000));
+const zweistellig = (h) => `${String(h).padStart(2, "0")} Uhr`;
+
+// Die Regel als Satz, für Bericht und Seite (public/app.js hat dieselbe).
+export function regelText(m) {
+  const d = m.daten, r = d.regel, haus = HAUS[d.haus] ?? d.haus;
+  switch (m.art) {
+    case "wochentag": return `${haus}: ${r.kauf} kaufen, ${r.verkauf} verkaufen`;
+    case "uhrzeit": return `${haus}: um ${zweistellig(r.kaufStunde)} kaufen, um ${zweistellig(r.verkaufStunde)} verkaufen`;
+    case "haeuser": return `${HAUS[r.kaufHaus]} kaufen, ${HAUS[r.verkaufHaus]} verkaufen (Spanne an ${prozent(d.traegt)} der Tage)`;
+    case "einbruch": return `${haus}: unter ${prozent(r.unter)} des Üblichen kaufen, nach 24–48 Stunden verkaufen (${d.einbrueche} Einbrüche)`;
+    case "nachfrage": return `${haus}: ${prozent(r.anteil)} der Käufe zwischen ${zweistellig(r.vonStunde)} und ${zweistellig(r.bisStunde)}`;
+    default: return m.art;
+  }
+}
+
+export function bericht({ lauf, muster }) {
+  const i = lauf.info, z = [];
+  z.push(`# Musterauswertung ${datum(lauf.at)}`, "");
+  z.push(`Daten: ${datum(lauf.von)} bis ${datum(lauf.bis)} (${i.tage} Tage mit Daten, ${lauf.scans} Scans), ${i.gegenstaende} Gegenstände angesehen.`);
+  z.push(`Kandidaten: ${i.gefunden} gefunden, ${i.nachFilter} nach Filtern (weg: ${i.weg.zuWenigEffekt} zu wenig Effekt, ${i.weg.verlustImBacktest} Verlust im Backtest, ${i.weg.zuWenigGold} zu wenig Gold), ${muster.length} ausgewählt.`);
+  const kosten = lauf.status === "trocken"
+    ? `Trocken: nichts geschickt. Schlimmstenfalls ${i.schlimmsterFall?.toFixed(3)} $ für ${i.gesendet} Kandidaten`
+    : lauf.modell ? `Claude (${lauf.modell}): ${lauf.status}, ${lauf.kosten.toFixed(3)} $${i.schlimmsterFall ? ` (schlimmstenfalls ${i.schlimmsterFall.toFixed(3)} $)` : ""}` : `Ohne Claude (${lauf.status})`;
+  z.push(`${kosten}; in den letzten 30 Tagen ${i.bisher.toFixed(2)} $ von ${i.monatMax} $.${i.grund ? ` Grund: ${i.grund}.` : ""}`, "");
+  if (lauf.zusammenfassung) z.push("## Zusammenfassung", "", lauf.zusammenfassung, "");
+  z.push("## Muster", "");
+  if (!muster.length) z.push("Keine.", "");
+  muster.forEach((m, n) => {
+    const d = m.daten, bt = d.backtest, l = d.liquiditaet;
+    z.push(`### ${n + 1}. ${m.titel || `${m.name ?? `Gegenstand ${m.item}`}: ${m.art}`}${m.urteil ? ` (${m.urteil})` : ""}`, "");
+    z.push(`- ${m.name ?? m.item} (${m.item}) · ${regelText(m)}`);
+    z.push(`- Preis im Median ${geld(d.preis)}, Effekt nach Gebühr ${prozent(d.effekt)}, ${d.tage} Tage`);
+    if (bt) z.push(`- Backtest (walk-forward): ${bt.handel} Käufe, ${bt.gewonnen} mit Gewinn, im Schnitt ${geld(bt.schnittGewinn)} je Stück nach Gebühr (Median ${geld(bt.medianGewinn)})`);
+    z.push(`- Menge: ${l.stueck} Stück in ${l.angebote} Angeboten${l.wegProTag != null ? `, etwa ${l.wegProTag} Stück je Tag weg` : ""}`);
+    if (m.erklaerung) z.push(`- ${m.erklaerung}`);
+    if (m.handlung) z.push(`- Handlung: ${m.handlung}`);
+    if (m.risiko) z.push(`- Risiko: ${m.risiko}`);
+    z.push("");
+  });
+  if (lauf.pruefen?.length) z.push("## Weitere Prüfungen", "", ...lauf.pruefen.map((p) => `- ${p}`), "");
+  if (i.marktTage?.length) z.push("## Marktweite Tage", "", ...i.marktTage.map((m) => `- ${m.datum} (${m.wochentag}), ${HAUS[m.haus]}: ${prozent(m.abweichung)} (${m.gegenstaende} Gegenstände)`), "");
+  return z.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Aufruf von der Kommandozeile
+// ---------------------------------------------------------------------------
+export function parseArgs(argv, env = process.env) {
+  const o = {
+    db: env.DB_PATH || "/var/lib/wow-auktionen/auktionen.db", tage: zahl(env.MUSTER_TAGE, 91), maxJeHaus: 200,
+    wenigDaten: false, ohneClaude: false, trocken: false, bericht: null, json: null,
+    modell: env.MUSTER_MODELL || MODELL, maxKosten: zahl(env.MUSTER_MAX_KOSTEN, 0.6), monatMax: zahl(env.MUSTER_MONAT_MAX, 10),
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i], wert = () => {
+      if (i + 1 >= argv.length) throw new Error(`${a} braucht einen Wert`);
+      return argv[++i];
+    };
+    if (a === "--db") o.db = wert();
+    else if (a === "--tage") o.tage = zahl(wert(), NaN);
+    else if (a === "--max-gegenstaende") o.maxJeHaus = zahl(wert(), NaN);
+    else if (a === "--wenig-daten") o.wenigDaten = true;
+    else if (a === "--ohne-claude") o.ohneClaude = true;
+    else if (a === "--trocken") o.trocken = true;
+    else if (a === "--bericht") o.bericht = wert();
+    else if (a === "--json") o.json = wert();
+    else throw new Error(`Unbekannter Schalter ${a}`);
+  }
+  if (!(o.tage >= 1) || !(o.maxJeHaus >= 1)) throw new Error("--tage und --max-gegenstaende brauchen eine Zahl ab 1");
+  if (!PREISE[o.modell]) throw new Error(`MUSTER_MODELL ${o.modell}: kein Preis hinterlegt (${Object.keys(PREISE).join(", ")})`);
+  return o;
+}
+
+// Für --trocken ohne Zugang: die Eingabe grob schätzen (etwa 3 Zeichen je Token bei JSON mit Zahlen) statt zu zählen.
+const schaetzer = { messages: { countTokens: async (p) => ({ input_tokens: Math.ceil(JSON.stringify(p).length / 3) }) } };
+
+async function main() {
+  // (o.db ist der Pfad: nicht mit in analyse geben, dort heißt db die offene Datenbank.)
+  const { db: pfad, ...o } = parseArgs(process.argv.slice(2));
+  const db = new DatabaseSync(pfad);
+  db.exec("PRAGMA busy_timeout = 10000");
+  const log = (t) => console.log(t);
+  let client = null;
+  if (o.trocken && !o.ohneClaude) {
+    try {
+      client = await echterClient();
+      await client.messages.countTokens({ model: o.modell, messages: [{ role: "user", content: "Test" }] });
+    } catch (err) {
+      log(`Token zählen über die API ging nicht (${err?.status ? `HTTP ${err.status}` : err?.name || "Fehler"}); die Eingabe wird geschätzt.`);
+      client = schaetzer;
+    }
+  }
+  const ergebnis = await analyse({ db, ...o, client, log });
+  db.close();
+  if (o.bericht) writeFileSync(o.bericht, bericht(ergebnis));
+  if (o.json) writeFileSync(o.json, JSON.stringify({ lauf: ergebnis.lauf, muster: ergebnis.muster }, null, 1));
+  if (ergebnis.lauf.id) log(`Lauf ${ergebnis.lauf.id} gespeichert: ${ergebnis.muster.length} Muster`);
+  if (ergebnis.claude.status === "fehler") process.exitCode = 1;
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  main().catch((err) => {
+    console.error(`Musterauswertung: ${err?.message || err}`);
+    process.exitCode = 1;
+  });
+}

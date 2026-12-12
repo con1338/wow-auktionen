@@ -96,7 +96,7 @@ foreach ($u in "", "http://auktionen.example.org", "http://localhost.evil.org", 
 # Data.lua prüfen
 # ---------------------------------------------------------------------------
 $fixtures = [System.IO.Path]::Combine($PSScriptRoot, "fixtures")
-foreach ($name in "marketdata-example.lua", "marketdata-render.lua", "marketdata-sample.lua") {
+foreach ($name in "marketdata-example.lua", "marketdata-render.lua", "marketdata-sample.lua", "marketdata-hints.lua") {
   $why = Test-Marktdaten ([System.IO.File]::ReadAllBytes([System.IO.Path]::Combine($fixtures, $name)))
   Check "market data accepted: $name" ($null -eq $why) $why
 }
@@ -108,6 +108,8 @@ foreach ($f in $bad) {
   Check "market data refused: $($f.Name)" ($null -ne $why)
 }
 Check "market data refused: empty" ($null -ne (Test-Marktdaten ([byte[]]@())))
+Check "hints: on without a setting" (Test-HinweiseAn ([pscustomobject]@{ url = "https://x.test" }))
+Check "hints: off with false" (-not (Test-HinweiseAn ([pscustomobject]@{ hinweise = $false })))
 Check "etag: from the head" ((Get-MarktEtag "-- EldoUI_MarketData 1 md1-14-7`nx") -eq "md1-14-7")
 Check "etag: not the placeholder" ($null -eq (Get-MarktEtag "-- EldoUI_MarketData 1 placeholder`nx"))
 

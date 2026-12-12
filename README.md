@@ -22,7 +22,8 @@ Der Server holt jede Stunde die drei PvE-Häuser über Blizzards Web-API und spe
 | `scripts/blizzard-abruf.mjs` | Holt die Auktionshäuser über Blizzards Web-API und rechnet sie in conUI's Format um (siehe unten). |
 | `server/` | Der Server: `server.mjs` (node:http, liefert `public/` aus, `/api/*` an `src/worker.js`) und `d1.mjs` (die Datenbank-Schicht über `node:sqlite`). Keine Abhängigkeiten. |
 | `scripts/blizzard-namen.mjs` | Holt fehlende Gegenstandsnamen von Blizzards API (vom Abruf benutzt). |
-| `deploy/` | systemd-Dienste für den Server und den stündlichen Abruf. |
+| `src/muster.js`, `scripts/muster-analyse.mjs`, `scripts/muster-claude.mjs` | Die Musterauswertung: Kandidaten und Backtest, der Lauf auf dem Server, der Aufruf an Claude mit Kostendeckel. |
+| `deploy/` | systemd-Dienste für den Server, den stündlichen Abruf und die Musterauswertung (alle 2 Tage). |
 | `docs/eigener-server.md` | Einrichten des Servers (LXC auf Proxmox, Cloudflare Tunnel), Updates, Fehler. |
 | `tests/` | `npm test`: App-Logik und Server (SQLite), Marktdaten, Uploader (mit PowerShell), Umrechnung der API-Daten, die Seite im Browser (Playwright, falls installiert). |
 
@@ -75,11 +76,13 @@ Die Seite fragt einmal nach dem Token und merkt sich die Anmeldung ein Jahr (Coo
 - **Gegenstand:** Preis pro Stück und angebotene Stück beider Häuser als Verlauf (14 / 30 / 90 Tage / alles; Tiefstpreis des Tages oder letzter Scan des Tages), der aktuelle Stand je Haus mit Mittel über 14 Tage, eine Tabelle pro Tag mit dem Unterschied zwischen den Häusern.
 - **Beide Häuser:** der letzte Scan jedes Hauses nebeneinander, sortierbar, mit Filter nach Name, Preis und Stück.
 - **Änderungen:** was seit dem vorigen Scan, 1, 7 oder 14 Tagen gefallen oder gestiegen ist, was neu im Angebot ist und was verschwunden ist.
+- **Muster:** wiederkehrende Muster aus dem Stundenverlauf (billige und teure Wochentage und Uhrzeiten, eine Spanne zwischen Fraktionshaus und neutralem Haus, kurze Einbrüche, wann Käufer zugreifen), je mit Backtest (walk-forward, nach Gebühr) und Menge, von Claude beurteilt und erklärt. Alle 2 Tage neu, freiwillig ([eigener Server, B7](docs/eigener-server.md#b7-musterauswertung-mit-claude-freiwillig)); nur Hinweise, gekauft wird nichts.
 
 ## Daten und Grenzen
 
 - **Tabellen:** `scans` hält jeden Scan als Text, wie conUI ihn schrieb, 183 Tage lang (`KEEP_SCAN_DAYS`; für *Beide Häuser*, *Änderungen* und als Stundenverlauf für Muster nach Wochentag und Uhrzeit). `daily` hält eine Zeile pro Gegenstand, Haus und Tag (Kalendertag in Berlin): den Tiefstpreis aller Scans des Tages und Preis, Stück und Angebote des neuesten. Sie hält 183 Tage (`KEEP_DAILY_DAYS`); der erste Upload jedes Tages löscht ältere. `items` hält Namen und Qualität.
 - **Schreiben:** Der erste Scan eines Hauses am Tag schreibt eine Zeile pro Gegenstand (Horde etwa 7.000, Neutral etwa 5.000); weitere Scans desselben Tages schreiben nur Zeilen, die sich geändert haben. Die Datenbank rechnet die Zeilen eines Scans selbst aus dem JSON (`json_each`).
+- **Muster:** `muster_laeufe` (je Lauf Zeit, Status, Modell, Kosten, Claudes Zusammenfassung) und `muster` (je Muster Regel, Backtest und Menge als JSON, Claudes Urteil und Text); es bleiben die letzten 60 Läufe. An Claude geht je Lauf ein Aufruf mit Gegenstandsnamen und Zahlen, keine Konto- oder Charakterdaten.
 - **Platz:** etwa 13 MB rohe Scans am Tag (3 Häuser × 24 Abrufe), mit dem Verkaufs-Schätzer `flow` bis etwa 18 MB; bei 183 Tagen rund 3–3,5 GB, dazu bis etwa 200 MB Tageszeilen.
 
 ## Was der Uploader schickt und holt
@@ -89,6 +92,8 @@ Er schickt nur den JSON-Text aus `EldoUIAuctionExport`: das Haus (z. B. `Region-
 Und er holt etwa alle 10 Minuten die **Marktdaten fürs Addon** (`GET /api/addon-data`, mit ETag): die fertige Datei `Data.lua` mit dem letzten Scan jedes Hauses und den Tagestiefstpreisen der letzten 14 Tage. `Data.lua` ist Lua-Code, den das Spiel ausführt. Darum prüft der Uploader die **ganze Datei Zeile für Zeile** gegen den Vertrag (nur ASCII und LF, feste Kopf- und Endzeilen, Hausschlüssel nur aus Buchstaben, Ziffern, Leerzeichen und `. _ ' -` plus ` - Alliance|Horde|Neutral`, Datenzeilen nur aus Ziffern und Kommas, `items` = Zahl der Zeilen; höchstens 8 MB, 16 Häuser, 50.000 Zeilen je Haus und 200 Zeichen je Zeile, ein größerer Download wird abgebrochen) und ersetzt `<WoW>\Interface\AddOns\EldoUI_MarketData\Data.lua` erst dann, über eine Datei daneben; eine kaputte oder verfälschte Antwort ersetzt nie eine gute Datei. Die Adresse muss `https://` sein (`http://` nur für localhost). Nach einer Fehlerantwort wartet er eine Stunde; bietet die Adresse keine Marktdaten an (404/501, z. B. eine falsche Adresse), meldet er das einmal und fragt erst nach 6 Stunden wieder. Den Ordner legt er nicht an (er kommt mit conUI). Hat ein conUI-Update die Datei durch seinen Platzhalter (`-- EldoUI_MarketData 1 placeholder`) ersetzt, schreibt er sie innerhalb einer Minute neu. conUI liest sie beim Login bzw. nach `/reload`. Abschalten: `"marktdaten": false` in `uploader\config.json` (oder `einrichten.ps1 -Marktdaten aus`).
 
 Das Format (Version 1) legt conUI fest: [docs/wiki/auction-market-data.md im conUI-Repo](https://github.com/con1338/conUI/blob/main/docs/wiki/auction-market-data.md). Je Haus eine Zeile pro Gegenstand `id,preis,stück,angebote,d0,…,d13` mit den Tagestiefstwerten der UTC-Tage; keine Namen. Der Server rechnet die Berliner Tage aus `daily` auf denselben Kalendertag in UTC um (1–2 Stunden Verschiebung, für den Median ohne Belang); zwischen 22 und 24 Uhr UTC, wenn Berlin schon den nächsten Tag hat, zählt dessen Zeile zum heutigen UTC-Tag (`d0`).
+
+**Hinweise aus der Musterauswertung** (freiwilliger Teil von Format 1): Der Uploader fragt `GET /api/addon-data?hints=1`; dann hängt der Server nach den Häusern einen Block `hints` an, je Haus eine Zeile pro Muster `id,art,a,b,urteil,gewinn` (nur Ziffern und Kommas, keine Namen und kein Text). Darin stehen nur Muster, die Claude im neuesten Lauf der letzten 14 Tage stark oder mittel nannte; ohne solche fehlt der Block, und die Datei ist dieselbe wie ohne. Ohne den Parameter (ältere Uploader) bleibt alles, wie es war, und conUI-Versionen ohne Hinweise übergehen den Block. Der Uploader prüft ihn so streng wie die Häuser. Abschalten: `"hinweise": false` in `uploader\config.json`. Die Codes stehen in `src/addon.js` und im Vertrag bei conUI.
 
 ## Freunde einladen (Lesezugang)
 
@@ -119,7 +124,7 @@ Zusätzlich zur Anmeldung mit dem Token kann Cloudflare Access die Domain nur f�
 ## Entwickeln
 
 ```powershell
-npm test          # App-Logik und Server + Marktdaten + Uploader (mit pwsh oder powershell.exe) + API-Umrechnung + Seite (Playwright)
+npm test          # App-Logik und Server + Marktdaten + Uploader (mit pwsh oder powershell.exe) + API-Umrechnung + Muster + Seite (Playwright)
 npm run dev       # der Server lokal auf http://127.0.0.1:8787, Einstellungen aus .dev.vars:
                   #   AH_TOKEN=<mindestens 20 Zeichen>
                   #   DB_PATH=dev.db
