@@ -24,7 +24,8 @@
 // 7.000 Gegenständen schreibt also höchstens ~7.000 Zeilen.
 //
 // Aufbewahrung, per Umgebung einstellbar:
-//   KEEP_SCAN_DAYS   rohe Scans, Standard 30 Tage (gezählt ab dem neuesten Scan des Hauses)
+//   KEEP_SCAN_DAYS   rohe Scans, Standard 183 Tage (gezählt ab dem neuesten Scan des Hauses). Sie sind der einzige
+//                    Stundenverlauf; die Musterauswertung braucht viele Wochen davon (Wochentag, Uhrzeit).
 //   KEEP_DAILY_DAYS  Tageszeilen, Standard 183 Tage (6 Monate). Der erste Upload jedes Berliner Tages löscht
 //                    einmal alles, was älter ist (liest dabei einmal ganz daily; kein Index auf day).
 
@@ -35,6 +36,8 @@ export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT, quality INTEGER)`,
   `CREATE TABLE IF NOT EXISTS scans (id INTEGER PRIMARY KEY, house INTEGER NOT NULL, at INTEGER NOT NULL,
      listings INTEGER NOT NULL, items INTEGER NOT NULL, data TEXT NOT NULL, UNIQUE (house, at))`,
+  // Für /api/status (die neuesten Scans aller Häuser): ohne ihn läse es bei 183 Tagen jede der ~13.000 Zeilen.
+  `CREATE INDEX IF NOT EXISTS scans_at ON scans (at)`,
   `CREATE TABLE IF NOT EXISTS daily (item INTEGER NOT NULL, house INTEGER NOT NULL, day INTEGER NOT NULL,
      low INTEGER NOT NULL, last INTEGER NOT NULL, units INTEGER NOT NULL, offers INTEGER NOT NULL, seen INTEGER NOT NULL,
      PRIMARY KEY (item, house, day)) WITHOUT ROWID`,
@@ -42,7 +45,7 @@ export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)`,
 ];
 
-const KEEP_SCAN_DAYS = 30;
+const KEEP_SCAN_DAYS = 183;
 const KEEP_DAILY_DAYS = 183;
 // Eine Zahl von Tagen aus der Umgebung (ganz, mindestens 1), sonst fallback.
 export function daysOf(value, fallback) {

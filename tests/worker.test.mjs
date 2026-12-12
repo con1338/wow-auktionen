@@ -198,7 +198,8 @@ before(async () => {
   const { buildServer } = await import("../server/server.mjs");
   rmSync(DBDIR, { recursive: true, force: true });
   mkdirSync(DBDIR, { recursive: true });
-  nodeServer = buildServer({ db: join(DBDIR, "test.db"), workerEnv: { AH_TOKEN: TOKEN, LESE_TOKENS: READERS } });
+  // KEEP_SCAN_DAYS 30 statt der Vorgabe 183: so prüft ein Test mit Scans über gut einen Monat das Aufräumen.
+  nodeServer = buildServer({ db: join(DBDIR, "test.db"), workerEnv: { AH_TOKEN: TOKEN, LESE_TOKENS: READERS, KEEP_SCAN_DAYS: "30" } });
   await new Promise((r) => nodeServer.listen(0, "127.0.0.1", r));
   BASE = `http://127.0.0.1:${nodeServer.address().port}`;
 });
@@ -347,7 +348,7 @@ test("server: friends with a read token read everything and upload nothing", asy
   assert.equal((await call("/api/scan?house=1", { headers: cookie })).status, 200);
 });
 
-test("server: scans older than 30 days (KEEP_SCAN_DAYS) leave, the days stay", async () => {
+test("server: scans older than KEEP_SCAN_DAYS (here 30) leave, the days stay", async () => {
   const later = D + 32 * 86400;
   const r = await upload(snap(N, "Neutral", later, [[2589, "Leinenstoff", 1, 70, 3, 1]]));
   assert.ok(r.data.written.removedScans >= 4, JSON.stringify(r.data));

@@ -4,7 +4,7 @@ Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container a
 
 - `server/server.mjs` liefert `public/` aus und beantwortet `/api/*` mit `src/worker.js`, die Daten liegen in SQLite (`node:sqlite`). Keine Abhängigkeiten, kein `npm ci`.
 - `scripts/blizzard-abruf.mjs` holt jede Stunde um Minute 45 die drei PvE-Häuser und schickt sie an den Server (`deploy/wow-auktionen-abruf.timer`). Danach holt es fehlende Gegenstandsnamen (Deutsch, mit Qualität) von Blizzards API; einmal am Anfang alle auf einmal (`deploy/wow-auktionen-namen.service`, etwa eine halbe Minute). Gemessen kennt Blizzard 97 % der Gegenstände; der Rest sind neue Forever-Gegenstände, die nur ein conUI-Scan benennen kann.
-- Aufbewahrung: rohe Scans 30 Tage (`KEEP_SCAN_DAYS`), das ist auch der Stundenverlauf; Tageszeilen 183 Tage (`KEEP_DAILY_DAYS`). `daily` wird bei jedem Upload geschrieben (nur geänderte Zeilen), aufgeräumt beim ersten Upload jedes Tages.
+- Aufbewahrung: rohe Scans 183 Tage (`KEEP_SCAN_DAYS`), das ist auch der Stundenverlauf (für Muster nach Wochentag und Uhrzeit braucht es viele Wochen davon); Tageszeilen 183 Tage (`KEEP_DAILY_DAYS`). `daily` wird bei jedem Upload geschrieben (nur geänderte Zeilen), aufgeräumt beim ersten Upload jedes Tages.
 - Wer die Seite früher bei Cloudflare (Worker und Datenbank) hatte: [Alte Cloudflare-Seite abbauen](#alte-cloudflare-seite-abbauen).
 
 **Nicht selbst ausgeführt** (keine passende Umgebung): Proxmox, alles mit `apt`, `systemctl`, `journalctl`, `runuser` und `cloudflared`. Die systemd-Dateien sind mit `systemd-analyze verify` geprüft. Server und Abruf mit `--upload` an den Server liefen in einer Linux-Sandbox mit Node 22.
@@ -51,7 +51,7 @@ In Proxmox *Create CT*:
 
 Netzwerk und das nächtliche Backup über den PBS richtest du selbst ein. Für das Backup genügt der Schnappschuss des Containers: SQLite mit WAL übersteht ihn wie einen Stromausfall.
 
-Platzbedarf: etwa 15 MB rohe Scans am Tag (3 Häuser × 24 × ~210 KB), bei 30 Tagen rund 450 MB, dazu bis etwa 200 MB Tageszeilen für 6 Monate.
+Platzbedarf: etwa 13 MB rohe Scans am Tag (3 Häuser × 24 × 130–210 KB), mit dem Verkaufs-Schätzer `flow` bis etwa 18 MB; bei 183 Tagen rund 3–3,5 GB, dazu bis etwa 200 MB Tageszeilen für 6 Monate und etwa 20 MB für den letzten Stand der Auktionen (`/var/lib/wow-auktionen/vorher`). 20 GB Platte reichen also gut.
 
 Alle folgenden Befehle als root im Container (Proxmox › Container › *Console*, oder `pct enter <ID>` auf dem Host).
 
@@ -131,7 +131,7 @@ LESE_TOKENS=
 # Hinter dem Cloudflare Tunnel: Login setzt das Secure-Cookie. Der Server lauscht nur auf 127.0.0.1.
 TRUST_PROXY=1
 # Freiwillig, das sind die Vorgaben:
-# KEEP_SCAN_DAYS=30
+# KEEP_SCAN_DAYS=183
 # KEEP_DAILY_DAYS=183
 ```
 

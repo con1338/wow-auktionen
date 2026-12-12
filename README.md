@@ -78,9 +78,9 @@ Die Seite fragt einmal nach dem Token und merkt sich die Anmeldung ein Jahr (Coo
 
 ## Daten und Grenzen
 
-- **Tabellen:** `scans` hält jeden Scan als Text, wie conUI ihn schrieb, 30 Tage lang (`KEEP_SCAN_DAYS`; für *Beide Häuser* und *Änderungen*). `daily` hält eine Zeile pro Gegenstand, Haus und Tag (Kalendertag in Berlin): den Tiefstpreis aller Scans des Tages und Preis, Stück und Angebote des neuesten. Sie hält 183 Tage (`KEEP_DAILY_DAYS`); der erste Upload jedes Tages löscht ältere. `items` hält Namen und Qualität.
+- **Tabellen:** `scans` hält jeden Scan als Text, wie conUI ihn schrieb, 183 Tage lang (`KEEP_SCAN_DAYS`; für *Beide Häuser*, *Änderungen* und als Stundenverlauf für Muster nach Wochentag und Uhrzeit). `daily` hält eine Zeile pro Gegenstand, Haus und Tag (Kalendertag in Berlin): den Tiefstpreis aller Scans des Tages und Preis, Stück und Angebote des neuesten. Sie hält 183 Tage (`KEEP_DAILY_DAYS`); der erste Upload jedes Tages löscht ältere. `items` hält Namen und Qualität.
 - **Schreiben:** Der erste Scan eines Hauses am Tag schreibt eine Zeile pro Gegenstand (Horde etwa 7.000, Neutral etwa 5.000); weitere Scans desselben Tages schreiben nur Zeilen, die sich geändert haben. Die Datenbank rechnet die Zeilen eines Scans selbst aus dem JSON (`json_each`).
-- **Platz:** etwa 15 MB rohe Scans am Tag (3 Häuser × 24 Abrufe), bei 30 Tagen rund 450 MB, dazu bis etwa 200 MB Tageszeilen.
+- **Platz:** etwa 13 MB rohe Scans am Tag (3 Häuser × 24 Abrufe), mit dem Verkaufs-Schätzer `flow` bis etwa 18 MB; bei 183 Tagen rund 3–3,5 GB, dazu bis etwa 200 MB Tageszeilen.
 
 ## Was der Uploader schickt und holt
 
@@ -106,7 +106,7 @@ Den Token gibst du dem Freund am besten auf einem anderen Weg als den Link zur S
 
 ## Über Blizzards Web-API
 
-Die Häuser lassen sich ohne Spiel holen: `scripts/blizzard-abruf.mjs` fragt die Game-Data-API von Blizzard (`dynamic-forever-eu`) und macht aus jedem Haus einen Scan im selben Format und mit demselben Schlüssel wie conUI (`Region-PvE - Alliance`, `- Horde`, `- Neutral`). Es braucht einen eigenen API-Client von Blizzard (`BLIZZARD_CLIENT_ID`, `BLIZZARD_CLIENT_SECRET`) und schreibt mit `--out <ordner>` Dateien oder schickt mit `--upload <url>` (und `AH_TOKEN`) an den Server. Auf dem Server macht das der Timer jede Stunde um Minute 45; derselbe Abruf holt fehlende Gegenstandsnamen (Deutsch, mit Qualität; etwa 97 % kennt Blizzard).
+Die Häuser lassen sich ohne Spiel holen: `scripts/blizzard-abruf.mjs` fragt die Game-Data-API von Blizzard (`dynamic-forever-eu`) und macht aus jedem Haus einen Scan im selben Format und mit demselben Schlüssel wie conUI (`Region-PvE - Alliance`, `- Horde`, `- Neutral`). Es braucht einen eigenen API-Client von Blizzard (`BLIZZARD_CLIENT_ID`, `BLIZZARD_CLIENT_SECRET`) und schreibt mit `--out <ordner>` Dateien oder schickt mit `--upload <url>` (und `AH_TOKEN`) an den Server. Auf dem Server macht das der Timer jede Stunde um Minute 45; derselbe Abruf holt fehlende Gegenstandsnamen (Deutsch, mit Qualität; etwa 97 % kennt Blizzard) und schreibt einen Verkaufs-Schätzer in den Scan (`flow`: je Gegenstand die Stück, die seit dem vorigen Stand früh verschwanden, und die neu eingestellten; siehe [docs/blizzard-api.md](docs/blizzard-api.md#verkaufs-schätzer-flow)).
 
 Welche Haus-ID zu welchem Haus gehört, sagt die API nicht. Die Vorgabe (Allianz 111, Horde 114, neutral 117) folgt den Community-Angaben; prüfen lässt sie sich, indem man kurz nach einem Spiel-Scan `--out` mit `--regelsatz PvE` und `--regelsatz PvP` laufen lässt und ein paar Preise mit der Seite vergleicht.
 
