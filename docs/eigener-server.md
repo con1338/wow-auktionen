@@ -2,7 +2,8 @@
 
 Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container auf dem eigenen Proxmox. Von außen erreichbar ist die Seite über einen Cloudflare Tunnel unter `https://auktionen.<deine-domain>`.
 
-- `server/server.mjs` liefert `public/` aus und beantwortet `/api/*` mit `src/worker.js`, die Daten liegen in SQLite (`node:sqlite`). Keine Abhängigkeiten, kein `npm ci`.
+- `server/server.mjs` liefert `public/` aus und beantwortet `/api/*` mit `src/worker.js`, die Daten liegen in SQLite (`node:sqlite`). Server und Abruf haben keine Abhängigkeiten; nur die Musterauswertung braucht das SDK von Anthropic (`npm ci --omit=dev`, [B7](#b7-musterauswertung-mit-claude-freiwillig)).
+- `scripts/muster-analyse.mjs` sucht alle 2 Tage Muster in den Scans (Wochentag, Uhrzeit, Spanne zwischen Häusern, Einbrüche, Nachfrage), prüft sie im Backtest und lässt sie von Claude beurteilen (`deploy/wow-auktionen-muster.timer`). Die Seite zeigt sie unter *Muster*.
 - `scripts/blizzard-abruf.mjs` holt jede Stunde um Minute 45 die drei PvE-Häuser und schickt sie an den Server (`deploy/wow-auktionen-abruf.timer`). Danach holt es fehlende Gegenstandsnamen (Deutsch, mit Qualität) von Blizzards API; einmal am Anfang alle auf einmal (`deploy/wow-auktionen-namen.service`, etwa eine halbe Minute). Gemessen kennt Blizzard 97 % der Gegenstände; der Rest sind neue Forever-Gegenstände, die nur ein conUI-Scan benennen kann.
 - Aufbewahrung: rohe Scans 183 Tage (`KEEP_SCAN_DAYS`), das ist auch der Stundenverlauf (für Muster nach Wochentag und Uhrzeit braucht es viele Wochen davon); Tageszeilen 183 Tage (`KEEP_DAILY_DAYS`). `daily` wird bei jedem Upload geschrieben (nur geänderte Zeilen), aufgeräumt beim ersten Upload jedes Tages.
 - Wer die Seite früher bei Cloudflare (Worker und Datenbank) hatte: [Alte Cloudflare-Seite abbauen](#alte-cloudflare-seite-abbauen).
@@ -28,6 +29,7 @@ Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container a
 - [ ] B4 Seite über die Domain prüfen
 - [ ] B5 Uploader auf dem PC auf die neue Adresse umstellen (Marktdaten fürs Addon, die letzten Namen) oder abschalten
 - [ ] B6 Freunde über `LESE_TOKENS`
+- [ ] B7 Musterauswertung mit Claude (freiwillig)
 
 **Danach:** [Prüfen](#prüfen) und, wenn nötig, [typische Fehler](#typische-fehler).
 
@@ -133,6 +135,13 @@ TRUST_PROXY=1
 # Freiwillig, das sind die Vorgaben:
 # KEEP_SCAN_DAYS=183
 # KEEP_DAILY_DAYS=183
+# Für die Musterauswertung (B7): dein API-Schlüssel von console.anthropic.com. Er steht nur hier.
+# ANTHROPIC_API_KEY=…
+# Freiwillig, das sind die Vorgaben: Modell, Obergrenze je Lauf und in 30 Tagen (Dollar), Tage zurück.
+# MUSTER_MODELL=claude-sonnet-5-5
+# MUSTER_MAX_KOSTEN=0.60
+# MUSTER_MONAT_MAX=10
+# MUSTER_TAGE=91
 ```
 
 Speichern mit Strg+O, Enter, Strg+X.
@@ -295,6 +304,54 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uploader\einrichten.ps1 -U
 
 Der Freund meldet sich auf `https://auktionen.<deine-domain>` mit seinem Token an; unten steht dann „Mit Lesezugang angemeldet“. Zugang beenden: Eintrag löschen, neu starten. Die Regeln (jeder Token nur einmal, nie der `AH_TOKEN`) stehen in der README unter *Freunde einladen*.
 
+### B7 Musterauswertung mit Claude (freiwillig)
+
+Alle 2 Tage um 6:50 Uhr liest `scripts/muster-analyse.mjs` die Scans der letzten 91 Tage, nimmt je Haus die 200 umsatzstärksten Gegenstände und sucht Muster: billige und teure Wochentage und Uhrzeiten, eine Spanne zwischen Fraktionshaus und neutralem Haus, die über Tage hält, kurze Einbrüche, wann Käufer zugreifen. Jedes Muster wird an der Vergangenheit geprüft (walk-forward: die Regel nur aus früheren Tagen, Gebühr abgezogen). Dann geht **ein** Aufruf an Claude (`claude-sonnet-5-5`) mit den bis zu 40 besten Kandidaten, ihren Namen und Zahlen; Claude beurteilt, erklärt und ordnet sie und sortiert Rauschen aus. Die Seite zeigt das Ergebnis unter *Muster*, die Gegenstandsseite die Muster des Gegenstands. Gekauft wird nichts.
+
+**Kosten:** Vor dem Aufruf wird die Eingabe gezählt; die Ausgabe ist durch `max_tokens` begrenzt. Der schlimmste Fall zählt doppelt (lehnt Claude ab, kann der Server die Anfrage auf einem Ersatzmodell wiederholen, *server-side fallback*). Er muss unter `MUSTER_MAX_KOSTEN` (0,60 $) und unter dem Rest von `MUSTER_MONAT_MAX` (10 $ in 30 Tagen) liegen, sonst gehen weniger Kandidaten oder gar keine hinaus. Ein Lauf kostet erwartungsgemäß um 0,10 $, alle 2 Tage also etwa 1,50–2 $ im Monat. Die tatsächlichen Kosten jedes Laufs stehen auf der Seite und im Journal.
+
+Den Schlüssel trägst du selbst in `/etc/wow-auktionen.env` ein (A5, `ANTHROPIC_API_KEY=…`), nie in einen Chat oder in das Repo. Dann das SDK installieren (einmal, und nach Updates mit geänderter `package-lock.json`):
+
+```sh
+runuser -u auktionen -- npm ci --omit=dev --prefix /opt/wow-auktionen/app
+```
+
+```sh
+cp /opt/wow-auktionen/app/deploy/wow-auktionen-muster.service /opt/wow-auktionen/app/deploy/wow-auktionen-muster.timer /etc/systemd/system/
+```
+
+```sh
+systemctl daemon-reload
+```
+
+Einmal von Hand (dauert ein bis wenige Minuten):
+
+```sh
+systemctl start wow-auktionen-muster.service
+```
+
+```sh
+journalctl -u wow-auktionen-muster.service -n 20 --no-pager
+```
+
+Erwartet etwa: „600 Gegenstände, 3 Häuser“, „… Scans, … Tage: … Kandidaten“, „Claude: 25 Kandidaten, … Token Eingabe, max_tokens 16000, schlimmstenfalls 0.35 $“, „Claude: ok, 0.0900 $“, „Lauf 1 gespeichert“. Dann den Timer:
+
+```sh
+systemctl enable --now wow-auktionen-muster.timer
+```
+
+```sh
+systemctl list-timers wow-auktionen-muster.timer --no-pager
+```
+
+Nur rechnen, ohne Claude und ohne zu speichern, mit einem Bericht als Markdown (auch ohne Schlüssel; die Eingabe wird dann geschätzt):
+
+```sh
+runuser -u auktionen -- node /opt/wow-auktionen/app/scripts/muster-analyse.mjs --db /var/lib/wow-auktionen/auktionen.db --trocken --bericht /tmp/muster.md
+```
+
+In den ersten zwei Wochen gibt es noch keine Wochentags-Muster (sie brauchen jeden Wochentag zweimal); `--wenig-daten` senkt die Schwellen für einen ersten Blick. Weniger oft: im Timer `OnCalendar=Mon *-*-* 06:50:00` (wöchentlich), dann `systemctl daemon-reload`.
+
 ---
 
 ## Prüfen
@@ -306,7 +363,7 @@ systemctl status wow-auktionen.service --no-pager
 ```
 
 ```sh
-systemctl list-timers wow-auktionen-abruf.timer --no-pager
+systemctl list-timers 'wow-auktionen-*' --no-pager
 ```
 
 Die letzten Abrufe (jeder etwa 3 s, drei Zeilen „hochgeladen“ und eine „Namen: …“):
@@ -341,7 +398,7 @@ runuser -u auktionen -- git -C /opt/wow-auktionen/app pull --ff-only
 systemctl restart wow-auktionen.service
 ```
 
-`npm ci` ist nicht nötig: Das Projekt hat keine Abhängigkeiten, Server, Abruf und Tests brauchen nur Node. Der Abruf nimmt beim nächsten Lauf von selbst die neue Fassung. Haben sich Dateien in `deploy/` geändert, sie wie in B2 neu kopieren und `systemctl daemon-reload`.
+Server und Abruf brauchen nur Node; der Abruf nimmt beim nächsten Lauf von selbst die neue Fassung. Hat sich `package-lock.json` geändert und läuft die Musterauswertung (B7), einmal `runuser -u auktionen -- npm ci --omit=dev --prefix /opt/wow-auktionen/app`. Haben sich Dateien in `deploy/` geändert, sie wie in B2 (und B7) neu kopieren und `systemctl daemon-reload`.
 
 ## Typische Fehler
 
@@ -358,6 +415,8 @@ systemctl edit wow-auktionen-abruf.service
 ```sh
 systemctl edit wow-auktionen-namen.service
 ```
+
+(und, wenn eingerichtet, `systemctl edit wow-auktionen-muster.service`)
 
 Das leere `ReadWritePaths=` gehört dazu: Es richtet sonst selbst einen eigenen Mount-Namespace ein, und der Fehler bliebe.
 
@@ -382,6 +441,10 @@ systemctl restart wow-auktionen.service
 **Abruf meldet `Upload …: HTTP 401`:** Der Server kennt einen anderen `AH_TOKEN` als der Abruf; beide lesen dieselbe Datei, also nach einer Änderung den Server neu starten.
 
 **Abruf meldet „keine Auktionen“ oder „verschiedenen Ständen“:** Blizzard lieferte ein leeres Haus oder war mitten im Schreiben; für dieses Haus gibt es diese Stunde keinen Scan, der nächste Abruf holt es. Hält es an, `journalctl -u wow-auktionen-abruf.service` lesen.
+
+**Musterauswertung meldet `Claude: budget`:** Der schlimmste Fall des Laufs passte nicht mehr unter `MUSTER_MONAT_MAX` (Kosten der letzten 30 Tage plus diesen Lauf). Die Kandidaten sind trotzdem gerechnet und auf der Seite, nur ohne Claudes Urteil. Höher setzen oder warten.
+
+**Musterauswertung meldet `HTTP 401` oder `Cannot find package '@anthropic-ai/sdk'`:** `ANTHROPIC_API_KEY` fehlt oder ist falsch (in `/etc/wow-auktionen.env`, danach braucht es keinen Neustart), oder `npm ci --omit=dev` fehlt (B7).
 
 **Die Domain zeigt 502:** Der Tunnel steht, der Server antwortet nicht. `systemctl status wow-auktionen.service` und lokal mit `curl` prüfen (B2). Im Tunnel unter *Routes* muss die *Service URL* `http://127.0.0.1:8787` sein (mit `http://`, nicht https).
 

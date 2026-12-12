@@ -1,5 +1,6 @@
 // Erzeugt die Data.lua-Fixtures für die Tests in Node (tests/addon.test.mjs) und PowerShell (tests/uploader.test.ps1):
 //   tests/fixtures/marketdata-render.lua     eine Ausgabe unseres Renderers mit Randfällen (gültig)
+//   tests/fixtures/marketdata-hints.lua      dieselbe mit dem freiwilligen Hinweis-Block (gültig)
 //   tests/fixtures/marketdata-bad/*.lua      Dateien, die der Uploader ablehnen muss (Angriffe und Formfehler)
 // Grundlage der kaputten Dateien ist die Beispieldatei aus dem Vertrag (marketdata-example.lua).
 //   node tests/fixtures/make-marketdata.mjs
@@ -27,9 +28,21 @@ export function renderFixture() {
   return renderAddonLua(RENDER_DATA, "md1-14-42");
 }
 
+// Dieselben Häuser mit Hinweisen der Musterauswertung (?hints=1): jede Art einmal, ein Gewinn leer, ein Haus ohne
+// Zeilen (fällt weg).
+export const RENDER_HINTS = [
+  { key: "Mal'Ganis.EU - Alliance", run: 1796890000, lines: ["1,1,2,6,1,12737", "1,5,18,22,2,", "4711,2,5,20,1,5811", "19019,3,3,100,1,8478"] },
+  { key: "Region-PvE - Horde", run: 1796890000, lines: [] },
+  { key: "Region-PvE - Neutral", run: 1796890000, lines: ["2589,4,70,24,2,17952"] },
+];
+export function hintsFixture() {
+  return renderAddonLua(RENDER_DATA, "md1-14-42-h7", RENDER_HINTS);
+}
+
 // Name → Inhalt (Buffer). Jede Datei muss abgelehnt werden.
 export function badFiles() {
   const ex = readFileSync(join(HERE, "marketdata-example.lua"), "latin1");
+  const hi = hintsFixture();
   const b = (s) => Buffer.from(s, "latin1");
   const replaceOnce = (s, from, to) => {
     if (!s.includes(from)) throw new Error("nicht gefunden: " + from);
@@ -69,14 +82,31 @@ export function badFiles() {
     "long-line": b(replaceOnce(ex, "2772,,,,,900,950\n", "2772,,,," + "1".repeat(200) + "\n")),
     "too-many-fields": b(replaceOnce(ex, "2772,,,,,900,950\n", "2772,,," + ",1".repeat(15) + "\n")),
     "tab-in-data": b(replaceOnce(ex, "2772,,,,,900,950\n", "2772,,,,,900,950\t\n")),
+    // Der freiwillige Hinweis-Block: nur an seiner Stelle, nur Ziffern und Kommas in der festen Form.
+    "hints-letters": b(replaceOnce(hi, "2589,4,70,24,2,17952\n", "2589,4,70,24,2,1795e\n")),
+    "hints-art": b(replaceOnce(hi, "2589,4,70,24,2,17952\n", "2589,6,70,24,2,17952\n")),
+    "hints-fields": b(replaceOnce(hi, "2589,4,70,24,2,17952\n", "2589,4,70,24,2,17952,1\n")),
+    "hints-long-string-end": b(replaceOnce(hi, "2589,4,70,24,2,17952\n", "2589]] .. (function() EldoUI_Pwned = true return '' end)() .. [[\n")),
+    "hints-key-code": b(replaceOnce(hi, '{ key = "Region-PvE - Neutral", run', '{ key = "Region-PvE - Neutral" .. (function() EldoUI_Pwned = true return "" end)() .. "", run')),
+    "hints-extra-field": b(replaceOnce(hi, ", run = 1796890000, data = [[\n2589", ", run = 1796890000, x = (function() EldoUI_Pwned = true end)(), data = [[\n2589")),
+    "hints-before-houses": b(hintsFirst(hi)),
+    "hints-twice": b(replaceOnce(hi, "\t},\n}\n-- end\n", "\t},\n" + hi.slice(hi.indexOf("\thints = {"), hi.indexOf("}\n-- end\n")) + "}\n-- end\n")),
   };
+}
+
+// Der Hinweis-Block vor den Häusern statt danach.
+function hintsFirst(text) {
+  const start = text.indexOf("\thints = {"), end = text.indexOf("}\n-- end\n");
+  const block = text.slice(start, end);
+  return text.slice(0, start).replace("\thouses = {\n", block + "\thouses = {\n") + text.slice(end);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   writeFileSync(join(HERE, "marketdata-render.lua"), renderFixture());
+  writeFileSync(join(HERE, "marketdata-hints.lua"), hintsFixture());
   const dir = join(HERE, "marketdata-bad");
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir);
   for (const [name, bytes] of Object.entries(badFiles())) writeFileSync(join(dir, name + ".lua"), bytes);
-  console.log(`marketdata-render.lua und ${readdirSync(dir).length} Dateien in marketdata-bad/ geschrieben.`);
+  console.log(`marketdata-render.lua, marketdata-hints.lua und ${readdirSync(dir).length} Dateien in marketdata-bad/ geschrieben.`);
 }

@@ -1,0 +1,28 @@
+# Musterauswertung: liest die Scans der letzten 91 Tage, sucht Muster, prüft sie im Backtest und lässt sie von Claude
+# beurteilen (scripts/muster-analyse.mjs); das Ergebnis steht danach auf der Seite unter „Muster“.
+# Gestartet von wow-auktionen-muster.timer; von Hand: systemctl start wow-auktionen-muster
+# Braucht einmal „npm ci --omit=dev“ im Repo (das SDK von Anthropic) und ANTHROPIC_API_KEY in /etc/wow-auktionen.env.
+[Unit]
+Description=WoW-Auktionen: Musterauswertung mit Claude
+Wants=network-online.target
+After=network-online.target wow-auktionen.service
+
+[Service]
+Type=oneshot
+User=auktionen
+Group=auktionen
+WorkingDirectory=/opt/wow-auktionen/app
+# ANTHROPIC_API_KEY, freiwillig MUSTER_MODELL, MUSTER_MAX_KOSTEN, MUSTER_MONAT_MAX, MUSTER_TAGE
+EnvironmentFile=/etc/wow-auktionen.env
+ExecStart=/usr/bin/node scripts/muster-analyse.mjs --db /var/lib/wow-auktionen/auktionen.db
+TimeoutStartSec=30min
+# Rechnet ein paar Minuten; der Server soll dabei schnell bleiben.
+Nice=10
+
+# Härtung wie beim Abruf; schreiben darf er nur die Datenbank in /var/lib/wow-auktionen.
+# Bei „status=226/NAMESPACE“ dieselben Zeilen abschalten wie beim Server (docs/eigener-server.md).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wow-auktionen
+PrivateTmp=yes
+ProtectHome=yes

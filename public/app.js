@@ -351,6 +351,7 @@ async function pageStart() {
     <div class="section"><h2>Ansichten</h2><div class="grid">
       <a class="card" href="#/vergleich"><b>Beide Häuser</b><div class="dim small">Der letzte Scan zweier Häuser nebeneinander, mit dem Preisunterschied.</div></a>
       <a class="card" href="#/aenderungen"><b>Größte Änderungen</b><div class="dim small">Was seit dem letzten Scan, gestern oder letzter Woche am stärksten gefallen oder gestiegen ist.</div></a>
+      <a class="card" href="#/muster"><b>Muster</b><div class="dim small">Wiederkehrende Preis-Muster mit Backtest, von Claude beurteilt (alle 2 Tage).</div></a>
       <div class="card"><b>Preisverlauf</b><div class="dim small">Oben einen Gegenstand suchen: Preis und Stückzahl der Häuser über die Tage.</div></div>
     </div></div>
     <div class="section"><h2>Letzte Scans</h2><div id="scans"></div></div>`;
@@ -419,7 +420,9 @@ async function pageItem(id) {
       <h3>Preis pro Stück</h3><div id="priceChart"></div>
       <h3 style="margin-top:1rem">Angebotene Stück</h3><div id="unitChart"></div>
     </div>
+    <div class="section card" id="itemMuster" hidden></div>
     <div class="section"><h2>Tage</h2>${withData.length > 1 ? '<div class="controls" id="dayPair"></div>' : ""}<div id="dayTable"></div></div>`;
+  itemMuster(id, $("#itemMuster"));
 
   function draw() {
     const lastDay = rows.length ? rows[rows.length - 1].day : 0;
@@ -722,6 +725,131 @@ async function pageChanges() {
 })();
 
 // ---------------------------------------------------------------------------
+// Muster (scripts/muster-analyse.mjs, alle 2 Tage auf dem Server)
+// ---------------------------------------------------------------------------
+const URTEIL = { stark: "stark", mittel: "mittel", schwach: "schwach", rauschen: "Rauschen" };
+const ART = { wochentag: "Wochentag", uhrzeit: "Uhrzeit", haeuser: "Zwischen Häusern", einbruch: "Einbruch", nachfrage: "Nachfrage" };
+const STATUS = {
+  ok: "von Claude beurteilt", "ohne-claude": "ohne Claude gerechnet", budget: "nicht an Claude geschickt (Budget)",
+  abgelehnt: "von Claude abgelehnt", fehler: "Fehler beim Aufruf", keine: "keine Kandidaten",
+};
+const WT_KURZ = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+const pct = (x) => (x == null || !isFinite(x) ? "–" : `${Math.round(x * 100)} %`);
+const uhr = (h) => `${String(h).padStart(2, "0")} Uhr`;
+const musterState = { lauf: 0, rauschen: false };
+
+// Die Regel als Satz (wie regelText in scripts/muster-analyse.mjs).
+function regelText(m) {
+  const d = m.daten, r = d.regel || {}, haus = HOUSE_NAME[d.haus] || d.haus;
+  switch (m.art) {
+    case "wochentag": return `${haus}: ${r.kauf} kaufen, ${r.verkauf} verkaufen`;
+    case "uhrzeit": return `${haus}: um ${uhr(r.kaufStunde)} kaufen, um ${uhr(r.verkaufStunde)} verkaufen`;
+    case "haeuser": return `${HOUSE_NAME[r.kaufHaus]} kaufen, ${HOUSE_NAME[r.verkaufHaus]} verkaufen (Spanne an ${pct(d.traegt)} der Tage)`;
+    case "einbruch": return `${haus}: unter ${pct(r.unter)} des Üblichen kaufen, nach 24–48 Stunden verkaufen (${d.einbrueche} Einbrüche)`;
+    case "nachfrage": return `${haus}: ${pct(r.anteil)} der Käufe zwischen ${uhr(r.vonStunde)} und ${uhr(r.bisStunde)}`;
+    default: return m.art;
+  }
+}
+
+// Ein kleines Balkenprofil (Wochentage oder Stunden); kauf grün, verkauf bernstein.
+function profil(m) {
+  const d = m.daten, r = d.regel || {}, werte = d.profil;
+  if (!Array.isArray(werte) || !werte.some((v) => v != null)) return "";
+  const stunden = werte.length === 24;
+  const ok = werte.filter((v) => v != null), min = Math.min(...ok), max = Math.max(...ok);
+  const markiert = (i) => {
+    if (m.art === "wochentag") return i === r.kaufTag ? "buy" : i === r.verkaufTag ? "sell" : "";
+    if (m.art === "uhrzeit") return i === r.kaufStunde ? "buy" : i === r.verkaufStunde ? "sell" : "";
+    if (m.art === "nachfrage") return (i - r.vonStunde + 24) % 24 < 4 ? "sell" : "";
+    return "";
+  };
+  const name = (i) => (stunden ? uhr(i) : WT_KURZ[i]);
+  const wert = (v) => (m.art === "nachfrage" ? `${NUM.format(v)} Stück je Stunde` : `${v >= 1 ? "+" : ""}${PCT.format((v - 1) * 100)} % zum Umfeld`);
+  const bars = werte.map((v, i) => {
+    const h = v == null ? 0 : max > min ? 12 + (88 * (v - min)) / (max - min) : 50;
+    return `<span class="${markiert(i)}" style="height:${h.toFixed(1)}%" title="${esc(name(i))}: ${v == null ? "keine Daten" : esc(wert(v))}"></span>`;
+  }).join("");
+  const achse = stunden ? [0, 6, 12, 18].map((h) => `<span style="left:${(h / 24) * 100}%">${h}</span>`).join("")
+    : WT_KURZ.map((t, i) => `<span style="left:${((i + 0.5) / 7) * 100}%;transform:translateX(-50%)">${t}</span>`).join("");
+  return `<div class="profil">${bars}</div><div class="profil-x">${achse}</div>`;
+}
+
+function musterKarte(m) {
+  const d = m.daten, bt = d.backtest, l = d.liquiditaet || {};
+  const titel = m.titel || `${m.name || `Gegenstand ${m.item}`}: ${ART[m.art] || m.art}`;
+  const urteil = m.urteil ? `<span class="badge u-${esc(m.urteil)}">${esc(URTEIL[m.urteil] || m.urteil)}</span>` : "";
+  const backtest = bt
+    ? `<dt>Backtest</dt><dd>${NUM.format(bt.handel)} Käufe, ${NUM.format(bt.gewonnen)} mit Gewinn</dd>
+       <dt>Gewinn je Stück</dt><dd>${money(bt.schnittGewinn)}</dd><dt>davon Median</dt><dd>${money(bt.medianGewinn)}</dd>`
+    : "";
+  return `<div class="card muster house-${esc(d.haus)}${m.urteil === "rauschen" ? " rauschen" : ""}">
+    <div class="kopf"><h2>${esc(titel)}</h2>${urteil}</div>
+    <div class="small">${itemLink(m.item, m.name, m.quality)} · <span class="dim">${esc(ART[m.art] || m.art)}</span></div>
+    <p class="regel">${esc(regelText(m))}</p>
+    ${profil(m)}
+    <dl class="kv small">
+      <dt>Preis (Median)</dt><dd>${money(d.preis)}</dd>
+      ${m.art === "nachfrage" ? "" : `<dt>Vorteil nach Gebühr</dt><dd>${pct(d.effekt)}</dd>`}
+      ${backtest}
+      <dt>Menge</dt><dd>${NUM.format(l.stueck ?? 0)} Stück, ${NUM.format(l.angebote ?? 0)} Angebote</dd>
+      ${l.wegProTag != null ? `<dt>Weg je Tag</dt><dd>etwa ${NUM.format(l.wegProTag)} Stück</dd>` : ""}
+      <dt>Tage</dt><dd>${NUM.format(d.tage ?? 0)}</dd>
+    </dl>
+    ${m.erklaerung ? `<p>${esc(m.erklaerung)}</p>` : ""}
+    ${m.handlung ? `<p><b>Handlung:</b> ${esc(m.handlung)}</p>` : ""}
+    ${m.risiko ? `<p class="dim"><b>Risiko:</b> ${esc(m.risiko)}</p>` : ""}
+  </div>`;
+}
+
+async function pageMuster() {
+  setNav("muster");
+  const data = await api(`/api/muster${musterState.lauf ? `?lauf=${musterState.lauf}` : ""}`);
+  if (!data.lauf) {
+    message(`<h1>Muster</h1><p>Noch keine Auswertung. Sie läuft alle 2 Tage auf dem Server (<code>wow-auktionen-muster.timer</code>,
+      siehe docs/eigener-server.md) und braucht dafür ein paar Tage stündliche Scans.</p>`);
+    return;
+  }
+  const lauf = data.lauf, i = lauf.info || {};
+  const zeigen = data.muster.filter((m) => musterState.rauschen || m.urteil !== "rauschen");
+  const versteckt = data.muster.length - zeigen.length;
+  const kosten = lauf.modell
+    ? `${esc(lauf.modell)}: ${lauf.kosten.toFixed(3).replace(".", ",")} $ für diesen Lauf, ${data.monat.toFixed(2).replace(".", ",")} $ in 30 Tagen${i.monatMax ? ` (Grenze ${i.monatMax} $)` : ""}`
+    : "ohne Claude";
+  view.innerHTML = `<div class="row"><h1>Muster</h1><span class="spacer"></span>
+      <label class="small dim">Lauf <select id="lauf">${data.laeufe.map((l) => `<option value="${l.id}" ${l.id === lauf.id ? "selected" : ""}>${stamp(l.at)} · ${esc(STATUS[l.status] || l.status)} · ${l.muster}</option>`).join("")}</select></label>
+      <label class="small check"><input type="checkbox" id="rauschen" ${musterState.rauschen ? "checked" : ""}> Rauschen zeigen</label></div>
+    <div class="card">
+      ${lauf.zusammenfassung ? `<p style="margin-top:0">${esc(lauf.zusammenfassung)}</p>` : ""}
+      <p class="small dim" style="margin:0">${stamp(lauf.at)} · ${esc(STATUS[lauf.status] || lauf.status)}${i.grund ? ` (${esc(i.grund)})` : ""} ·
+        Scans ${stamp(lauf.von)} bis ${stamp(lauf.bis)} (${NUM.format(i.tage ?? 0)} Tage, ${NUM.format(lauf.scans)} Scans, ${NUM.format(i.gegenstaende ?? 0)} Gegenstände) ·
+        ${NUM.format(i.gefunden ?? 0)} Kandidaten, ${NUM.format(i.nachFilter ?? 0)} nach Filtern · ${kosten}</p>
+      <p class="small dim" style="margin-bottom:0">Nur Hinweise, gekauft wird nichts. Backtest: die Regel jeweils nur aus früheren Tagen, Gebühr abgezogen
+        (5 % Fraktion, 15 % neutral), ohne Einstellgebühr; ob zum damaligen Tiefstpreis wirklich verkauft worden wäre, ist offen.</p>
+    </div>
+    <div class="grid section">${zeigen.map(musterKarte).join("") || '<p class="dim">Keine Muster in diesem Lauf.</p>'}</div>
+    ${versteckt ? `<p class="dim small">${versteckt} als Rauschen beurteilt, ausgeblendet.</p>` : ""}
+    ${lauf.pruefen?.length ? `<div class="section card"><h2>Weitere Prüfungen</h2><ul>${lauf.pruefen.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></div>` : ""}
+    ${i.marktTage?.length ? `<div class="section card"><h2>Marktweite Tage</h2><ul>${i.marktTage.map((t) =>
+      `<li>${esc(t.datum)} (${esc(t.wochentag)}), ${esc(HOUSE_NAME[t.haus] || t.haus)}: ${change(1 + t.abweichung, 1)} bei ${NUM.format(t.gegenstaende)} Gegenständen</li>`).join("")}</ul></div>` : ""}`;
+  $("#lauf").addEventListener("change", (ev) => { musterState.lauf = Number(ev.target.value); pageMuster().catch(() => {}); });
+  $("#rauschen").addEventListener("change", (ev) => { musterState.rauschen = ev.target.checked; pageMuster().catch(() => {}); });
+}
+
+// Auf der Seite eines Gegenstands: seine Muster aus dem neuesten Lauf, der welche hat (still, wenn es keine gibt).
+async function itemMuster(id, box) {
+  try {
+    const { muster } = await api(`/api/muster?item=${id}`);
+    if (!muster.length) return;
+    box.innerHTML = `<h2>Muster <span class="dim small">(${stamp(muster[0].at)}, <a href="#/muster">alle</a>)</span></h2>
+      <ul>${muster.map((m) => `<li>${esc(regelText(m))}${m.urteil ? ` · <span class="badge u-${esc(m.urteil)}">${esc(URTEIL[m.urteil] || m.urteil)}</span>` : ""}
+        ${m.handlung ? `<div class="small dim">${esc(m.handlung)}</div>` : ""}</li>`).join("")}</ul>`;
+    box.hidden = false;
+  } catch {
+    /* ohne Muster bleibt die Seite, wie sie ist */
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Wege
 // ---------------------------------------------------------------------------
 async function route() {
@@ -736,6 +864,7 @@ async function route() {
     }
     else if (hash.startsWith("/vergleich")) await pageCompare();
     else if (hash.startsWith("/aenderungen")) await pageChanges();
+    else if (hash.startsWith("/muster")) await pageMuster();
     else await pageStart();
   } catch (e) {
     if (e instanceof Stop) return;

@@ -29,7 +29,7 @@
 //   KEEP_DAILY_DAYS  Tageszeilen, Standard 183 Tage (6 Monate). Der erste Upload jedes Berliner Tages löscht
 //                    einmal alles, was älter ist (liest dabei einmal ganz daily; kein Index auf day).
 
-import { addonStamp, addonEtag, buildAddonData, renderAddonLua } from "./addon.js";
+import { addonStamp, addonEtag, buildAddonData, renderAddonLua, hintRun, buildAddonHints } from "./addon.js";
 
 export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS houses (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL)`,
@@ -43,6 +43,15 @@ export const SCHEMA = [
      PRIMARY KEY (item, house, day)) WITHOUT ROWID`,
   // Kleine Merkzettel, z. B. an welchem Tag daily zuletzt aufgeräumt wurde.
   `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)`,
+  // Musterauswertung (scripts/muster-analyse.mjs): je Lauf eine Zeile mit Kosten und Claudes Zusammenfassung, je
+  // Muster eine in muster (daten: Regel, Backtest und Menge als JSON). Es bleiben die letzten 60 Läufe.
+  `CREATE TABLE IF NOT EXISTS muster_laeufe (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, von INTEGER NOT NULL,
+     bis INTEGER NOT NULL, scans INTEGER NOT NULL, status TEXT NOT NULL, modell TEXT, kosten REAL NOT NULL DEFAULT 0,
+     tokens_ein INTEGER, tokens_aus INTEGER, zusammenfassung TEXT, pruefen TEXT, info TEXT)`,
+  `CREATE TABLE IF NOT EXISTS muster (lauf INTEGER NOT NULL, id TEXT NOT NULL, art TEXT NOT NULL, house INTEGER NOT NULL,
+     item INTEGER NOT NULL, platz INTEGER NOT NULL, urteil TEXT, rang INTEGER, titel TEXT, erklaerung TEXT,
+     handlung TEXT, risiko TEXT, daten TEXT NOT NULL, PRIMARY KEY (lauf, id)) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS muster_item ON muster (item, lauf)`,
 ];
 
 const KEEP_SCAN_DAYS = 183;
@@ -376,18 +385,26 @@ async function namesUpload(request, env) {
 
 // Die Data.lua fürs Addon. Gebaut wird nur, wenn ein neuer Scan da ist; sonst kommt sie aus dem Speicher, und ein
 // passendes If-None-Match bekommt 304 ohne Körper. Derselbe ETag steht in der ersten Zeile der Datei.
+// Mit ?hints=1 kommen die Hinweise der Musterauswertung dazu (src/addon.js); der ETag trägt dann auch den Lauf
+// („-h<lauf>“), so holt ein neuer Lauf eine neue Datei. Ohne den Parameter bleibt die Datei, wie sie war.
 const addonCache = new WeakMap();
-async function addonData(request, env) {
-  const tag = addonEtag(await addonStamp(env.DB));
+async function addonData(request, env, url) {
+  const db = env.DB;
+  const withHints = url.searchParams.get("hints") === "1";
+  const run = withHints ? await hintRun(db) : null;
+  const tag = addonEtag(await addonStamp(db)) + (withHints ? `-h${run?.id ?? 0}` : "");
   const etag = `"${tag}"`;
   const headers = { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, no-cache", ETag: etag };
   if (request.headers.get("If-None-Match") === etag) return new Response(null, { status: 304, headers });
-  let cached = addonCache.get(env.DB);
-  if (!cached || cached.etag !== etag) {
-    cached = { etag, body: renderAddonLua(await buildAddonData(env.DB), tag) };
-    addonCache.set(env.DB, cached);
+  let cache = addonCache.get(db);
+  if (!cache) addonCache.set(db, (cache = {}));
+  const variant = withHints ? "hints" : "plain";
+  if (cache[variant]?.etag !== etag) {
+    const data = await buildAddonData(db);
+    const hints = withHints ? await buildAddonHints(db, run, new Set(data.houses.map((h) => h.key))) : [];
+    cache[variant] = { etag, body: renderAddonLua(data, tag, hints) };
   }
-  return new Response(cached.body, { headers });
+  return new Response(cache[variant].body, { headers });
 }
 
 async function item(env, id) {
@@ -404,6 +421,42 @@ async function item(env, id) {
   ]);
   if (!items.results.length) return fail(404, "Diesen Gegenstand hat noch kein Scan gesehen.");
   return json({ item: items.results[0], houses: houses.results, days: days.results.map((d) => [d.house, d.day, d.low, d.last, d.units, d.offers, d.seen]) });
+}
+
+// Die Musterauswertung (scripts/muster-analyse.mjs): die Läufe (kurz) und die Muster eines Laufs, ohne lauf der neueste.
+// Mit item nur die Muster dieses Gegenstands aus dem neuesten Lauf, der welche für ihn hat (für die Seite des Gegenstands).
+const parseJson = (text, fallback) => {
+  try {
+    return text ? JSON.parse(text) : fallback;
+  } catch {
+    return fallback;
+  }
+};
+async function musterListe(env, url) {
+  const db = env.DB;
+  const lauf = Number(url.searchParams.get("lauf") || 0);
+  const item = Number(url.searchParams.get("item") || 0);
+  const [laeufe, monat] = await db.batch([
+    db.prepare(`SELECT l.id, l.at, l.status, l.modell, l.kosten, (SELECT count(*) FROM muster m WHERE m.lauf = l.id) AS muster
+      FROM muster_laeufe l ORDER BY l.id DESC LIMIT 60`),
+    db.prepare("SELECT coalesce(sum(kosten), 0) AS kosten FROM muster_laeufe WHERE at > ?1").bind(Math.floor(Date.now() / 1000) - 30 * 86400),
+  ]);
+  const zeile = (m) => ({ ...m, daten: parseJson(m.daten, {}) });
+  if (Number.isSafeInteger(item) && item > 0) {
+    const { results } = await db.prepare(`SELECT m.*, l.at FROM muster m JOIN muster_laeufe l ON l.id = m.lauf
+      WHERE m.item = ?1 AND m.lauf = (SELECT max(lauf) FROM muster WHERE item = ?1) ORDER BY coalesce(m.rang, 1e9), m.platz`).bind(item).all();
+    return json({ muster: results.map(zeile) });
+  }
+  const id = Number.isSafeInteger(lauf) && lauf > 0 ? lauf : laeufe.results[0]?.id;
+  const kopf = id ? await db.prepare("SELECT * FROM muster_laeufe WHERE id = ?1").bind(id).first() : null;
+  if (!kopf) return json({ laeufe: laeufe.results, monat: monat.results[0].kosten, lauf: null, muster: [] }, lauf ? 404 : 200);
+  const { results } = await db.prepare(`SELECT m.*, i.name, i.quality FROM muster m LEFT JOIN items i ON i.id = m.item
+    WHERE m.lauf = ?1 ORDER BY coalesce(m.rang, 1e9), m.platz`).bind(id).all();
+  return json({
+    laeufe: laeufe.results, monat: monat.results[0].kosten,
+    lauf: { ...kopf, pruefen: parseJson(kopf.pruefen, []), info: parseJson(kopf.info, {}) },
+    muster: results.map(zeile),
+  });
 }
 
 async function scan(env, url) {
@@ -466,8 +519,9 @@ export default {
       if (path === "/api/status") return await status(env, who);
       if (path === "/api/search") return await search(env, url);
       if (path === "/api/names") return await names(env, url);
-      if (path === "/api/addon-data") return await addonData(request, env);
+      if (path === "/api/addon-data") return await addonData(request, env, url);
       if (path === "/api/scan") return await scan(env, url);
+      if (path === "/api/muster") return await musterListe(env, url);
       const match = path.match(/^\/api\/item\/(\d{1,9})$/);
       if (match) return await item(env, Number(match[1]));
       return fail(404, "Unbekannter Pfad");

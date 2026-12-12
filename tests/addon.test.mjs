@@ -14,8 +14,8 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { D1 } from "../server/d1.mjs";
 import worker, { SCHEMA, berlinDay } from "../src/worker.js";
-import { buildAddonData, renderAddonLua, itemLine, luaString, addonEtag, byteCompare, ADDON_KEY } from "../src/addon.js";
-import { renderFixture, badFiles } from "./fixtures/make-marketdata.mjs";
+import { buildAddonData, renderAddonLua, itemLine, luaString, addonEtag, byteCompare, ADDON_KEY, hintLine } from "../src/addon.js";
+import { renderFixture, hintsFixture, badFiles } from "./fixtures/make-marketdata.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TOKEN = "test-token-0123456789-abcdefghij", FRIEND = "freund-token-0123456789-abcdefghij";
@@ -75,8 +75,29 @@ function checkContract(input, { strict = true } = {}) {
     houses.push({ key, at: Number(at), day: Number(day), items: Number(items), lines: parsed });
     rest = rest.slice(h[0].length);
   }
-  assert.equal(rest, "\t},\n}\n-- end\n", "table end");
-  return { etag: head[1], made: Number(top[1]), days, houses };
+  assert.ok(rest.startsWith("\t},\n"), "houses end");
+  rest = rest.slice("\t},\n".length);
+  // Freiwillig: der Hinweis-Block (?hints=1), je Haus Zeilen id,art,a,b,urteil,gewinn.
+  let hints = null;
+  if (rest.startsWith("\thints = {\n")) {
+    hints = [];
+    rest = rest.slice("\thints = {\n".length);
+    for (;;) {
+      const h = rest.match(/^\t\t\{ key = "([^"\\\n]*)", run = (0|[1-9]\d*), data = \[\[\n([0-9,\n]*)\]\] \},\n/);
+      if (!h) break;
+      const [, key, run, data] = h;
+      assert.match(key, ADDON_KEY, key);
+      if (hints.length) assert.ok(byteCompare(hints.at(-1).key, key) < 0, "hint houses sorted by key, each once");
+      const lines = data === "" ? [] : data.slice(0, -1).split("\n");
+      for (const line of lines) assert.match(line, /^[1-9]\d*,[1-5],(0|[1-9]\d*),(0|[1-9]\d*),[1-3],(0|[1-9]\d*)?$/, line);
+      hints.push({ key, run: Number(run), lines: lines.map((l) => l.split(",").map((x) => (x === "" ? null : Number(x)))) });
+      rest = rest.slice(h[0].length);
+    }
+    assert.ok(rest.startsWith("\t},\n"), "hints end");
+    rest = rest.slice("\t},\n".length);
+  }
+  assert.equal(rest, "}\n-- end\n", "table end");
+  return { etag: head[1], made: Number(top[1]), days, houses, hints };
 }
 
 test("contract check: the renderer fixture and conUI's sample pass, every file in marketdata-bad does not; the files match the generator", () => {
@@ -84,6 +105,15 @@ test("contract check: the renderer fixture and conUI's sample pass, every file i
   assert.equal(Buffer.compare(Buffer.from(renderFixture(), "latin1"), render), 0, "marketdata-render.lua is up to date");
   const r = checkContract(render);
   assert.deepEqual(r.houses.map((h) => h.items), [3, 0, 1]);
+  assert.equal(r.hints, null);
+  // Mit Hinweisen: dieselben Häuser byte für byte, danach der Block; das Haus ohne Hinweise fehlt darin.
+  const hinted = readFileSync(join(HERE, "fixtures", "marketdata-hints.lua"));
+  assert.equal(Buffer.compare(Buffer.from(hintsFixture(), "latin1"), hinted), 0, "marketdata-hints.lua is up to date");
+  const rh = checkContract(hinted);
+  assert.deepEqual(rh.houses, r.houses);
+  assert.deepEqual(rh.hints.map((h) => [h.key, h.lines.length]), [["Mal'Ganis.EU - Alliance", 4], ["Region-PvE - Neutral", 1]]);
+  assert.deepEqual(rh.hints[0].lines[1], [1, 5, 18, 22, 2, null]);
+  assert.equal(hinted.toString("latin1").slice(0, hinted.indexOf("\thints = {")), render.toString("latin1").replace("md1-14-42", "md1-14-42-h7").replace(/\}\n-- end\n$/, ""));
   // conUI's make_sample.py (conUI 3cfcc20: d0 = min(d0, Preis), keine Kommentarzeile): strikt gültig.
   const sample = checkContract(readFileSync(join(HERE, "fixtures", "marketdata-sample.lua")));
   assert.deepEqual([sample.etag, sample.houses.length, sample.houses[0].items], ["sample-3", 3, 6]);
@@ -237,6 +267,63 @@ test("GET /api/addon-data: full and read access (bearer and cookie), 401 without
   const r = checkContract(await scanned.text());
   assert.deepEqual(r.houses.map((h) => h.key), ["Region-PvE - Alliance", "Region-PvE - Horde", "Region-PvE - Neutral"]);
   assert.deepEqual(r.houses[0].lines, [[2589, 50, 2, 1, 50]], "d0 includes the last scan");
+  db.close();
+});
+
+test("hintLine: each kind of pattern as digits and commas; noise, unjudged and broken ones give none", () => {
+  const m = (art, regel, extra = {}) => ({ art, item: 2589, urteil: "stark", daten: { regel, backtest: { schnittGewinn: 1234 }, ...extra } });
+  assert.equal(hintLine(m("wochentag", { kaufTag: 1, verkaufTag: 5 })), "2589,1,2,6,1,1234");
+  assert.equal(hintLine(m("uhrzeit", { kaufStunde: 5, verkaufStunde: 20 })), "2589,2,5,20,1,1234");
+  assert.equal(hintLine(m("haeuser", { kaufHaus: "Neutral", verkaufHaus: "Horde" }, { traegt: 0.857 })), "2589,3,2,86,1,1234");
+  assert.equal(hintLine(m("einbruch", { unter: 0.7, verkaufNachStunden: [24, 48] })), "2589,4,70,24,1,1234");
+  assert.equal(hintLine({ ...m("nachfrage", { vonStunde: 22, bisStunde: 2 }), urteil: "mittel", daten: { regel: { vonStunde: 22, bisStunde: 2 }, backtest: null } }), "2589,5,22,2,2,");
+  assert.equal(hintLine({ ...m("uhrzeit", { kaufStunde: 5, verkaufStunde: 20 }), daten: { regel: { kaufStunde: 5, verkaufStunde: 20 }, backtest: { schnittGewinn: -50 } } }), "2589,2,5,20,1,");
+  assert.equal(hintLine({ ...m("uhrzeit", { kaufStunde: 5, verkaufStunde: 20 }), urteil: "rauschen" }), null);
+  assert.equal(hintLine({ ...m("uhrzeit", { kaufStunde: 5, verkaufStunde: 20 }), urteil: null }), null);
+  assert.equal(hintLine(m("uhrzeit", { kaufStunde: "5; os.exit()", verkaufStunde: 20 })), null);
+  assert.equal(hintLine(m("anders", {})), null);
+  assert.equal(hintLine({ ...m("uhrzeit", { kaufStunde: 5, verkaufStunde: 20 }), item: 82800 }), null);
+});
+
+test("GET /api/addon-data?hints=1: the newest judged run as a hints block; without the parameter the file stays as it was", async () => {
+  const db = await sampleDb("hinweise.db");
+  const env = { AH_TOKEN: TOKEN, DB: db };
+  const get = (q = "", headers = {}) => worker.fetch(new Request("https://x.test/api/addon-data" + q, { headers: { Authorization: `Bearer ${TOKEN}`, ...headers } }), env);
+  const plain = await (await get()).text();
+  const now = Math.floor(Date.now() / 1000);
+  const lauf = (at, status) => db.prepare("INSERT INTO muster_laeufe (at, von, bis, scans, status, kosten) VALUES (?1, 0, 0, 0, ?2, 0)").bind(at, status).run();
+  const muster = (l, id, art, house, item, urteil, daten) => db.prepare(`INSERT INTO muster (lauf, id, art, house, item, platz, urteil, daten)
+    VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)`).bind(l, id, art, house, item, urteil, JSON.stringify(daten)).run();
+  // Lauf 1: zu alt. Lauf 2: ok. Lauf 3: ohne Claude (zählt nicht).
+  await lauf(now - 20 * 86400, "ok");
+  await muster(1, "uhrzeit-1-2589", "uhrzeit", 1, 2589, "stark", { regel: { kaufStunde: 1, verkaufStunde: 2 } });
+  assert.equal((await get("?hints=1")).headers.get("etag"), `"${addonEtag(3)}-h0"`, "no run within 14 days");
+  await lauf(now - 3600, "ok");
+  await muster(2, "uhrzeit-1-2589", "uhrzeit", 1, 2589, "stark", { regel: { kaufStunde: 5, verkaufStunde: 20 }, backtest: { schnittGewinn: 600 } });
+  await muster(2, "wochentag-1-2589", "wochentag", 1, 2589, "rauschen", { regel: { kaufTag: 0, verkaufTag: 5 } });
+  await muster(2, "haeuser-2-2589-Horde", "haeuser", 2, 2589, "mittel", { regel: { kaufHaus: "Neutral", verkaufHaus: "Horde" }, traegt: 1, backtest: { schnittGewinn: 3 } });
+  await muster(2, "uhrzeit-3-2589", "uhrzeit", 3, 2589, "stark", { regel: { kaufStunde: 5, verkaufStunde: 20 } }); // Allianz: kein Scan, nicht in der Datei
+  await lauf(now - 60, "ohne-claude");
+  await muster(3, "uhrzeit-1-4711", "uhrzeit", 1, 4711, null, { regel: { kaufStunde: 5, verkaufStunde: 20 } });
+  const res = await get("?hints=1");
+  const etag = res.headers.get("etag");
+  assert.equal(etag, `"${addonEtag(3)}-h2"`);
+  const text = await res.text();
+  const r = checkContract(text);
+  assert.equal(`"${r.etag}"`, etag);
+  assert.deepEqual(r.hints.map((h) => [h.key, h.run, h.lines.map((l) => l.join(","))]), [
+    ["Region-PvE - Horde", now - 3600, ["2589,2,5,20,1,600"]],
+    ["Region-PvE - Neutral", now - 3600, ["2589,3,2,100,2,3"]],
+  ]);
+  assert.equal(text.slice(text.indexOf("\n"), text.indexOf("\thints = {")), plain.slice(plain.indexOf("\n"), plain.lastIndexOf("}\n-- end\n")), "the houses as without hints");
+  // Ohne Parameter: dieselbe Datei wie vorher (der Cache hält beide).
+  assert.equal(await (await get()).text(), plain);
+  assert.equal((await get("?hints=1", { "If-None-Match": etag })).status, 304);
+  // Ein neuer Lauf mit Urteil: neue Datei.
+  await lauf(now, "ok");
+  const neu = await get("?hints=1", { "If-None-Match": etag });
+  assert.equal(neu.status, 200);
+  assert.equal(checkContract(await neu.text()).hints, null, "run 4 has no patterns: no block");
   db.close();
 });
 

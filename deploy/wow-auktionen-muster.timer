@@ -1,0 +1,12 @@
+# Alle 2 Tage um 6:50 Uhr (an den ungeraden Tagen des Monats; nach einem 31. folgt der 1. gleich am nächsten Tag),
+# nach dem Abruf um 6:45. Wöchentlich statt alle 2 Tage: OnCalendar=Mon *-*-* 06:50:00
+# Persistent: war der Container aus, läuft ein verpasster Lauf gleich nach dem Start.
+[Unit]
+Description=WoW-Auktionen: Musterauswertung alle 2 Tage
+
+[Timer]
+OnCalendar=*-*-1/2 06:50:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

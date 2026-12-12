@@ -121,6 +121,21 @@ td.a, th.a { color: var(--alliance); }
 .legend span::before { content: ""; display: inline-block; width: 12px; height: 3px; margin-right: 5px; vertical-align: middle; background: currentColor; }
 .legend .n, .tip .n { color: var(--neutral); } .legend .h, .tip .h { color: var(--horde); } .legend .a, .tip .a { color: var(--alliance); }
 
+.muster .kopf { display: flex; gap: .6rem; align-items: flex-start; }
+.muster h2 { font-size: 1.05rem; margin: 0; flex: 1; }
+.muster p { margin: .5rem 0; }
+.muster .regel { color: var(--accent); }
+.muster .kv { margin-top: .6rem; }
+.muster.rauschen { opacity: .6; }
+.badge { font-size: .75rem; padding: .05rem .5rem; border-radius: 99px; border: 1px solid currentColor; white-space: nowrap; }
+.u-stark { color: var(--down); } .u-mittel { color: var(--accent); } .u-schwach, .u-rauschen { color: var(--dim); }
+.profil { display: flex; align-items: flex-end; gap: 2px; height: 46px; margin-top: .4rem; }
+.profil span { flex: 1; min-height: 2px; background: var(--line); border-radius: 2px 2px 0 0; }
+.profil span.buy { background: var(--down); }
+.profil span.sell { background: var(--accent); }
+.profil-x { position: relative; height: 1rem; font-size: .7rem; color: var(--dim); }
+.profil-x span { position: absolute; top: 0; }
+
 .login { max-width: 420px; margin: 3rem auto; }
 .login input { width: 100%; margin: .5rem 0 .8rem; }
 

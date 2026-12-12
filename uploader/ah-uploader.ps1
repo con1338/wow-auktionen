@@ -19,7 +19,9 @@
 #
 # config.json (neben diesem Skript, nie im Repo; einrichten.ps1 legt sie an):
 #   { "url": "https://auktionen.<deine-domain>", "token": "...", "wow": "D:\\games\\world of warcraft\\_forever_",
-#     "marktdaten": true }
+#     "marktdaten": true, "hinweise": true }
+# "hinweise": die Hinweise der Musterauswertung (Muster nach Wochentag, Uhrzeit, Haus …) kommen mit in Data.lua
+# (GET /api/addon-data?hints=1); conUI zeigt sie im Tooltip. Ohne Angabe an.
 param(
   [switch]$Einmal,
   [string]$Konfig = (Join-Path $PSScriptRoot "config.json"),
@@ -234,9 +236,12 @@ $MarktSchluessel = '[A-Za-z0-9 ._''-]+ - (?:Alliance|Horde|Neutral)'
 $MarktZeile = '[1-9][0-9]*(?:,' + $MarktFeld + '){3}(?:,' + $MarktFeld + '){0,14}\n'
 $MarktHaus = '\t\t\{ key = "(?<key>' + $MarktSchluessel + ')", at = (?<at>' + $MarktZahl + '), day = (?<day>' + $MarktZahl +
   '), items = (?<items>' + $MarktZahl + '), data = \[\[\n(?<data>(?>(?:' + $MarktZeile + ')*))\]\] \},\n'
+# Freiwillig danach die Hinweise der Musterauswertung (nur mit ?hints=1): je Haus Zeilen id,art,a,b,urteil,gewinn.
+$MarktHinweisZeile = '[1-9][0-9]*,[1-5],' + $MarktZahl + ',' + $MarktZahl + ',[1-3],' + $MarktFeld + '\n'
+$MarktHinweisHaus = '\t\t\{ key = "(?<hkey>' + $MarktSchluessel + ')", run = ' + $MarktZahl + ', data = \[\[\n(?>(?:' + $MarktHinweisZeile + ')*)\]\] \},\n'
 $MarktMuster = New-Object System.Text.RegularExpressions.Regex(
   ('\A-- EldoUI_MarketData 1 (?<tag>[A-Za-z0-9._-]+)\nEldoUI_MarketData = \{\n\tversion = 1,\n\tmade = ' + $MarktZahl +
-   ',\n\tdays = 14,\n\thouses = \{\n(?>(?:' + $MarktHaus + ')*)\t\},\n\}\n-- end\n\z'),
+   ',\n\tdays = 14,\n\thouses = \{\n(?>(?:' + $MarktHaus + ')*)\t\},\n(?:\thints = \{\n(?>(?:' + $MarktHinweisHaus + ')*)\t\},\n)?\}\n-- end\n\z'),
   [System.Text.RegularExpressions.RegexOptions]::CultureInvariant, [TimeSpan]::FromSeconds(20))
 # Vorprüfungen, beide linear in der Dateigröße: ein verbotenes Zeichen; eine Zeile über 200 Zeichen (nur ab
 # Zeilenanfängen gesucht, nicht ab jedem Zeichen).
@@ -249,6 +254,11 @@ $MarktLangMuster = New-Object System.Text.RegularExpressions.Regex('^[^\n]{201}'
 function Test-MarktdatenAn($config) {
   # Ohne Angabe an; aus mit "marktdaten": false.
   return -not ($config.PSObject.Properties.Name -contains "marktdaten" -and $config.marktdaten -eq $false)
+}
+
+function Test-HinweiseAn($config) {
+  # Hinweise der Musterauswertung in Data.lua: ohne Angabe an; aus mit "hinweise": false.
+  return -not ($config.PSObject.Properties.Name -contains "hinweise" -and $config.hinweise -eq $false)
 }
 
 function Get-MarktOrdner($config) { return [System.IO.Path]::Combine($config.wow, "Interface", "AddOns", "EldoUI_MarketData") }
@@ -330,7 +340,8 @@ function Write-DateiAtomar([string]$path, [byte[]]$bytes) {
 # 200; ZuGross statt Bytes über $MarktMaxBytes). Wirft nur, wenn keine
 # Antwort kam (Netz, Zeitlimit).
 function Get-Marktdaten($config, [string]$etag) {
-  $req = [System.Net.HttpWebRequest]::Create($config.url.TrimEnd("/") + "/api/addon-data")
+  $query = if (Test-HinweiseAn $config) { "?hints=1" } else { "" }
+  $req = [System.Net.HttpWebRequest]::Create($config.url.TrimEnd("/") + "/api/addon-data" + $query)
   $req.Headers["Authorization"] = "Bearer " + $config.token
   if ($etag) { $req.Headers["If-None-Match"] = $etag }
   $req.UserAgent = "wow-auktionen-uploader/1"
