@@ -141,6 +141,29 @@ test("TRUST_PROXY: X-Forwarded-Proto https gives the Secure cookie, only when tr
 // ---------------------------------------------------------------------------
 // Aufräumen (direkt über worker.fetch mit der Datenbank-Schicht)
 // ---------------------------------------------------------------------------
+test("retention: without KEEP_SCAN_DAYS raw scans stay 183 days (the hourly history)", async () => {
+  const db = new D1(join(DIR, "keep-default.db"));
+  await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
+  const env = { AH_TOKEN: TOKEN, DB: db };
+  const now = Math.floor(Date.now() / 1000);
+  const send = async (at) => {
+    const res = await worker.fetch(new Request("https://x.test/api/upload", { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ v: 1, house: "Region-PvE - Neutral", kind: "Neutral", at, listings: 1, items: [[2589, "Leinenstoff", 1, 30, 5, 1]] }) }), env);
+    assert.equal(res.status, 200);
+    return (await res.json()).written;
+  };
+  await send(now - 184 * 86400);
+  await send(now - 182 * 86400);
+  await send(now - 40 * 86400);
+  assert.equal((await send(now - 3600)).removedScans, 1, "only the scan from 184 days ago");
+  assert.deepEqual((await db.prepare("SELECT at FROM scans ORDER BY at").all()).results.map((r) => r.at),
+    [now - 182 * 86400, now - 40 * 86400, now - 3600]);
+  // /api/status liest die neuesten Scans über den Index auf at, nicht die ganze Tabelle.
+  const plan = (await db.prepare("EXPLAIN QUERY PLAN SELECT house, at, listings, items FROM scans ORDER BY at DESC LIMIT 200").all()).results;
+  assert.ok(plan.some((r) => /USING INDEX scans_at/.test(r.detail)), JSON.stringify(plan));
+  db.close();
+});
+
 test("retention: KEEP_SCAN_DAYS for raw scans, KEEP_DAILY_DAYS once per Berlin day", async () => {
   const db = new D1(join(DIR, "keep.db"));
   // Der Worker legt die Tabellen einmal je Prozess an (ein Server hat eine Datenbank); hier ist es die zweite.
@@ -155,14 +178,15 @@ test("retention: KEEP_SCAN_DAYS for raw scans, KEEP_DAILY_DAYS once per Berlin d
     return (await res.json()).written;
   };
   const count = async (sql) => (await db.prepare(sql).first("n"));
-  // Ohne Angaben: Scans 30 Tage, Tageszeilen 183 Tage. „Heute“ ist beim Aufräumen höchstens der Tag des Scans + 1;
+  // Scans hier 30 Tage, Tageszeilen ohne Angabe 183 Tage. „Heute“ ist beim Aufräumen höchstens der Tag des Scans + 1;
   // vor dem ersten Upload liegen Zeilen 184 und 183 Tage davor: die erste geht, die zweite bleibt.
   const t40 = Math.min(today, berlinDay(now - 40 * 86400) + 1);
   await db.prepare("INSERT INTO daily VALUES (777, 1, ?1, 1, 1, 1, 1, 1), (778, 1, ?2, 1, 1, 1, 1, 1)").bind(t40 - 184, t40 - 183).run();
-  assert.equal((await send(now - 40 * 86400, env())).removedDays, 1);
+  const scans30 = env({ KEEP_SCAN_DAYS: "30" });
+  assert.equal((await send(now - 40 * 86400, scans30)).removedDays, 1);
   assert.equal(await count("SELECT count(*) AS n FROM daily WHERE item IN (777, 778)"), 1);
-  await send(now - 10 * 86400, env());
-  assert.equal((await send(now - 3600, env())).removedScans, 1, "older than 30 days before the newest");
+  await send(now - 10 * 86400, scans30);
+  assert.equal((await send(now - 3600, scans30)).removedScans, 1, "older than 30 days before the newest");
   assert.equal(await count("SELECT count(*) AS n FROM scans"), 2);
   assert.equal(await count("SELECT count(*) AS n FROM daily"), 3);
   // KEEP_SCAN_DAYS=5: der Scan von vor 10 Tagen geht.

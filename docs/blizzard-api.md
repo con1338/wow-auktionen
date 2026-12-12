@@ -177,6 +177,7 @@ node scripts/blizzard-abruf.mjs --out ./scans --haeuser 117:Neutral   # einzelne
   | `refetched` | `true`, wenn das Haus wegen zweier Stände neu geholt wurde (siehe E); sonst fehlt das Feld | nein |
   | `listings` | alle gelesenen Auktionen, auch die weggelassenen | ja |
   | `items` | `[[id, null, null, niedrigster Stückpreis, Stück, Angebote], …]` | ja |
+  | `flow` | Verkaufs-Schätzer (siehe unten): `{"since": <at des vorigen Stands>, "items": [[id, weg, neu], …]}`; nur mit `--vorher` bzw. `ABRUF_VORHER` und einem gemerkten Stand höchstens 90 min vorher, sonst fehlt das Feld | nein |
 
   Der heutige Worker nimmt die zusätzlichen Felder an und speichert den Text unverändert in `scans.data`; `/api/scan` gibt ihn so zurück (geprüft in `tests/worker.test.mjs`).
 - Die Zusammenfassung nennt beide Zeiten, z. B. `2026-12-10T15:37:54Z (Gegenstände 15:37:53, Waren 15:37:54)`, und nach einem Neuabruf „neu geholt, erst zwei Stände“.
@@ -189,9 +190,19 @@ node scripts/blizzard-abruf.mjs --out ./scans --haeuser 117:Neutral   # einzelne
 - Tests: `tests/blizzard-abruf.test.mjs` (Umrechnung mit `tests/fixtures/blizzard-117.json`, einem gekürzten Ausschnitt aus Haus 117; das Haustier darin ist erfunden; dazu Wiederholungen, Fehlermeldungen ohne Token, leere/halbe Häuser, zwei Stände und eine kaputte `--upload`-Adresse gegen ein nachgebautes `fetch`) und ein Upload gegen den Server in `tests/worker.test.mjs`.
 - `npm test` lief auf `main` gar nicht: `node --test tests/` endete unter Node 22 und 24 rot mit „Cannot find module …/tests“. Seit diesem Branch heißt es `node --test "tests/*.test.mjs"`.
 
+## Verkaufs-Schätzer (`flow`)
+
+Die API nennt keine Verkäufe, aber je Auktion eine feste ID und eine grobe Restzeit (`SHORT` unter 30 min, `MEDIUM` 30 min bis 2 h, `LONG` 2 bis 12 h, `VERY_LONG` 12 bis 48 h). Mit `--vorher <ordner>` (auf dem Server `ABRUF_VORHER=/var/lib/wow-auktionen/vorher` in `deploy/wow-auktionen-abruf.service`) merkt sich das Skript je Haus den Stand der gezählten Auktionen (`<haus-id>.bin`, ID, Item, Stück, Restzeit; Allianz und Horde je etwa 10 MB) und vergleicht den nächsten damit:
+
+- **weg:** Stück aus Auktionen, die mit `LONG` oder `VERY_LONG` im vorigen Stand jetzt fehlen (in höchstens 90 min kann keine davon abgelaufen sein, sie wurden gekauft oder zurückgezogen), dazu jeder kleinere Stapel unter derselben ID (Teilkauf bei Waren). Von `SHORT` und `MEDIUM` weiß man nicht, ob sie abliefen; sie zählen nicht.
+- **neu:** Stück in Auktionen mit einer ID, die vorher nicht da war (neu eingestellt).
+- Nur Gegenstände mit einer Änderung, nach ID sortiert. Liegt der gemerkte Stand mehr als 90 min zurück (ein Abruf fiel aus), bekommt der Scan keinen `flow`; der neue Stand wird trotzdem gemerkt.
+- Zurückziehen und neu Einstellen (Unterbieten) zählt als weg und neu. Es ist ein Schätzer für die Nachfrage, kein Verkaufszähler.
+- Kosten (nachgebaut, 310.000 Auktionen je Haus): Stand und Vergleich etwa 0,1 s, `flow` etwa 60 KB je großes Haus und Stunde. Scheitert das Merken (z. B. keine Schreibrechte), fehlt nur `flow`; der Scan geht wie immer hoch.
+
 ## API-Scans auf dem Server
 
-API-Scans schreiben `daily` bei jedem Upload wie Spiel-Scans (nur geänderte Zeilen); rohe Scans bleiben `KEEP_SCAN_DAYS` (30) Tage, Tageszeilen `KEEP_DAILY_DAYS` (183) Tage. Die Seite kann drei Häuser (*Beide Häuser* vergleicht standardmäßig Horde mit Neutral).
+API-Scans schreiben `daily` bei jedem Upload wie Spiel-Scans (nur geänderte Zeilen); rohe Scans bleiben `KEEP_SCAN_DAYS` (183) Tage, Tageszeilen `KEEP_DAILY_DAYS` (183) Tage. Die Seite kann drei Häuser (*Beide Häuser* vergleicht standardmäßig Horde mit Neutral).
 
 **Feld für die Herkunft:** Das Skript setzt `"src": "api"` in jeden Scan. conUI schreibt kein `src`; fehlt es, ist es ein Spiel-Scan. `checkSnapshot` prüft nur die bekannten Felder, und der Text wird unverändert in `scans.data` gespeichert (geprüft in `tests/worker.test.mjs`, „a scan from the Blizzard API“). Wer API- und Spiel-Scans später trennen will (z. B. eigene Aufbewahrung), kann das daran tun.
 

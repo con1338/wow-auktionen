@@ -4,11 +4,12 @@
 //   npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { umrechnen, hausSchluessel, waehleHaeuser, main, HAUSTIER_KAEFIG, zeiten } from "../scripts/blizzard-abruf.mjs";
+import { umrechnen, hausSchluessel, waehleHaeuser, main, HAUSTIER_KAEFIG, zeiten, auktionsStand, fluss, leseStand, schreibeStand,
+  RESTZEIT, FLUSS_MAX_ABSTAND } from "../scripts/blizzard-abruf.mjs";
 import { checkSnapshot } from "../src/worker.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -275,5 +276,133 @@ test("timeouts: a hanging token request or scan download gives up after the time
     rmSync(out, { recursive: true, force: true });
     delete process.env.BLIZZARD_CLIENT_ID;
     delete process.env.BLIZZARD_CLIENT_SECRET;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Verkaufs-Schätzer (flow)
+// ---------------------------------------------------------------------------
+test("auktionsStand: the auctions a scan counts, as [ID, item, units, time left]", () => {
+  const stand = auktionsStand(FIXTURE.auctions, FIXTURE.commodities);
+  assert.equal(stand.length / 4, 29, "15 items without the bid-only one and the caged pet, plus 16 commodities");
+  const zeile = (id) => { for (let i = 0; i < stand.length; i += 4) if (stand[i] === id) return [...stand.subarray(i, i + 4)]; return null; };
+  assert.deepEqual(zeile(547835757), [547835757, 727, 1, RESTZEIT.LONG]);
+  assert.deepEqual(zeile(545767278), [545767278, 3937, 1, RESTZEIT.SHORT]);
+  assert.deepEqual(zeile(534863456), [534863456, 1080, 19, RESTZEIT.LONG]);
+  assert.deepEqual(zeile(550520392), [550520392, 1080, 49, RESTZEIT.MEDIUM]);
+  assert.equal(zeile(539996064), null, "bid only");
+  assert.equal(zeile(900000001), null, "caged pet");
+});
+
+test("fluss: gone counts LONG/VERY_LONG that vanished and smaller stacks, new counts new auctions", () => {
+  const S = RESTZEIT.SHORT, M = RESTZEIT.MEDIUM, L = RESTZEIT.LONG, V = RESTZEIT.VERY_LONG;
+  const vorher = Float64Array.from([
+    1, 100, 1, L, // verschwindet: gekauft oder zurückgezogen
+    2, 100, 1, V, // verschwindet
+    3, 100, 1, S, // verschwindet, könnte abgelaufen sein: zählt nicht
+    4, 200, 5, M, // verschwindet, könnte abgelaufen sein: zählt nicht
+    5, 200, 20, M, // Teilkauf 20 → 12: 8 weg, auch bei MEDIUM
+    6, 300, 3, L, // bleibt gleich
+    2 ** 40, 400, 2, L, // eine ID über 2^32 bleibt
+  ]);
+  const jetzt = Float64Array.from([
+    5, 200, 12, M,
+    6, 300, 3, M,
+    2 ** 40, 400, 2, L,
+    7, 200, 4, V, // neu
+    8, 500, 1, V, // neu, Gegenstand vorher nicht da
+  ]);
+  assert.deepEqual(fluss(vorher, jetzt), [[100, 2, 0], [200, 8, 4], [500, 0, 1]]);
+  assert.deepEqual(fluss(jetzt, jetzt), [], "same state, no flow");
+  assert.deepEqual(fluss(new Float64Array(0), jetzt), [[200, 0, 16], [300, 0, 3], [400, 0, 2], [500, 0, 1]]);
+});
+
+test("leseStand/schreibeStand: round trip; missing or broken files are no state", () => {
+  const dir = mkdtempSync(join(tmpdir(), "blizzard-vorher-"));
+  try {
+    const datei = join(dir, "117.bin");
+    assert.equal(leseStand(datei), null);
+    const stand = auktionsStand(FIXTURE.auctions, FIXTURE.commodities);
+    schreibeStand(datei, AT, stand);
+    const gelesen = leseStand(datei);
+    assert.equal(gelesen.at, AT);
+    assert.deepEqual([...gelesen.stand], [...stand]);
+    assert.deepEqual(readdirSync(dir), ["117.bin"], "no temp file left");
+    writeFileSync(datei, "kein Stand, nur Text");
+    assert.equal(leseStand(datei), null);
+    writeFileSync(datei, Buffer.from(Float64Array.from([0x464c5531, AT, 5, 1, 2, 3, 4]).buffer));
+    assert.equal(leseStand(datei), null, "count does not match the length");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("main --vorher: the second hour gets flow, a gap over 90 min or the same state gets none", async (t) => {
+  const vorher = mkdtempSync(join(tmpdir(), "blizzard-vorher-"));
+  const lm = (sekunden) => new Date((AT + sekunden) * 1000).toUTCString();
+  // Eine Stunde später: 727 (LONG) gekauft, 3937 (SHORT) und der MEDIUM-Stapel 1080 × 49 abgelaufen oder gekauft
+  // (unbekannt, zählt nicht), vom Stapel 1080 × 19 sind 4 gekauft, und 20 Stück 1080 sind neu.
+  const spaeter = {
+    auctions: FIXTURE.auctions.filter((a) => a.id !== 547835757 && a.id !== 545767278),
+    commodities: [
+      ...FIXTURE.commodities.filter((a) => a.id !== 550520392).map((a) => (a.id === 534863456 ? { ...a, quantity: 15 } : a)),
+      { id: 551000001, item: { id: 1080 }, quantity: 20, unit_price: 1400, time_left: "VERY_LONG" },
+    ],
+  };
+  const stunde = (sekunden, daten = FIXTURE) => (pfad) =>
+    ({ body: { auctions: pfad.endsWith("/commodities") ? daten.commodities : daten.auctions }, lm: lm(sekunden) });
+  try {
+    blizzard(t, stunde(0));
+    let r = await lauf(t, ["--vorher", vorher]);
+    assert.equal(r.code, 0, r.errs.join());
+    assert.equal(r.scans[0].flow, undefined, "first state: nothing to compare with");
+    assert.match(r.logs.join(), /Fluss: erster Stand gemerkt/);
+    assert.deepEqual(readdirSync(vorher), ["117.bin"]);
+    t.mock.restoreAll();
+
+    blizzard(t, stunde(3600, spaeter));
+    r = await lauf(t, ["--vorher", vorher]);
+    assert.equal(r.code, 0, r.errs.join());
+    assert.deepEqual(r.scans[0].flow, { since: AT, items: [[727, 1, 0], [1080, 4, 20]] });
+    assert.match(r.logs.join(), /Fluss: 5 Stück weg, 20 neu/);
+    assert.equal(checkSnapshot(r.scans[0], AT + 3600), null, "the worker accepts a scan with flow");
+    t.mock.restoreAll();
+
+    blizzard(t, stunde(3600, spaeter));
+    r = await lauf(t, ["--vorher", vorher]);
+    assert.equal(r.scans[0].flow, undefined);
+    assert.match(r.logs.join(), /Fluss: derselbe Stand wie zuletzt/);
+    t.mock.restoreAll();
+
+    blizzard(t, stunde(3600 + FLUSS_MAX_ABSTAND + 60));
+    r = await lauf(t, ["--vorher", vorher]);
+    assert.equal(r.code, 0);
+    assert.equal(r.scans[0].flow, undefined, "a LONG auction could have expired in that time");
+    assert.match(r.logs.join(), /Fluss: letzter Stand 91 min alt, diesmal keiner/);
+    assert.equal(leseStand(join(vorher, "117.bin")).at, AT + 3600 + FLUSS_MAX_ABSTAND + 60, "the new state is kept for the next hour");
+    t.mock.restoreAll();
+
+    // Ohne --vorher (und ohne ABRUF_VORHER) bleibt alles wie bisher.
+    blizzard(t, stunde(7 * 3600));
+    r = await lauf(t, []);
+    assert.equal(r.scans[0].flow, undefined);
+    assert.doesNotMatch(r.logs.join(), /Fluss/);
+  } finally {
+    rmSync(vorher, { recursive: true, force: true });
+  }
+});
+
+test("main --vorher: a state folder that cannot be written costs only the flow", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "blizzard-vorher-"));
+  const datei = join(dir, "eine-datei");
+  writeFileSync(datei, "x");
+  try {
+    blizzard(t, voll);
+    const r = await lauf(t, ["--vorher", datei]);
+    assert.equal(r.code, 0, r.errs.join());
+    assert.deepEqual(r.dateien, ["Region-PvE_-_Neutral.json"], "the scan is there");
+    assert.match(r.logs.join(), /Fluss: .*\(der Scan ist davon nicht betroffen\)/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -7,7 +7,7 @@
 //   AH_TOKEN, LESE_TOKENS          voller Zugang und Lesezugänge (siehe src/worker.js)
 //   HOST, PORT                     Standard 127.0.0.1 und 8787 (davor z. B. ein Cloudflare Tunnel)
 //   DB_PATH                        Standard /var/lib/wow-auktionen/auktionen.db
-//   KEEP_SCAN_DAYS, KEEP_DAILY_DAYS  Standard 30 und 183
+//   KEEP_SCAN_DAYS, KEEP_DAILY_DAYS  Standard 183 und 183
 //   TRUST_PROXY=1                  X-Forwarded-Proto: https gilt (Secure-Cookie); nur hinter einem Proxy setzen
 //   MAX_BODY_MB                    größte Anfrage, Standard 8 (src/worker.js selbst nimmt Scans bis 5 MB)
 
@@ -62,7 +62,7 @@ export function settings(env = process.env) {
     dbPath: env.DB_PATH || "/var/lib/wow-auktionen/auktionen.db",
     trustProxy: env.TRUST_PROXY === "1",
     maxBody: num(env.MAX_BODY_MB, 8) * 1024 * 1024,
-    // Was src/worker.js aus env liest (Standards dort: 30 und 183 Tage).
+    // Was src/worker.js aus env liest (Standards dort: 183 und 183 Tage).
     workerEnv: {
       AH_TOKEN: env.AH_TOKEN,
       LESE_TOKENS: env.LESE_TOKENS,
