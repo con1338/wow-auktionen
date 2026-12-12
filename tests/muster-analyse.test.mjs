@@ -1,13 +1,15 @@
 // Tests für den Lauf der Musterauswertung (scripts/muster-analyse.mjs) gegen eine echte SQLite-Datenbank: die
 // Beispieldaten (tests/fixtures/make-muster.mjs) kommen über /api/upload hinein wie vom Abruf, dann Auswahl der
-// Gegenstände, ein Lauf ohne Claude, einer mit nachgebautem Client, trocken, Monatsbudget, Aufräumen, Bericht und
-// GET /api/muster. Ohne Netz, ohne Schlüssel.
+// Gegenstände, ein Lauf ohne Claude, einer mit nachgebautem Client, trocken, Monatsbudget, Aufräumen, Bericht,
+// GET /api/muster und der Aufruf von der Kommandozeile. Ohne Netz, ohne Schlüssel.
 //   node --test tests/muster-analyse.test.mjs
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { D1 } from "../server/d1.mjs";
 import worker, { SCHEMA, berlinDay } from "../src/worker.js";
@@ -170,4 +172,23 @@ test("bericht, geld, regelText, parseArgs", async () => {
   assert.throws(() => parseArgs(["--tage", "x"], {}), /Zahl/);
   assert.throws(() => parseArgs(["--egal"], {}), /Unbekannter/);
   assert.throws(() => parseArgs([], { MUSTER_MODELL: "gpt" }), /kein Preis/);
+});
+
+test("Kommandozeile: --trocken --ohne-claude schreibt Bericht und JSON und speichert nichts, --ohne-claude speichert einen Lauf", () => {
+  const skript = join(dirname(fileURLToPath(import.meta.url)), "..", "scripts", "muster-analyse.mjs");
+  const env = { ...process.env, ANTHROPIC_API_KEY: "", MUSTER_TAGE: "91" };
+  const lauf = (...args) => spawnSync(process.execPath, [skript, "--db", PFAD, ...args], { env, encoding: "utf8", timeout: 120000 });
+  const vorher = db.prepare("SELECT count(*) AS n, max(id) AS id FROM muster_laeufe").get();
+  const md = join(DIR, "bericht.md"), json = join(DIR, "lauf.json");
+  let r = lauf("--trocken", "--ohne-claude", "--bericht", md, "--json", json);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(readFileSync(md, "utf8"), /^# Musterauswertung /);
+  assert.ok(JSON.parse(readFileSync(json, "utf8")).muster.length > 0);
+  assert.deepEqual(db.prepare("SELECT count(*) AS n, max(id) AS id FROM muster_laeufe").get(), vorher, "trocken: nichts gespeichert");
+  r = lauf("--ohne-claude");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, new RegExp(`Lauf ${vorher.id + 1} gespeichert`));
+  r = lauf("--egal");
+  assert.equal(r.status, 1, "ein falscher Schalter: Exitcode 1");
+  assert.match(r.stderr, /Unbekannter Schalter --egal/);
 });

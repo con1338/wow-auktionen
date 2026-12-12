@@ -278,8 +278,9 @@ export function parseArgs(argv, env = process.env) {
 const schaetzer = { messages: { countTokens: async (p) => ({ input_tokens: Math.ceil(JSON.stringify(p).length / 3) }) } };
 
 async function main() {
-  const o = parseArgs(process.argv.slice(2));
-  const db = new DatabaseSync(o.db);
+  // (o.db ist der Pfad: nicht mit in analyse geben, dort heißt db die offene Datenbank.)
+  const { db: pfad, ...o } = parseArgs(process.argv.slice(2));
+  const db = new DatabaseSync(pfad);
   db.exec("PRAGMA busy_timeout = 10000");
   const log = (t) => console.log(t);
   let client = null;
