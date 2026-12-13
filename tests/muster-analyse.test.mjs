@@ -158,6 +158,9 @@ test("bericht, geld, regelText, parseArgs", async () => {
   assert.match(text, /^# Musterauswertung /);
   assert.match(text, /Backtest \(walk-forward\): \d+ Käufe/);
   assert.match(text, /Häuserleder \(1003\) · neutral kaufen, Horde verkaufen/);
+  assert.match(text, /Menge: im Kaufhaus 80 Stück in 20 Angeboten[^;\n]*; im Verkaufshaus 100 Stück in 25 Angeboten, etwa 48 Stück je Tag weg/);
+  assert.match(text, /Menge: 300 Stück in 40 Angeboten/, "Stundenerz: nur ein Haus");
+  assert.match(text, /0 Verkaufshaus zu dünn\)/);
   assert.match(text, /Ohne Claude/);
   const uz = ohne.muster.find((m) => m.art === "uhrzeit");
   assert.equal(regelText(uz), "Horde: um 05 Uhr kaufen, um 20 Uhr verkaufen");

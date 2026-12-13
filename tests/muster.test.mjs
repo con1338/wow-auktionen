@@ -9,9 +9,9 @@ import { bewerten, kostenAus, schlimmsterFall, passendeTokens, pruefeAntwort, SC
 import { beispielScans, HORDE, NEUTRAL, START } from "./fixtures/make-muster.mjs";
 
 const ITEMS = [1001, 1002, 1003, 1004, 1005];
-function verlaeufe(optionen, extraItems = []) {
+function verlaeufe(optionen, extraItems = [], extraNeutral = []) {
   const vH = new Verlauf({ id: 2, ...HORDE }, [...ITEMS, ...extraItems]);
-  const vN = new Verlauf({ id: 1, ...NEUTRAL }, ITEMS);
+  const vN = new Verlauf({ id: 1, ...NEUTRAL }, [...ITEMS, ...extraNeutral]);
   for (const { house, scan } of beispielScans(optionen)) (house === HORDE ? vH : vN).add(scan);
   return [vH, vN];
 }
@@ -84,7 +84,55 @@ test("kandidaten: findet die eingebauten Muster mit gewinnendem Walk-forward-Bac
   assert.deepEqual(k.kandidaten.map((x) => x.platz), k.kandidaten.map((_, i) => i + 1));
   assert.ok(k.kandidaten.every((x, i) => i === 0 || k.kandidaten[i - 1].wert >= x.wert));
   assert.ok(k.weg.zuWenigEffekt > 0);
-  assert.equal(k.gefunden, k.nachFilter + k.weg.zuWenigEffekt + k.weg.verlustImBacktest + k.weg.zuWenigGold);
+  assert.equal(k.gefunden, k.nachFilter + k.weg.zuWenigEffekt + k.weg.verlustImBacktest + k.weg.zuWenigGold + k.weg.duenneVerkaufsseite);
+  assert.equal(k.weg.duenneVerkaufsseite, 0);
+});
+
+// Drei Spannen wie 1003 (neutral 2 g kaufen, bei der Horde 3 g verkaufen), nur das Verkaufshaus ist verschieden tief:
+//   1007 tief:   bei der Horde 25 Angebote, 2 Stück weg je Stunde
+//   1008 dünn:   bei der Horde 4 Angebote, nichts weg; dafür im neutralen Haus mehr Angebote und mehr Absatz als 1007,
+//                so dass es nach dem Kaufhaus allein (wie bisher) vor 1007 stünde
+//   1009 einzeln: bei der Horde 2 Angebote, nichts weg (mit flow: 1 Stück weg je Stunde, siehe unten)
+function spannen(wegEinzeln = 0) {
+  return ({ wackeln }) => ({
+    neutral: [[1007, "Tiefleder", 1, wackeln(20000, 0.02), 80, 20], [1008, "Dünnleder", 1, wackeln(20000, 0.02), 200, 40],
+      [1009, "Einzelleder", 1, wackeln(20000, 0.02), 80, 20]],
+    horde: [[1007, "Tiefleder", 1, wackeln(30000, 0.02), 100, 25], [1008, "Dünnleder", 1, wackeln(30000, 0.02), 6, 4],
+      [1009, "Einzelleder", 1, wackeln(30000, 0.02), 2, 2]],
+    flussN: [[1007, 2, 2], [1008, 4, 4], [1009, 2, 2]],
+    flussH: [[1007, 2, 2], [1008, 0, 0], [1009, wegEinzeln, wegEinzeln]],
+  });
+}
+const SPANNEN = [1007, 1008, 1009];
+
+test("kandidaten: eine Spanne zählt nach der dünneren Seite; ein Verkaufshaus mit 1–2 Angeboten fällt weg", () => {
+  for (const mitFluss of [true, false]) {
+    const k = kandidaten(verlaeufe({ mitFluss, extra: spannen() }, SPANNEN, SPANNEN));
+    const c = nachId(k);
+    const tief = c.get("haeuser-1-1007-Horde"), duenn = c.get("haeuser-1-1008-Horde");
+    assert.ok(tief && duenn, `mitFluss ${mitFluss}: ${[...c.keys()].join(" ")}`);
+    // Gleich große Spanne, gleicher Backtest (bis aufs Wackeln) …
+    assert.ok(Math.abs(tief.effekt - duenn.effekt) < 0.05, `${tief.effekt} / ${duenn.effekt}`);
+    assert.equal(duenn.backtest.handel, tief.backtest.handel);
+    // … nach dem Kaufhaus allein stünde die dünne vorn …
+    assert.ok(duenn.liquiditaet.angebote > tief.liquiditaet.angebote);
+    // … nach der dünneren Seite steht sie dahinter.
+    assert.ok(duenn.wert * 4 < tief.wert, `mitFluss ${mitFluss}: dünn ${duenn.wert}, tief ${tief.wert}`);
+    assert.ok(duenn.platz > tief.platz);
+    // 2 Angebote im Verkaufshaus ohne Absatz: weg, und gezählt.
+    assert.equal(c.has("haeuser-1-1009-Horde"), false);
+    assert.equal(k.weg.duenneVerkaufsseite, 1);
+    assert.equal(k.gefunden, k.nachFilter + k.weg.zuWenigEffekt + k.weg.verlustImBacktest + k.weg.zuWenigGold + k.weg.duenneVerkaufsseite);
+  }
+  // Zeigt flow dort mindestens 3 Stück weg je Tag, bleibt sie trotz 2 Angeboten (sie werden schnell gekauft), mit
+  // dem Absatz als Menge.
+  const k = kandidaten(verlaeufe({ extra: spannen(1) }, SPANNEN, SPANNEN));
+  const einzeln = nachId(k).get("haeuser-1-1009-Horde");
+  assert.ok(einzeln, [...nachId(k).keys()].join(" "));
+  assert.equal(einzeln.liquiditaetVerkauf.wegProTag, 24);
+  assert.equal(k.weg.duenneVerkaufsseite, 0);
+  // Die Schwelle lässt sich setzen.
+  assert.equal(nachId(kandidaten(verlaeufe({ extra: spannen() }, SPANNEN, SPANNEN), { minVerkaufAngebote: 5 })).has("haeuser-1-1008-Horde"), false);
 });
 
 test("kandidaten: ein Muster, das kippt, endet als Verlust im Backtest und fällt weg", () => {

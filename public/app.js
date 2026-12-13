@@ -775,7 +775,7 @@ function profil(m) {
 }
 
 function musterKarte(m) {
-  const d = m.daten, bt = d.backtest, l = d.liquiditaet || {};
+  const d = m.daten, bt = d.backtest, l = d.liquiditaet || {}, lv = m.art === "haeuser" ? d.liquiditaetVerkauf : null;
   const titel = m.titel || `${m.name || `Gegenstand ${m.item}`}: ${ART[m.art] || m.art}`;
   const urteil = m.urteil ? `<span class="badge u-${esc(m.urteil)}">${esc(URTEIL[m.urteil] || m.urteil)}</span>` : "";
   const backtest = bt
@@ -791,8 +791,9 @@ function musterKarte(m) {
       <dt>Preis (Median)</dt><dd>${money(d.preis)}</dd>
       ${m.art === "nachfrage" ? "" : `<dt>Vorteil nach Gebühr</dt><dd>${pct(d.effekt)}</dd>`}
       ${backtest}
-      <dt>Menge</dt><dd>${NUM.format(l.stueck ?? 0)} Stück, ${NUM.format(l.angebote ?? 0)} Angebote</dd>
+      <dt>Menge${lv ? " (Kaufhaus)" : ""}</dt><dd>${NUM.format(l.stueck ?? 0)} Stück, ${NUM.format(l.angebote ?? 0)} Angebote</dd>
       ${l.wegProTag != null ? `<dt>Weg je Tag</dt><dd>etwa ${NUM.format(l.wegProTag)} Stück</dd>` : ""}
+      ${lv ? `<dt>Menge (Verkaufshaus)</dt><dd>${NUM.format(lv.stueck ?? 0)} Stück, ${NUM.format(lv.angebote ?? 0)} Angebote${lv.wegProTag != null ? `, etwa ${NUM.format(lv.wegProTag)} weg je Tag` : ""}</dd>` : ""}
       <dt>Tage</dt><dd>${NUM.format(d.tage ?? 0)}</dd>
     </dl>
     ${m.erklaerung ? `<p>${esc(m.erklaerung)}</p>` : ""}
