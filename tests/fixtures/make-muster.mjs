@@ -36,8 +36,9 @@ function berlin(at) {
 
 // Gibt [{ house: HORDE | NEUTRAL, scan }] in zeitlicher Reihenfolge zurück. tage: wie viele Tage; mitFluss: ob die
 // Scans flow tragen (sonst wie vor dem Verkaufs-Schätzer); luecken: Stunden (Index ab START), die fehlen;
-// zusatz({ h, tag, wochentag, stunde, wackeln }) gibt weitere Zeilen für die Horde zurück.
-export function beispielScans({ tage = 35, seed = 7, mitFluss = true, luecken = [], zusatz = null } = {}) {
+// zusatz({ h, tag, wochentag, stunde, wackeln }) gibt weitere Zeilen für die Horde zurück; extra(...) dasselbe für
+// beide Häuser mit flow: { horde, neutral, flussH, flussN } (jedes Feld darf fehlen).
+export function beispielScans({ tage = 35, seed = 7, mitFluss = true, luecken = [], zusatz = null, extra = null } = {}) {
   const r = zufall(seed);
   const wackeln = (x, breite) => Math.round(x * (1 + (r() * 2 - 1) * breite));
   const fehlt = new Set(luecken);
@@ -69,6 +70,13 @@ export function beispielScans({ tage = 35, seed = 7, mitFluss = true, luecken = 
     horde.push([1005, NAMEN[1005], 1, wackeln(30000, 0.1), 150, 30]);
     flussH.push([1005, 2, 2]);
     if (zusatz) horde.push(...zusatz({ h, tag, wochentag, stunde, wackeln }));
+    if (extra) {
+      const e = extra({ h, tag, wochentag, stunde, wackeln });
+      horde.push(...(e.horde || []));
+      neutral.push(...(e.neutral || []));
+      flussH.push(...(e.flussH || []));
+      flussN.push(...(e.flussN || []));
+    }
     const scan = (house, items, fluss) => ({
       v: 1, src: "api", house: house.key, kind: house.kind, at, at_items: at, at_commodities: at,
       listings: items.reduce((s, row) => s + row[5], 0), items,

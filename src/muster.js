@@ -35,6 +35,10 @@ export const STANDARD = {
   minTagesGewinn: 5000, // erwarteter Gewinn je Tag in Kupfer (50 Silber), mit Nachfrage oder Angeboten als Menge
   einbruchFaktor: 0.7,
   maxKandidaten: 40,
+  // Häuser: so viele Angebote braucht das Verkaufshaus im Median (wie die Auswahl der Gegenstände im Kaufhaus), es sei
+  // denn, flow zeigt dort mindestens so viele Stück weg je Tag. Mit ein, zwei Angeboten ist der Verkaufspreis das
+  // Gebot eines einzelnen Verkäufers, kein Marktpreis, und der Backtest handelt gegen genau dieses Gebot.
+  minVerkaufAngebote: 3,
 };
 
 // ---------------------------------------------------------------------------
@@ -369,10 +373,14 @@ export function hausPaare(verlaeufe) {
   return paare;
 }
 
-// Bewertung zum Sortieren: erwarteter Gewinn je Tag in Kupfer (je Handel × Menge, bei wenig Handel gedämpft).
+// Bewertung zum Sortieren: erwarteter Gewinn je Tag in Kupfer (je Handel × Menge, bei wenig Handel gedämpft). Bei
+// Häusern zählt die dünnere Seite: gekauft wird im einen Haus, verkauft im anderen, und mehr als dort weggeht oder
+// angeboten wird, lässt sich nicht handeln.
 function wert(k) {
   const bt = k.backtest;
-  const menge = tagesMenge(k.liquiditaet);
+  const menge = k.art === "haeuser" && k.liquiditaetVerkauf
+    ? Math.min(tagesMenge(k.liquiditaet), tagesMenge(k.liquiditaetVerkauf))
+    : tagesMenge(k.liquiditaet);
   // Nachfrage ist ein Hinweis (wann einstellen), kein Handel: gedämpft, damit sie die Handelsmuster nicht verdrängt.
   if (k.art === "nachfrage") return Math.min(3, k.effekt ?? 0) * (k.preis ?? 0) * menge * 0.01;
   if (!bt || !bt.handel) return Math.max(0, k.effekt ?? 0) * (k.preis ?? 0) * menge * 0.25;
@@ -380,12 +388,18 @@ function wert(k) {
   return Math.max(0, bt.schnittGewinn) * menge * quote * Math.min(1, bt.handel / 4);
 }
 
+// Ist das Verkaufshaus einer Spanne zu dünn (STANDARD.minVerkaufAngebote)?
+function duenn(l, o) {
+  if (!l) return true;
+  return l.angebote < o.minVerkaufAngebote && !((l.wegProTag ?? 0) >= o.minVerkaufAngebote);
+}
+
 // verlaeufe: [Verlauf] (je Haus einer). Gibt die Kandidaten sortiert zurück, höchstens opt.maxKandidaten, dazu
 // was wegfiel (Zahlen je Grund, für den Bericht).
 export function kandidaten(verlaeufe, opt = {}) {
   const o = { ...STANDARD, ...opt };
   const alle = [];
-  const weg = { zuWenigEffekt: 0, verlustImBacktest: 0, zuWenigGold: 0 };
+  const weg = { zuWenigEffekt: 0, verlustImBacktest: 0, zuWenigGold: 0, duenneVerkaufsseite: 0 };
   const basis = (v, id, reihe) => ({ house: v.house.id, haus: v.house.kind, item: id, preis: Math.round(median(reihe.low)) || null,
     liquiditaet: liquiditaet(v, reihe) });
   for (const v of verlaeufe) {
@@ -415,6 +429,7 @@ export function kandidaten(verlaeufe, opt = {}) {
     if (k.art !== "nachfrage" && !((k.effekt ?? 0) > o.minEffekt)) { weg.zuWenigEffekt++; continue; }
     if (k.art === "nachfrage" && !((k.effekt ?? 0) > 0.5)) { weg.zuWenigEffekt++; continue; }
     if (bt && bt.handel >= 2 && bt.schnittGewinn <= 0) { weg.verlustImBacktest++; continue; }
+    if (k.art === "haeuser" && duenn(k.liquiditaetVerkauf, o)) { weg.duenneVerkaufsseite++; continue; }
     k.wert = Math.round(wert(k));
     if (k.art !== "nachfrage" && k.wert < o.minTagesGewinn) { weg.zuWenigGold++; continue; }
     behalten.push(k);

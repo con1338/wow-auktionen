@@ -220,7 +220,7 @@ export function bericht({ lauf, muster }) {
   const i = lauf.info, z = [];
   z.push(`# Musterauswertung ${datum(lauf.at)}`, "");
   z.push(`Daten: ${datum(lauf.von)} bis ${datum(lauf.bis)} (${i.tage} Tage mit Daten, ${lauf.scans} Scans), ${i.gegenstaende} Gegenstände angesehen.`);
-  z.push(`Kandidaten: ${i.gefunden} gefunden, ${i.nachFilter} nach Filtern (weg: ${i.weg.zuWenigEffekt} zu wenig Effekt, ${i.weg.verlustImBacktest} Verlust im Backtest, ${i.weg.zuWenigGold} zu wenig Gold), ${muster.length} ausgewählt.`);
+  z.push(`Kandidaten: ${i.gefunden} gefunden, ${i.nachFilter} nach Filtern (weg: ${i.weg.zuWenigEffekt} zu wenig Effekt, ${i.weg.verlustImBacktest} Verlust im Backtest, ${i.weg.zuWenigGold} zu wenig Gold, ${i.weg.duenneVerkaufsseite ?? 0} Verkaufshaus zu dünn), ${muster.length} ausgewählt.`);
   const kosten = lauf.status === "trocken"
     ? `Trocken: nichts geschickt. Schlimmstenfalls ${i.schlimmsterFall?.toFixed(3)} $ für ${i.gesendet} Kandidaten`
     : lauf.modell ? `Claude (${lauf.modell}): ${lauf.status}, ${lauf.kosten.toFixed(3)} $${i.schlimmsterFall ? ` (schlimmstenfalls ${i.schlimmsterFall.toFixed(3)} $)` : ""}` : `Ohne Claude (${lauf.status})`;
@@ -234,7 +234,9 @@ export function bericht({ lauf, muster }) {
     z.push(`- ${m.name ?? m.item} (${m.item}) · ${regelText(m)}`);
     z.push(`- Preis im Median ${geld(d.preis)}, Effekt nach Gebühr ${prozent(d.effekt)}, ${d.tage} Tage`);
     if (bt) z.push(`- Backtest (walk-forward): ${bt.handel} Käufe, ${bt.gewonnen} mit Gewinn, im Schnitt ${geld(bt.schnittGewinn)} je Stück nach Gebühr (Median ${geld(bt.medianGewinn)})`);
-    z.push(`- Menge: ${l.stueck} Stück in ${l.angebote} Angeboten${l.wegProTag != null ? `, etwa ${l.wegProTag} Stück je Tag weg` : ""}`);
+    const menge = (x) => `${x.stueck} Stück in ${x.angebote} Angeboten${x.wegProTag != null ? `, etwa ${x.wegProTag} Stück je Tag weg` : ""}`;
+    const lv = m.art === "haeuser" ? d.liquiditaetVerkauf : null;
+    z.push(lv ? `- Menge: im Kaufhaus ${menge(l)}; im Verkaufshaus ${menge(lv)}` : `- Menge: ${menge(l)}`);
     if (m.erklaerung) z.push(`- ${m.erklaerung}`);
     if (m.handlung) z.push(`- Handlung: ${m.handlung}`);
     if (m.risiko) z.push(`- Risiko: ${m.risiko}`);

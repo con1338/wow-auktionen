@@ -63,7 +63,7 @@ Die Kandidaten hat ein Programm aus stündlichen Scans der drei Häuser (Allianz
 - nachfrage: wann Käufer zugreifen (Stück, die mit langer Restzeit binnen einer Stunde verschwanden, gekauft oder zurückgezogen); ohne Backtest.
 - effekt: erwarteter Vorteil nach der Gebühr des Verkaufshauses (5 % Fraktion, 15 % neutral) als Anteil (0.12 = 12 %).
 - backtest: walk-forward; die Regel wurde jeweils nur aus früheren Tagen gewählt. handel = Zahl der Käufe, gewonnen = davon mit Gewinn, schnittGewinn_g = mittlerer Gewinn je Stück in Gold nach Gebühr. Ohne Einstellgebühr und unter der Annahme, dass zum damaligen Tiefstpreis verkauft wird.
-- liquiditaet: stueck und angebote im Median, wegProTag = geschätzte Stück, die je Tag gekauft (oder zurückgezogen) wurden (null, solange es dafür noch keine Daten gibt).
+- liquiditaet: stueck und angebote im Median, wegProTag = geschätzte Stück, die je Tag gekauft (oder zurückgezogen) wurden (null, solange es dafür noch keine Daten gibt). Bei haeuser gilt liquiditaet für das Kaufhaus und liquiditaetVerkauf ebenso für das Verkaufshaus; die dünnere Seite begrenzt, was sich handeln lässt.
 - tage = Tage mit Daten. Wenige Tage oder wenige Käufe heißen: unsicher.
 
 Deine Aufgabe:
