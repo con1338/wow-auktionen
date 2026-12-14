@@ -1,0 +1,12 @@
+# Alle 2 Minuten nach dem Leistenplaner sehen: Ein Merge nach main ist so nach etwa 2 bis 3 Minuten auf /planer/.
+# Gezählt wird ab dem Ende des letzten Laufs, ein langer Build überholt sich also nicht selbst.
+[Unit]
+Description=WoW-Auktionen: Leistenplaner alle 2 Minuten prüfen
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
