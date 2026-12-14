@@ -1,0 +1,28 @@
+# Holt den Leistenplaner (privates Repo con1338/World-of-Warcraft) mit dem Deploy-Key, prüft und baut ihn und
+# schaltet /planer/ auf die neue Version um (scripts/planer-update.mjs). Ohne neuen Commit tut er nichts.
+# Gestartet von wow-auktionen-planer.timer; von Hand: systemctl start wow-auktionen-planer
+# Einrichten: docs/eigener-server.md, B8.
+[Unit]
+Description=WoW-Auktionen: Leistenplaner holen und bauen
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=auktionen
+Group=auktionen
+WorkingDirectory=/opt/wow-auktionen/app
+# Arbeitsordner mit Checkout, Versionen, Deploy-Key und known_hosts. Der Server zeigt <PLANER_ROOT>/aktuell.
+Environment=PLANER_ROOT=/var/lib/wow-auktionen/planer
+# git und ssh schreiben nichts nach ~, HOME zeigt trotzdem auf einen beschreibbaren Ordner.
+Environment=HOME=/var/lib/wow-auktionen/planer
+ExecStart=/usr/bin/node scripts/planer-update.mjs
+TimeoutStartSec=10min
+
+# Härtung wie beim Server; schreiben darf er nur in /var/lib/wow-auktionen.
+# Bei „status=226/NAMESPACE“ dieselben Zeilen abschalten wie beim Server (docs/eigener-server.md).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wow-auktionen
+PrivateTmp=yes
+ProtectHome=yes

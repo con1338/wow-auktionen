@@ -10,17 +10,31 @@
 //   KEEP_SCAN_DAYS, KEEP_DAILY_DAYS  Standard 183 und 183
 //   TRUST_PROXY=1                  X-Forwarded-Proto: https gilt (Secure-Cookie); nur hinter einem Proxy setzen
 //   MAX_BODY_MB                    größte Anfrage, Standard 8 (src/worker.js selbst nimmt Scans bis 5 MB)
+//   PLANER_DIR                     der gebaute Leistenplaner für /planer/, Standard /var/lib/wow-auktionen/planer/aktuell
+//                                  (scripts/planer-update.mjs baut ihn); nur mit Anmeldung, wie die Daten unter /api/
 
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { readFileSync, statSync, createReadStream, mkdirSync } from "node:fs";
-import { join, resolve, extname, dirname, sep } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join, resolve, extname, dirname, basename, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import worker from "../src/worker.js";
+import worker, { access } from "../src/worker.js";
 import { D1 } from "./d1.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LOGIN_MAX_BODY = 16 * 1024;
+
+// Der Leistenplaner (Repo con1338/World-of-Warcraft) unter /planer/. Jede seiner Seiten bekommt oben diese Leiste zurück
+// zum Auktionshaus. Beim Drucken (Spickzettel) fehlt sie. Eigene id und Stile, damit sie sich nicht mit dem Planer mischt.
+export const PLANER = "/planer";
+export const PLANER_LEISTE = '<style>#wowah-leiste{display:flex;gap:1.25rem;align-items:center;margin:0;padding:.4rem 1rem;' +
+  'background:#121417;border-bottom:1px solid #2f343b;font:600 14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}' +
+  '#wowah-leiste a{color:#e8b64c;text-decoration:none}#wowah-leiste a:hover{text-decoration:underline}' +
+  '@media print{#wowah-leiste{display:none}}</style>' +
+  '<nav id="wowah-leiste" aria-label="wowah"><a href="/">← Auktionshaus</a><a href="/planer/">Planer</a></nav>';
+// Die Leiste direkt nach dem öffnenden <body>; eine Seite ohne <body> bleibt, wie sie ist.
+export const mitLeiste = (html) => html.replace(/<body\b[^>]*>/i, (tag) => tag + PLANER_LEISTE);
 
 const TYPES = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -62,6 +76,7 @@ export function settings(env = process.env) {
     dbPath: env.DB_PATH || "/var/lib/wow-auktionen/auktionen.db",
     trustProxy: env.TRUST_PROXY === "1",
     maxBody: num(env.MAX_BODY_MB, 8) * 1024 * 1024,
+    planerDir: env.PLANER_DIR || "/var/lib/wow-auktionen/planer/aktuell",
     // Was src/worker.js aus env liest (Standards dort: 183 und 183 Tage).
     workerEnv: {
       AH_TOKEN: env.AH_TOKEN,
@@ -72,11 +87,13 @@ export function settings(env = process.env) {
   };
 }
 
-// Baut den Server. db ist die Datenbank-Schicht (server/d1.mjs) oder ihr Pfad; publicDir der Ordner der Seiten.
-export function buildServer({ db, publicDir = join(ROOT, "public"), workerEnv = {}, trustProxy = false, maxBody = 8 * 1024 * 1024 }) {
+// Baut den Server. db ist die Datenbank-Schicht (server/d1.mjs) oder ihr Pfad; publicDir der Ordner der Seiten;
+// planerDir der gebaute Planer für /planer/ (ohne: /planer/ antwortet mit 503).
+export function buildServer({ db, publicDir = join(ROOT, "public"), planerDir = null, workerEnv = {}, trustProxy = false, maxBody = 8 * 1024 * 1024 }) {
   const d1 = typeof db === "string" ? new D1(db) : db;
   const env = { ...workerEnv, DB: d1 };
   const pub = resolve(publicDir);
+  const planer = planerDir ? resolve(planerDir) : null;
   let rules = [];
   try { rules = parseHeaders(readFileSync(join(pub, "_headers"), "utf8")); } catch { /* ohne _headers */ }
 
@@ -125,6 +142,65 @@ export function buildServer({ db, publicDir = join(ROOT, "public"), workerEnv = 
     res.on("close", () => stream.destroy());
   }
 
+  // Die Kopfzeilen der Anfrage als Headers, für src/worker.js (die API und die Zugangsprüfung des Planers).
+  function headersOf(req) {
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers.set(k, v);
+    return headers;
+  }
+
+  // Die Datei des Planers zu einem Pfad unter /planer/, oder null. /planer/ ist index.html, eine Seite geht auch ohne
+  // .html (/planer/Paladin/leistenplaner, wie früher bei Cloudflare). Nichts außerhalb des Ordners, keine versteckten
+  // Dateien, kein _headers.
+  function planerFile(path) {
+    let rel;
+    try { rel = decodeURIComponent(path.slice(PLANER.length)); } catch { return null; }
+    if (rel.includes("\0")) return null;
+    const wanted = resolve(planer, "." + rel);
+    if (wanted !== planer && !wanted.startsWith(planer + sep)) return null;
+    if (wanted.slice(planer.length).split(sep).some((part) => part.startsWith("."))) return null;
+    for (const file of [wanted, join(wanted, "index.html"), wanted + ".html"]) {
+      if (basename(file) === "_headers") continue;
+      try { if (statSync(file).isFile()) return file; } catch { /* gibt es nicht */ }
+    }
+    return null;
+  }
+
+  // /planer/: nur mit Anmeldung (voll oder Lesezugang), sonst die Seite des Auktionshauses mit 401. Sie zeigt das
+  // Anmeldefeld und lädt danach neu (public/app.js); der #-Teil der Adresse (#heal/spick) bleibt dabei erhalten.
+  // Antworten mit privaten Daten: private, kein gemeinsamer Cache (auch nicht bei Cloudflare vor dem Tunnel).
+  async function servePlaner(req, res, path) {
+    const base = headersFor(rules, path);
+    if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, { ...base, Allow: "GET, HEAD" }, "");
+    const body = (data) => (req.method === "HEAD" ? undefined : data);
+    const html = { ...base, "Content-Type": TYPES[".html"], "Cache-Control": "no-store" };
+    if (!(await access(new Request("http://localhost/planer/", { headers: headersOf(req) }), env))) {
+      const login = await readFile(join(pub, "index.html"));
+      return send(res, 401, { ...html, "Content-Length": login.length }, body(login));
+    }
+    let ready = false;
+    try { ready = planer !== null && statSync(planer).isDirectory(); } catch { /* noch nicht gebaut */ }
+    if (!ready) {
+      const text = "Der Planer ist auf diesem Server noch nicht gebaut (siehe docs/eigener-server.md, B8).";
+      return send(res, 503, { ...base, "Content-Type": TYPES[".txt"], "Cache-Control": "no-store" }, body(text));
+    }
+    const file = planerFile(path);
+    if (!file) {
+      const page = Buffer.from(mitLeiste('<!doctype html><html lang="de"><head><meta charset="utf-8"><title>Nicht gefunden</title>' +
+        '<meta name="viewport" content="width=device-width, initial-scale=1"></head><body style="margin:0;background:#121417;color:#e6e3dc">' +
+        '<p style="padding:1rem;font:15px system-ui,sans-serif">Diese Seite gibt es im Planer nicht. <a style="color:#e8b64c" href="/planer/">Zum Planer</a></p></body></html>'));
+      return send(res, 404, { ...html, "Content-Length": page.length }, body(page));
+    }
+    const st = statSync(file);
+    const isHtml = extname(file) === ".html";
+    const etag = `"p${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}${isHtml ? "-l1" : ""}"`;
+    const headers = { ...base, "Content-Type": TYPES[extname(file)] || "application/octet-stream", "Cache-Control": "private, no-cache", ETag: etag };
+    if (req.headers["if-none-match"] === etag) return send(res, 304, headers, "");
+    let data = await readFile(file);
+    if (isHtml) data = Buffer.from(mitLeiste(data.toString("utf8")));
+    send(res, 200, { ...headers, "Content-Length": data.length }, body(data));
+  }
+
   // Kleine Grenze für die Anmeldung (ein Token), die große nur für Uploads.
   const limitFor = (path) => (path === "/api/login" ? Math.min(LOGIN_MAX_BODY, maxBody) : maxBody);
   // 413 ohne Stacktrace: eine Zeile im Journal genügt.
@@ -167,9 +243,7 @@ export function buildServer({ db, publicDir = join(ROOT, "public"), workerEnv = 
     // https nur, wenn der Proxy davor es sagt und wir ihm trauen. Daran hängt das Secure-Cookie.
     const proto = trustProxy && String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() === "https" ? "https" : "http";
     const host = /^[A-Za-z0-9.\-:[\]]{1,255}$/.test(req.headers.host || "") ? req.headers.host : "localhost";
-    const headers = new Headers();
-    for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers.set(k, v);
-    const request = new Request(`${proto}://${host}${req.url}`, { method: req.method, headers, body, duplex: body ? "half" : undefined });
+    const request = new Request(`${proto}://${host}${req.url}`, { method: req.method, headers: headersOf(req), body, duplex: body ? "half" : undefined });
     const response = await worker.fetch(request, env);
     if (over) {
       tooBig(req, res, base, path, limit);
@@ -198,6 +272,8 @@ export function buildServer({ db, publicDir = join(ROOT, "public"), workerEnv = 
     }
     try {
       if (path.startsWith("/api/")) await serveApi(req, res, path);
+      else if (path === PLANER) send(res, 301, { Location: PLANER + "/" + new URL(req.url, "http://x").search }, "");
+      else if (path.startsWith(PLANER + "/")) await servePlaner(req, res, path);
       else serveStatic(req, res, path);
     } catch (err) {
       console.error(err);
@@ -217,7 +293,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const s = settings();
   if (!s.workerEnv.AH_TOKEN || s.workerEnv.AH_TOKEN.length < 20) console.warn("AH_TOKEN fehlt oder ist kürzer als 20 Zeichen: die API antwortet mit 503.");
   mkdirSync(dirname(s.dbPath), { recursive: true });
-  const server = buildServer({ db: s.dbPath, workerEnv: s.workerEnv, trustProxy: s.trustProxy, maxBody: s.maxBody });
+  const server = buildServer({ db: s.dbPath, planerDir: s.planerDir, workerEnv: s.workerEnv, trustProxy: s.trustProxy, maxBody: s.maxBody });
   server.listen(s.port, s.host, () => console.log(`wow-auktionen: http://${s.host}:${s.port} (Datenbank ${s.dbPath})`));
   const stop = () => {
     server.close(() => process.exit(0));

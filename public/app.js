@@ -5,6 +5,8 @@
 //   #/vergleich       der letzte Scan beider Häuser nebeneinander
 //   #/aenderungen     die größten Preisänderungen eines Hauses
 // Alle Daten kommen von /api/ (src/worker.js); ohne Anmeldung zeigt die Seite das Anmeldefeld.
+// Der Leistenplaner liegt unter /planer/ (server/server.mjs). Ohne Anmeldung liefert der Server dort diese Seite aus:
+// Sie zeigt das Anmeldefeld und lädt danach neu, dann kommt der Planer.
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const view = $("#view");
@@ -289,11 +291,14 @@ function moneyAxis(v) {
 // ---------------------------------------------------------------------------
 // Anmeldung
 // ---------------------------------------------------------------------------
+const onPlaner = () => location.pathname.startsWith("/planer/");
+
 function showLogin() {
-  setNav("");
+  setNav(onPlaner() ? "planer" : "");
   showAccess(null);
   view.innerHTML = `<form class="card login" id="login">
     <h1>Anmelden</h1>
+    ${onPlaner() ? '<p>Der Leistenplaner braucht dieselbe Anmeldung wie das Auktionshaus.</p>' : ""}
     <p class="dim small">Der Token steht in <code>uploader\\config.json</code> auf deinem PC (Feld <code>token</code>).
     Mit einem Lesezugang: den Token, den du bekommen hast. Der Browser merkt sich die Anmeldung ein Jahr lang.</p>
     <input id="token" type="password" autocomplete="current-password" placeholder="Token" required>
@@ -352,6 +357,7 @@ async function pageStart() {
       <a class="card" href="#/vergleich"><b>Beide Häuser</b><div class="dim small">Der letzte Scan zweier Häuser nebeneinander, mit dem Preisunterschied.</div></a>
       <a class="card" href="#/aenderungen"><b>Größte Änderungen</b><div class="dim small">Was seit dem letzten Scan, gestern oder letzter Woche am stärksten gefallen oder gestiegen ist.</div></a>
       <a class="card" href="#/muster"><b>Muster</b><div class="dim small">Wiederkehrende Preis-Muster mit Backtest, von Claude beurteilt (alle 2 Tage).</div></a>
+      <a class="card" href="/planer/"><b>Leistenplaner</b><div class="dim small">Paladin und Magier: Leisten, Makros, Stufenplan, Route, Berufe und Ausrüstung.</div></a>
       <div class="card"><b>Preisverlauf</b><div class="dim small">Oben einen Gegenstand suchen: Preis und Stückzahl der Häuser über die Tage.</div></div>
     </div></div>
     <div class="section"><h2>Letzte Scans</h2><div id="scans"></div></div>`;
@@ -853,9 +859,35 @@ async function itemMuster(id, box) {
 // ---------------------------------------------------------------------------
 // Wege
 // ---------------------------------------------------------------------------
+// Auf /planer/ kommt diese Seite nur, solange der Server keine Anmeldung sieht. Ist sie da (eben angemeldet, oder das
+// Cookie fehlte nur, weil der Link von einer anderen Seite kam), einmal neu laden: Dann liefert der Server den Planer.
+// Kommt danach wieder diese Seite, lädt sie innerhalb von 10 Sekunden nicht noch einmal, statt endlos zu laden.
+const PLANER_NEU = "ah-planer-neu";
+async function planerNachAnmeldung() {
+  setNav("planer");
+  document.title = "Planer · Auktionshaus";
+  await status(true);
+  let last = 0;
+  try { last = Number(sessionStorage.getItem(PLANER_NEU)) || 0; } catch { /* kein Speicher */ }
+  if (Date.now() - last < 10_000) {
+    message('Der Planer lädt gerade nicht. <a href="/planer/">Noch einmal versuchen</a>', true);
+    return;
+  }
+  try { sessionStorage.setItem(PLANER_NEU, String(Date.now())); } catch { /* kein Speicher */ }
+  location.reload();
+}
+
 async function route() {
   const hash = location.hash.replace(/^#/, "") || "/";
   document.title = "Auktionshaus";
+  if (onPlaner()) {
+    try {
+      await planerNachAnmeldung();
+    } catch (e) {
+      if (!(e instanceof Stop)) message(`<b>Fehler:</b> ${esc(e.message)}`, true);
+    }
+    return;
+  }
   try {
     const m = hash.match(/^\/item\/(\d+)/);
     // Die Gegenstandsseite fragt den Status sonst nicht; einmal je Laden, damit der Zugangshinweis stimmt.

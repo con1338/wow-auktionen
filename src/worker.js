@@ -210,8 +210,8 @@ function cookieOf(request, name) {
 }
 
 // Wer fragt: "full" (AH_TOKEN als Bearer oder sein Cookie), "read" (ein Lese-Token als Bearer oder sein Cookie)
-// oder null.
-async function access(request, env) {
+// oder null. Auch für den Planer unter /planer/ (server/server.mjs).
+export async function access(request, env) {
   const token = tokenOf(env);
   if (!token) return null;
   const auth = request.headers.get("Authorization") || "";

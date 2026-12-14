@@ -10,6 +10,8 @@ Blizzard-API ──stündlich──▶ Server (LXC: server/server.mjs + SQLite) 
 
 Der Server holt jede Stunde die drei PvE-Häuser über Blizzards Web-API und speichert sie in SQLite. Dazu kommen, wenn du willst, die Vollscans von conUI: Ein Addon kann nichts senden und keine Datei schreiben, darum legt conUI jeden ganzen Vollscan als JSON-Text in seine gespeicherte Datei (`EldoUIAuctionExport`). WoW schreibt die Datei bei `/reload`, Ausloggen oder Beenden; der Uploader auf dem PC merkt das nach wenigen Sekunden und schickt jeden neuen Scan an den Server. Umgekehrt holt der Uploader die Marktdaten fürs Addon und schreibt sie nach `EldoUI_MarketData\Data.lua`.
 
+Unter `/planer/` (Reiter *Planer*) zeigt dieselbe Seite den Leistenplaner aus dem privaten Repo `con1338/World-of-Warcraft`, mit derselben Anmeldung. Der Server holt ihn selbst nach jedem Merge dort.
+
 ## Was wo liegt
 
 | Pfad | Was |
@@ -23,9 +25,10 @@ Der Server holt jede Stunde die drei PvE-Häuser über Blizzards Web-API und spe
 | `server/` | Der Server: `server.mjs` (node:http, liefert `public/` aus, `/api/*` an `src/worker.js`) und `d1.mjs` (die Datenbank-Schicht über `node:sqlite`). Keine Abhängigkeiten. |
 | `scripts/blizzard-namen.mjs` | Holt fehlende Gegenstandsnamen von Blizzards API (vom Abruf benutzt). |
 | `src/muster.js`, `scripts/muster-analyse.mjs`, `scripts/muster-claude.mjs` | Die Musterauswertung: Kandidaten und Backtest, der Lauf auf dem Server, der Aufruf an Claude mit Kostendeckel. |
-| `deploy/` | systemd-Dienste für den Server, den stündlichen Abruf und die Musterauswertung (alle 2 Tage). |
+| `scripts/planer-update.mjs` | Holt den Leistenplaner mit einem Deploy-Key (nur lesen), prüft und baut ihn und schaltet `/planer/` auf die neue Version um. |
+| `deploy/` | systemd-Dienste für den Server, den stündlichen Abruf, die Musterauswertung (alle 2 Tage) und den Planer (alle 2 Minuten nachsehen). |
 | `docs/eigener-server.md` | Einrichten des Servers (LXC auf Proxmox, Cloudflare Tunnel), Updates, Fehler. |
-| `tests/` | `npm test`: App-Logik und Server (SQLite), Marktdaten, Uploader (mit PowerShell), Umrechnung der API-Daten, die Seite im Browser (Playwright, falls installiert). |
+| `tests/` | `npm test`: App-Logik und Server (SQLite), Marktdaten, Uploader (mit PowerShell), Umrechnung der API-Daten, der Planer unter `/planer/` und sein Update, die Seite im Browser (Playwright, falls installiert). |
 
 ## Einrichten (einmal)
 
@@ -76,6 +79,7 @@ Die Seite fragt einmal nach dem Token und merkt sich die Anmeldung ein Jahr (Coo
 - **Gegenstand:** Preis pro Stück und angebotene Stück beider Häuser als Verlauf (14 / 30 / 90 Tage / alles; Tiefstpreis des Tages oder letzter Scan des Tages), der aktuelle Stand je Haus mit Mittel über 14 Tage, eine Tabelle pro Tag mit dem Unterschied zwischen den Häusern.
 - **Beide Häuser:** der letzte Scan jedes Hauses nebeneinander, sortierbar, mit Filter nach Name, Preis und Stück.
 - **Änderungen:** was seit dem vorigen Scan, 1, 7 oder 14 Tagen gefallen oder gestiegen ist, was neu im Angebot ist und was verschwunden ist.
+- **Planer** (eigene Adresse `/planer/`): der Leistenplaner für Paladin und Magier (Leisten, Makros, Stufenplan, Route, Berufe, Ausrüstung) aus dem privaten Repo `con1338/World-of-Warcraft`. Nur mit Anmeldung, ein Lesezugang genügt. Oben auf jeder Seite des Planers führt eine Leiste zurück zum Auktionshaus. Der Server sieht alle 2 Minuten nach einem neuen Commit auf `main`, prüft und baut ihn; scheitert die Prüfung, bleibt die vorige Version online ([eigener Server, B8](docs/eigener-server.md#b8-leistenplaner-unter-planer)). Die Häkchen des Planers merkt sich der Browser.
 - **Muster:** wiederkehrende Muster aus dem Stundenverlauf (billige und teure Wochentage und Uhrzeiten, eine Spanne zwischen Fraktionshaus und neutralem Haus, kurze Einbrüche, wann Käufer zugreifen), je mit Backtest (walk-forward, nach Gebühr) und Menge, von Claude beurteilt und erklärt. Alle 2 Tage neu, freiwillig ([eigener Server, B7](docs/eigener-server.md#b7-musterauswertung-mit-claude-freiwillig)); nur Hinweise, gekauft wird nichts.
 
 ## Daten und Grenzen
@@ -97,7 +101,7 @@ Das Format (Version 1) legt conUI fest: [docs/wiki/auction-market-data.md im con
 
 ## Freunde einladen (Lesezugang)
 
-Ein Freund kann die Seite ansehen, ohne den `AH_TOKEN` zu bekommen. Mit einem Lese-Token sieht er alles, kann aber nichts hochladen. Den Zugang beendest du für ihn allein, ohne dass sich sonst etwas ändert. Er braucht weder conUI noch den Uploader; mit conUI und dem Uploader (eingerichtet mit seinem Lese-Token: `einrichten.ps1 -Url … -Token <lese-token>`) bekommt er auch die Marktdaten ins Addon. Die Seite zeigt die Häuser, die der Server holt (die drei PvE-Häuser).
+Ein Freund kann die Seite ansehen, ohne den `AH_TOKEN` zu bekommen. Mit einem Lese-Token sieht er alles, auch den Planer, kann aber nichts hochladen. Den Zugang beendest du für ihn allein, ohne dass sich sonst etwas ändert. Er braucht weder conUI noch den Uploader; mit conUI und dem Uploader (eingerichtet mit seinem Lese-Token: `einrichten.ps1 -Url … -Token <lese-token>`) bekommt er auch die Marktdaten ins Addon. Die Seite zeigt die Häuser, die der Server holt (die drei PvE-Häuser).
 
 1. **Token erzeugen**, z. B. in PowerShell (32 zufällige Zeichen, ohne Komma, Doppelpunkt und Leerzeichen):
    ```powershell
@@ -124,8 +128,9 @@ Zusätzlich zur Anmeldung mit dem Token kann Cloudflare Access die Domain nur f�
 ## Entwickeln
 
 ```powershell
-npm test          # App-Logik und Server + Marktdaten + Uploader (mit pwsh oder powershell.exe) + API-Umrechnung + Muster + Seite (Playwright)
+npm test          # App-Logik und Server + Marktdaten + Uploader (mit pwsh oder powershell.exe) + API-Umrechnung + Muster + Planer + Seite (Playwright)
 npm run dev       # der Server lokal auf http://127.0.0.1:8787, Einstellungen aus .dev.vars:
                   #   AH_TOKEN=<mindestens 20 Zeichen>
                   #   DB_PATH=dev.db
+                  #   PLANER_DIR=../World-of-Warcraft/dist   (freiwillig: der gebaute Planer für /planer/)
 ```
