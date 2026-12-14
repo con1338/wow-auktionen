@@ -5,11 +5,11 @@ Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container a
 - `server/server.mjs` liefert `public/` aus und beantwortet `/api/*` mit `src/worker.js`, die Daten liegen in SQLite (`node:sqlite`). Server und Abruf haben keine Abhängigkeiten; nur die Musterauswertung braucht das SDK von Anthropic (`npm ci --omit=dev`, [B7](#b7-musterauswertung-mit-claude-freiwillig)).
 - `scripts/muster-analyse.mjs` sucht alle 2 Tage Muster in den Scans (Wochentag, Uhrzeit, Spanne zwischen Häusern, Einbrüche, Nachfrage), prüft sie im Backtest und lässt sie von Claude beurteilen (`deploy/wow-auktionen-muster.timer`). Die Seite zeigt sie unter *Muster*.
 - `scripts/blizzard-abruf.mjs` holt jede Stunde um Minute 45 die drei PvE-Häuser und schickt sie an den Server (`deploy/wow-auktionen-abruf.timer`). Danach holt es fehlende Gegenstandsnamen (Deutsch, mit Qualität) von Blizzards API; einmal am Anfang alle auf einmal (`deploy/wow-auktionen-namen.service`, etwa eine halbe Minute). Gemessen kennt Blizzard 97 % der Gegenstände; der Rest sind neue Forever-Gegenstände, die nur ein conUI-Scan benennen kann.
-- `scripts/planer-update.mjs` holt alle 2 Minuten den Leistenplaner aus dem privaten Repo `con1338/World-of-Warcraft` (Deploy-Key, nur lesen), prüft und baut ihn und schaltet `/planer/` um (`deploy/wow-auktionen-planer.timer`, [B8](#b8-leistenplaner-unter-planer)).
+- `scripts/planer-update.mjs` holt alle 2 Minuten den Leistenplaner aus dem privaten Repo `con1338/World-of-Warcraft` (Deploy-Key, nur lesen), prüft und baut ihn als eigener Benutzer `planer` und schaltet `/planer/` um (`deploy/wow-auktionen-planer.timer`, [B8](#b8-leistenplaner-unter-planer)).
 - Aufbewahrung: rohe Scans 183 Tage (`KEEP_SCAN_DAYS`), das ist auch der Stundenverlauf (für Muster nach Wochentag und Uhrzeit braucht es viele Wochen davon); Tageszeilen 183 Tage (`KEEP_DAILY_DAYS`). `daily` wird bei jedem Upload geschrieben (nur geänderte Zeilen), aufgeräumt beim ersten Upload jedes Tages.
 - Wer die Seite früher bei Cloudflare (Worker und Datenbank) hatte: [Alte Cloudflare-Seite abbauen](#alte-cloudflare-seite-abbauen).
 
-**Nicht selbst ausgeführt** (keine passende Umgebung): Proxmox, alles mit `apt`, `systemctl`, `journalctl`, `runuser` und `cloudflared`. Die systemd-Dateien sind mit `systemd-analyze verify` geprüft. Server und Abruf mit `--upload` an den Server liefen in einer Linux-Sandbox mit Node 22, das Planer-Update dort gegen einen lokalen Klon des Planer-Repos (ohne Deploy-Key, ohne SSH zu GitHub).
+**Nicht selbst ausgeführt** (keine passende Umgebung): Proxmox, alles mit `apt`, `systemctl`, `journalctl`, `runuser` und `cloudflared`. Die systemd-Dateien sind mit `systemd-analyze verify` geprüft. Server und Abruf mit `--upload` an den Server liefen in einer Linux-Sandbox mit Node 22, das Planer-Update dort gegen einen lokalen Klon des Planer-Repos (ohne SSH zu GitHub), mit den Benutzern `planer` und `auktionen` und den Rechten aus B8 (mit `runuser`, ohne systemd).
 
 ## Checkliste
 
@@ -31,7 +31,7 @@ Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container a
 - [ ] B5 Uploader auf dem PC auf die neue Adresse umstellen (Marktdaten fürs Addon, die letzten Namen) oder abschalten
 - [ ] B6 Freunde über `LESE_TOKENS`
 - [ ] B7 Musterauswertung mit Claude (freiwillig)
-- [ ] B8 Leistenplaner unter `/planer/`: Deploy-Key, Dienst und Timer, dann den alten Planer bei Cloudflare löschen
+- [ ] B8 Leistenplaner unter `/planer/`: Benutzer `planer`, Deploy-Key, Dienst und Timer, dann den alten Planer bei Cloudflare löschen
 
 **Danach:** [Prüfen](#prüfen) und, wenn nötig, [typische Fehler](#typische-fehler).
 
@@ -358,27 +358,43 @@ In den ersten zwei Wochen gibt es noch keine Wochentags-Muster (sie brauchen jed
 
 Der Leistenplaner (Paladin und Magier: Leisten, Makros, Stufenplan, Route, Berufe, Ausrüstung) kommt aus dem privaten Repo `con1338/World-of-Warcraft`. Die Seite zeigt ihn unter `/planer/` (Reiter *Planer* oben), nur nach der Anmeldung; ein Lesezugang (B6) genügt. Alle 2 Minuten sieht `scripts/planer-update.mjs` nach einem neuen Commit auf `main` (`deploy/wow-auktionen-planer.timer`). Gibt es einen, prüft und baut es ihn mit `node tools/bauen.mjs` aus dem Planer-Repo (etwa 1 s) und schaltet um; ein Neustart des Servers ist dafür nicht nötig. Findet die Prüfung einen Fehler, bleibt die vorige Version online, und das Journal zeigt die Ausgabe. Nach einem Merge im Planer-Repo ist `/planer/` also nach höchstens etwa 3 Minuten neu.
 
-Das Repo bleibt privat. Der Server liest es mit einem eigenen Deploy-Key, der nur dieses eine Repo und nur lesen darf. Ordner und Schlüssel anlegen:
+Das Repo bleibt privat. Der Server holt es mit einem eigenen Deploy-Key, der nur dieses eine Repo und nur lesen darf. Holen und Bauen laufen als eigener Benutzer `planer`, nicht als `auktionen`: Der Build führt Code aus dem Planer-Repo aus, und so kommt der weder an die Secrets des Servers noch an seine Datenbank. Der Server liest die gebauten Seiten über die Gruppe `planer`.
+
+Benutzer, Ordner und Schlüssel anlegen:
 
 ```sh
 apt install -y openssh-client
 ```
 
 ```sh
-install -d -o auktionen -g auktionen -m 750 /var/lib/wow-auktionen/planer
+useradd --system --home-dir /var/lib/wow-planer --no-create-home --shell /usr/sbin/nologin planer
 ```
 
 ```sh
-runuser -u auktionen -- ssh-keygen -t ed25519 -N "" -C wowah-planer -f /var/lib/wow-auktionen/planer/deploy-key
+install -d -o planer -g planer -m 750 /var/lib/wow-planer
+```
+
+Der Server darf die gebauten Seiten lesen (Gruppe `planer`), und `planer` darf das Skript in `/opt/wow-auktionen/app` ausführen (nur durch den Ordner gehen, nicht hineinsehen):
+
+```sh
+usermod -aG planer auktionen
 ```
 
 ```sh
-cat /var/lib/wow-auktionen/planer/deploy-key.pub
+chmod o+x /opt/wow-auktionen
+```
+
+```sh
+runuser -u planer -- ssh-keygen -t ed25519 -N "" -C wowah-planer -f /var/lib/wow-planer/deploy-key
+```
+
+```sh
+cat /var/lib/wow-planer/deploy-key.pub
 ```
 
 Die ausgegebene Zeile (beginnt mit `ssh-ed25519`) bei GitHub eintragen: Repo `con1338/World-of-Warcraft` › *Settings* › *Deploy keys* › *Add deploy key*, Titel z. B. `wowah`, die Zeile als *Key* einfügen, **„Allow write access“ nicht ankreuzen**, *Add key*. Der private Teil (`deploy-key` ohne `.pub`) bleibt auf dem Server und gehört in keinen Chat.
 
-Dann den neuen Stand holen (B1), die Dienste kopieren und den Server neu starten (erst danach kennt er `/planer/`):
+Dann den neuen Stand holen (B1), die Dienste kopieren und den Server neu starten (erst danach kennt er `/planer/` und die Gruppe `planer`):
 
 ```sh
 cp /opt/wow-auktionen/app/deploy/wow-auktionen-planer.service /opt/wow-auktionen/app/deploy/wow-auktionen-planer.timer /etc/systemd/system/
@@ -402,7 +418,7 @@ systemctl start wow-auktionen-planer.service
 journalctl -u wow-auktionen-planer.service -n 20 --no-pager
 ```
 
-Erwartet: „Baue den Planer, Commit 1a2b3c4 …“, „Build fertig: … Dateien in dist/“ und „Planer umgeschaltet: Commit 1a2b3c4 (vorher keine).“ Beim ersten Mal merkt sich ssh den Schlüssel von GitHub in `/var/lib/wow-auktionen/planer/known_hosts`. Wer ihn prüfen will: `ssh-keygen -lf /var/lib/wow-auktionen/planer/known_hosts` zeigt den Fingerabdruck; er muss mit dem ED25519-Eintrag auf GitHubs Seite „GitHub's SSH key fingerprints“ (docs.github.com) übereinstimmen. Dann den Timer:
+Erwartet: „Baue den Planer, Commit 1a2b3c4 …“, „Build fertig: … Dateien in dist/“ und „Planer umgeschaltet: Commit 1a2b3c4 (vorher keine).“ Beim ersten Mal merkt sich ssh den Schlüssel von GitHub in `/var/lib/wow-planer/known_hosts`. Wer ihn prüfen will: `ssh-keygen -lf /var/lib/wow-planer/known_hosts` zeigt den Fingerabdruck; er muss mit dem ED25519-Eintrag auf GitHubs Seite „GitHub's SSH key fingerprints“ (docs.github.com) übereinstimmen. Dann den Timer:
 
 ```sh
 systemctl enable --now wow-auktionen-planer.timer
@@ -412,7 +428,7 @@ systemctl enable --now wow-auktionen-planer.timer
 systemctl list-timers wow-auktionen-planer.timer --no-pager
 ```
 
-Im Browser `https://auktionen.<deine-domain>/planer/` öffnen: oben die Leiste „← Auktionshaus · Planer“, darunter die Startseite des Planers mit „Stand … · Commit …“. Ohne neuen Commit schreibt der Dienst alle 2 Minuten nur „Planer aktuell (Commit …)“ ins Journal.
+Im Browser `https://auktionen.<deine-domain>/planer/` öffnen: oben die Leiste „← Auktionshaus · Planer“, darunter die Startseite des Planers mit „Stand … · Commit …“. Ohne neuen Commit schreibt der Dienst alle 2 Minuten nur „Planer aktuell (Commit …)“ ins Journal. Einen Checkout, den git nicht mehr bearbeiten kann (etwa eine Sperrdatei, die nach einem Neustart mitten im Holen liegen blieb), klont der Dienst von selbst neu.
 
 Die Häkchen im Planer (Route, Berufe, Ausrüstung) speichert der Browser je Adresse; unter der neuen Adresse beginnen sie leer. Das Addon im Spiel ist davon nicht betroffen.
 
@@ -522,12 +538,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<Pfad zum Repo>\uploader\ei
 
 Stimmt die bestehende Aufgabe schon (dasselbe Skript, derselbe Ordner, derselbe Benutzer), ändert `-Autostart` nichts an ihr und startet nur den Uploader neu; dafür braucht es keine Administratorrechte.
 
-**`/planer/` zeigt „Der Planer ist auf diesem Server noch nicht gebaut“:** Das Planer-Update lief noch nie erfolgreich (B8). `journalctl -u wow-auktionen-planer.service -n 30 --no-pager` lesen.
+**`/planer/` zeigt „Der Planer ist auf diesem Server noch nicht gebaut“:** Das Planer-Update lief noch nie erfolgreich (B8); `journalctl -u wow-auktionen-planer.service -n 30 --no-pager` lesen. Steht dort „Planer umgeschaltet“ oder „Planer aktuell“, darf der Server die gebauten Seiten nicht lesen: `id auktionen` muss die Gruppe `planer` zeigen (sonst `usermod -aG planer auktionen`, B8), danach `systemctl restart wow-auktionen.service`.
 
-**Planer-Update meldet `git clone ist gescheitert` (oder `git fetch`) mit `Permission denied (publickey)` oder `Repository not found`:** Der Deploy-Key fehlt bei GitHub, steht bei einem anderen Repo, oder die Schlüsseldatei gehört nicht `auktionen` (B8). Prüfen:
+**Planer-Update startet nicht, `status=200/CHDIR` oder `Permission denied` für `scripts/planer-update.mjs`:** `planer` kommt nicht durch `/opt/wow-auktionen`. `chmod o+x /opt/wow-auktionen` (B8).
+
+**Planer-Update meldet `git clone ist gescheitert` (oder `git fetch`) mit `Permission denied (publickey)` oder `Repository not found`:** Der Deploy-Key fehlt bei GitHub, steht bei einem anderen Repo, oder die Schlüsseldatei gehört nicht `planer` (B8). Prüfen:
 
 ```sh
-runuser -u auktionen -- ssh -i /var/lib/wow-auktionen/planer/deploy-key -o IdentitiesOnly=yes -o UserKnownHostsFile=/var/lib/wow-auktionen/planer/known_hosts -T git@github.com
+runuser -u planer -- ssh -i /var/lib/wow-planer/deploy-key -o IdentitiesOnly=yes -o UserKnownHostsFile=/var/lib/wow-planer/known_hosts -T git@github.com
 ```
 
 Richtig ist „Hi con1338/World-of-Warcraft! You've successfully authenticated, but GitHub does not provide shell access.“
@@ -539,7 +557,17 @@ Richtig ist „Hi con1338/World-of-Warcraft! You've successfully authenticated, 
 Environment=PLANER_REPO=ssh://git@ssh.github.com:443/con1338/World-of-Warcraft.git
 ```
 
-**Planer-Update meldet „Prüfung oder Build von Commit … fehlgeschlagen“:** Die Prüfung des Planer-Repos (`tools/pruefen.mjs`) hat einen Fehler gefunden; die Ausgabe steht darüber im Journal. Online bleibt die vorige Version, und derselbe Commit wird nicht noch einmal gebaut. Den Fehler im Planer-Repo beheben und mergen; den nächsten Commit baut der Timer wieder.
+**Planer-Update meldet „Prüfung oder Build von Commit … fehlgeschlagen“:** Die Prüfung des Planer-Repos (`tools/pruefen.mjs`) hat einen Fehler gefunden; die Ausgabe steht darüber im Journal. Online bleibt die vorige Version, und derselbe Commit wird nicht noch einmal gebaut. Den Fehler im Planer-Repo beheben und mergen; den nächsten Commit baut der Timer wieder. War es kein Fehler im Planer (etwa die Platte voll), denselben Commit noch einmal bauen:
+
+```sh
+rm /var/lib/wow-planer/fehlgeschlagen
+```
+
+```sh
+systemctl start wow-auktionen-planer.service
+```
+
+Bricht der Build ab (Zeitlimit, zu wenig Speicher), meldet das Journal „abgebrochen“; das zählt nicht als durchgefallen, der nächste Lauf versucht es wieder.
 
 **Cookie ohne `Secure`** (in den Entwicklerwerkzeugen des Browsers zu sehen): `TRUST_PROXY=1` fehlt oder der Server wurde danach nicht neu gestartet. Die Anmeldung klappt auch so, das Cookie ginge dann nur auch über http mit.
 

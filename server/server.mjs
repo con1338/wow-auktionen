@@ -10,12 +10,13 @@
 //   KEEP_SCAN_DAYS, KEEP_DAILY_DAYS  Standard 183 und 183
 //   TRUST_PROXY=1                  X-Forwarded-Proto: https gilt (Secure-Cookie); nur hinter einem Proxy setzen
 //   MAX_BODY_MB                    größte Anfrage, Standard 8 (src/worker.js selbst nimmt Scans bis 5 MB)
-//   PLANER_DIR                     der gebaute Leistenplaner für /planer/, Standard /var/lib/wow-auktionen/planer/aktuell
+//   PLANER_DIR                     der gebaute Leistenplaner für /planer/, Standard /var/lib/wow-planer/aktuell
 //                                  (scripts/planer-update.mjs baut ihn); nur mit Anmeldung, wie die Daten unter /api/
 
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
-import { readFileSync, statSync, createReadStream, mkdirSync } from "node:fs";
+import { readFileSync, statSync, realpathSync, createReadStream, mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join, resolve, extname, dirname, basename, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -32,9 +33,15 @@ export const PLANER_LEISTE = '<style>#wowah-leiste{display:flex;gap:1.25rem;alig
   'background:#121417;border-bottom:1px solid #2f343b;font:600 14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}' +
   '#wowah-leiste a{color:#e8b64c;text-decoration:none}#wowah-leiste a:hover{text-decoration:underline}' +
   '@media print{#wowah-leiste{display:none}}</style>' +
-  '<nav id="wowah-leiste" aria-label="wowah"><a href="/">← Auktionshaus</a><a href="/planer/">Planer</a></nav>';
+  '<nav id="wowah-leiste" aria-label="wowah"><a href="/">← Auktionshaus</a><a href="/planer/">Planer</a></nav>' +
+  // Der Planer ist da: Die Sperre gegen endloses Neuladen nach der Anmeldung (public/app.js) gilt nicht mehr, und ?neu=…
+  // vom Aufruf nach der Anmeldung verschwindet aus der Adresse (der Planer selbst nutzt nur den #-Teil).
+  '<script>try{sessionStorage.removeItem("ah-planer-neu")}catch(e){}' +
+  'if(/[?&]neu=/.test(location.search))history.replaceState(null,"",location.pathname+location.hash)</script>';
 // Die Leiste direkt nach dem öffnenden <body>; eine Seite ohne <body> bleibt, wie sie ist.
 export const mitLeiste = (html) => html.replace(/<body\b[^>]*>/i, (tag) => tag + PLANER_LEISTE);
+// Teil des ETags jeder Planer-Seite: Ändert sich die Leiste, laden Browser die Seiten neu.
+const LEISTE_TAG = createHash("sha1").update(PLANER_LEISTE).digest("hex").slice(0, 8);
 
 const TYPES = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -76,7 +83,7 @@ export function settings(env = process.env) {
     dbPath: env.DB_PATH || "/var/lib/wow-auktionen/auktionen.db",
     trustProxy: env.TRUST_PROXY === "1",
     maxBody: num(env.MAX_BODY_MB, 8) * 1024 * 1024,
-    planerDir: env.PLANER_DIR || "/var/lib/wow-auktionen/planer/aktuell",
+    planerDir: env.PLANER_DIR || "/var/lib/wow-planer/aktuell",
     // Was src/worker.js aus env liest (Standards dort: 183 und 183 Tage).
     workerEnv: {
       AH_TOKEN: env.AH_TOKEN,
@@ -150,18 +157,23 @@ export function buildServer({ db, publicDir = join(ROOT, "public"), planerDir = 
   }
 
   // Die Datei des Planers zu einem Pfad unter /planer/, oder null. /planer/ ist index.html, eine Seite geht auch ohne
-  // .html (/planer/Paladin/leistenplaner, wie früher bei Cloudflare). Nichts außerhalb des Ordners, keine versteckten
-  // Dateien, kein _headers.
-  function planerFile(path) {
+  // .html (/planer/Paladin/leistenplaner, wie früher bei Cloudflare). root ist die Version, auf die „aktuell“ zu Beginn
+  // der Anfrage zeigt. Nichts außerhalb davon (auch nicht über einen Verweis im Build), keine versteckten Dateien, kein
+  // _headers.
+  function planerFile(path, root) {
     let rel;
     try { rel = decodeURIComponent(path.slice(PLANER.length)); } catch { return null; }
     if (rel.includes("\0")) return null;
-    const wanted = resolve(planer, "." + rel);
-    if (wanted !== planer && !wanted.startsWith(planer + sep)) return null;
-    if (wanted.slice(planer.length).split(sep).some((part) => part.startsWith("."))) return null;
+    const wanted = resolve(root, "." + rel);
+    const inside = (p) => p === root || p.startsWith(root + sep);
+    if (!inside(wanted)) return null;
+    if (wanted.slice(root.length).split(sep).some((part) => part.startsWith("."))) return null;
     for (const file of [wanted, join(wanted, "index.html"), wanted + ".html"]) {
       if (basename(file) === "_headers") continue;
-      try { if (statSync(file).isFile()) return file; } catch { /* gibt es nicht */ }
+      try {
+        const real = realpathSync(file);
+        if (inside(real) && statSync(real).isFile()) return real;
+      } catch { /* gibt es nicht */ }
     }
     return null;
   }
@@ -178,25 +190,33 @@ export function buildServer({ db, publicDir = join(ROOT, "public"), planerDir = 
       const login = await readFile(join(pub, "index.html"));
       return send(res, 401, { ...html, "Content-Length": login.length }, body(login));
     }
-    let ready = false;
-    try { ready = planer !== null && statSync(planer).isDirectory(); } catch { /* noch nicht gebaut */ }
-    if (!ready) {
+    // Einmal je Anfrage dem Verweis „aktuell“ folgen: Schaltet das Update währenddessen um, bleibt diese Anfrage bei
+    // ihrer Version (die vorige löscht es erst beim übernächsten Umschalten).
+    let root = null;
+    try { if (planer !== null) { root = realpathSync(planer); if (!statSync(root).isDirectory()) root = null; } } catch { /* noch nicht gebaut */ }
+    if (!root) {
       const text = "Der Planer ist auf diesem Server noch nicht gebaut (siehe docs/eigener-server.md, B8).";
       return send(res, 503, { ...base, "Content-Type": TYPES[".txt"], "Cache-Control": "no-store" }, body(text));
     }
-    const file = planerFile(path);
-    if (!file) {
+    const notFound = () => {
       const page = Buffer.from(mitLeiste('<!doctype html><html lang="de"><head><meta charset="utf-8"><title>Nicht gefunden</title>' +
         '<meta name="viewport" content="width=device-width, initial-scale=1"></head><body style="margin:0;background:#121417;color:#e6e3dc">' +
         '<p style="padding:1rem;font:15px system-ui,sans-serif">Diese Seite gibt es im Planer nicht. <a style="color:#e8b64c" href="/planer/">Zum Planer</a></p></body></html>'));
-      return send(res, 404, { ...html, "Content-Length": page.length }, body(page));
+      send(res, 404, { ...html, "Content-Length": page.length }, body(page));
+    };
+    const file = planerFile(path, root);
+    if (!file) return notFound();
+    let st, data;
+    try {
+      st = statSync(file);
+      data = await readFile(file);
+    } catch {
+      return notFound();
     }
-    const st = statSync(file);
     const isHtml = extname(file) === ".html";
-    const etag = `"p${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}${isHtml ? "-l1" : ""}"`;
+    const etag = `"p${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}${isHtml ? "-" + LEISTE_TAG : ""}"`;
     const headers = { ...base, "Content-Type": TYPES[extname(file)] || "application/octet-stream", "Cache-Control": "private, no-cache", ETag: etag };
     if (req.headers["if-none-match"] === etag) return send(res, 304, headers, "");
-    let data = await readFile(file);
     if (isHtml) data = Buffer.from(mitLeiste(data.toString("utf8")));
     send(res, 200, { ...headers, "Content-Length": data.length }, body(data));
   }

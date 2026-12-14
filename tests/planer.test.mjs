@@ -7,7 +7,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, readlinkSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, readlinkSync, existsSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request as httpRequest } from "node:http";
@@ -27,6 +27,9 @@ writeFileSync(join(PL, "robots.txt"), "User-agent: *\nDisallow: /\n");
 writeFileSync(join(PL, "_headers"), "/*\n  X-Test: ja\n");
 writeFileSync(join(PL, ".git-geheim"), "geheim");
 writeFileSync(join(DIR, "neben.txt"), "außerhalb");
+// Ein Verweis im Build, der aus dem Planer hinauszeigt (etwa auf die Secrets des Servers).
+symlinkSync(join(DIR, "neben.txt"), join(PL, "verweis.html"));
+symlinkSync(DIR, join(PL, "ordner"));
 
 let server, base, cookie;
 before(async () => {
@@ -56,11 +59,11 @@ function raw(path, { method = "GET", headers = {} } = {}) {
 const withLogin = (extra = {}) => ({ headers: { Cookie: cookie, ...extra } });
 
 test("planer: settings default to the folder the update script switches", () => {
-  assert.equal(settings({}).planerDir, "/var/lib/wow-auktionen/planer/aktuell");
+  assert.equal(settings({}).planerDir, "/var/lib/wow-planer/aktuell");
   assert.equal(settings({ PLANER_DIR: "/srv/planer" }).planerDir, "/srv/planer");
   const p = planerSettings({});
   assert.deepEqual([p.root, p.repo, p.branch, p.key],
-    ["/var/lib/wow-auktionen/planer", "git@github.com:con1338/World-of-Warcraft.git", "main", "/var/lib/wow-auktionen/planer/deploy-key"]);
+    ["/var/lib/wow-planer", "git@github.com:con1338/World-of-Warcraft.git", "main", "/var/lib/wow-planer/deploy-key"]);
 });
 
 test("planer: /planer redirects to /planer/ and keeps the query", async () => {
@@ -80,6 +83,9 @@ test("planer: without login the auction page with the login form, status 401, no
   }
   const head = await raw("/planer/", { method: "HEAD" });
   assert.deepEqual([head.status, head.text], [401, ""]);
+  // Ein ETag aus einer früheren Anmeldung hilft auch nicht.
+  const etag = (await raw("/planer/", withLogin())).headers.etag;
+  assert.equal((await raw("/planer/", { headers: { "If-None-Match": etag } })).status, 401);
   // Ein falsches Cookie oder ein falscher Token helfen nicht.
   assert.equal((await raw("/planer/", { headers: { Cookie: "ah_sitzung=falsch" } })).status, 401);
   assert.equal((await raw("/planer/", { headers: { Authorization: "Bearer falsch-falsch-falsch-falsch" } })).status, 401);
@@ -109,7 +115,8 @@ test("planer: with login the pages, with and without .html, each with the bar ba
 
 test("planer: ETag and 304, HEAD without body, only GET and HEAD", async () => {
   const first = await raw("/planer/", withLogin());
-  assert.ok(first.headers.etag);
+  assert.match(first.headers.etag, /^"p[0-9a-f]+-[0-9a-f]+-[0-9a-f]{8}"$/, "pages: with a hash of the bar");
+  assert.match((await raw("/planer/robots.txt", withLogin())).headers.etag, /^"p[0-9a-f]+-[0-9a-f]+"$/);
   const again = await raw("/planer/", withLogin({ "If-None-Match": first.headers.etag }));
   assert.deepEqual([again.status, again.text], [304, ""]);
   const head = await raw("/planer/", { method: "HEAD", ...withLogin() });
@@ -120,7 +127,8 @@ test("planer: ETag and 304, HEAD without body, only GET and HEAD", async () => {
 
 test("planer: nothing outside the folder, no hidden files, no _headers", async () => {
   for (const path of ["/planer/_headers", "/planer/.git-geheim", "/planer/../neben.txt", "/planer/%2e%2e/neben.txt", "/planer/..%2fneben.txt",
-    "/planer/Paladin/..%2f..%2fneben.txt", "/planer/%00", "/planer/%E0%A4%A", "/planer/gibt-es-nicht", "/planer/Paladin"]) {
+    "/planer/Paladin/..%2f..%2fneben.txt", "/planer/%00", "/planer/%E0%A4%A", "/planer/gibt-es-nicht", "/planer/Paladin",
+    "/planer/verweis.html", "/planer/verweis", "/planer/ordner/neben.txt"]) {
     const r = await raw(path, withLogin());
     assert.ok(r.status === 404 || (r.status === 200 && !r.text.includes("außerhalb")), `${path}: ${r.status}`);
     assert.doesNotMatch(r.text, /außerhalb|geheim|X-Test/, path);
@@ -170,6 +178,7 @@ function commit(message, files = {}, remove = []) {
 const BAUEN = `import { mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { execSync } from "node:child_process";
 if (existsSync("kaputt")) { console.error("Prüfung: 1 Fehler"); process.exit(1); }
+if (existsSync("absturz")) process.kill(process.pid, "SIGKILL");
 mkdirSync("dist/Paladin", { recursive: true });
 const sha = execSync("git rev-parse HEAD").toString().trim();
 writeFileSync("dist/index.html", "<!doctype html><html><body><p id=stand>" + sha + "</p></body></html>");
@@ -216,19 +225,40 @@ test("update script: builds, switches, skips an unchanged main, keeps the old ve
   assert.deepEqual([r.status, r.commit, r.vorher], ["neu", c3, c1]);
   assert.equal(existsSync(join(root, "fehlgeschlagen")), false);
   assert.match(await page(), new RegExp(c3));
+  // Was im Checkout liegen blieb (ein alter Build, eine fremde Datei), räumt git clean vor dem Build weg.
   const c4 = commit("vier", { "README.md": "Planer 4\n" });
-  r = update(cfg, quiet);
+  mkdirSync(join(root, "repo", "dist"), { recursive: true });
+  writeFileSync(join(root, "repo", "dist", "alt.html"), "alt");
+  writeFileSync(join(root, "repo", "muell.txt"), "muell");
+  const logs = [];
+  r = update(cfg, (m) => logs.push(m));
   assert.deepEqual([r.status, r.commit, r.vorher], ["neu", c4, c3]);
   assert.deepEqual(readdirSync(join(root, "versionen")).sort(), [c3, c4].sort());
-  // Ein altes dist/ im Checkout stört nicht: git clean räumt vor jedem Build auf.
-  assert.equal(existsSync(join(root, "repo", "kaputt")), false);
+  assert.equal(existsSync(join(root, "versionen", c4, "alt.html")), false);
+  assert.equal(existsSync(join(root, "repo", "muell.txt")), false);
+  assert.ok(!logs.some((m) => /klone/.test(m)), "without cloning again");
+
+  // Ein abgebrochener Build (SIGKILL wie bei zu wenig Speicher) zählt nicht als durchgefallen.
+  commit("absturz", { absturz: "1" });
+  assert.throws(() => update(cfg, quiet), /abgebrochen \(SIGKILL\)/);
+  assert.equal(existsSync(join(root, "fehlgeschlagen")), false);
+  assert.equal(liveCommit(root), c4);
+
+  // Eine liegengebliebene Sperrdatei von git (Neustart mitten im Holen): Der Checkout wird neu geklont.
+  writeFileSync(join(root, "repo", ".git", "index.lock"), "");
+  const c6 = commit("ohne absturz", {}, ["absturz"]);
+  logs.length = 0;
+  r = update(cfg, (m) => logs.push(m));
+  assert.deepEqual([r.status, r.commit, r.vorher], ["neu", c6, c4]);
+  assert.ok(logs.some((m) => /git checkout ist gescheitert.*klone den Checkout neu/.test(m)), logs.join("\n"));
+  assert.match(await page(), new RegExp(c6));
 
   // Eine neue Adresse des Repos gilt ohne neues Klonen.
   const moved = join(DIR, "quelle-neu");
   spawnSync("git", ["clone", "-q", "--bare", SRC, moved]);
   rmSync(SRC, { recursive: true, force: true });
   r = update({ ...cfg, repo: moved }, quiet);
-  assert.deepEqual([r.status, r.commit], ["aktuell", c4]);
+  assert.deepEqual([r.status, r.commit], ["aktuell", c6]);
   assert.equal(git(["remote", "get-url", "origin"], join(root, "repo")), moved);
 
   s.closeAllConnections();
@@ -259,6 +289,8 @@ test("page: a planer link asks for the login, then opens the planer with its #-p
     await page.click("#login button");
     await page.waitForSelector("#wowah-leiste");
     assert.equal(new URL(page.url()).hash, "#heal/spick");
+    assert.equal(new URL(page.url()).search, "", "?neu=… is gone again");
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("ah-planer-neu")), null, "the planer clears the guard");
     assert.match(await page.textContent("body"), /Paladin-Leistenplaner/);
     await page.click("#wowah-leiste a[href='/']");
     await page.waitForSelector("nav a[data-nav=planer]");
@@ -277,6 +309,20 @@ test("page: a planer link asks for the login, then opens the planer with its #-p
     await p2.waitForSelector("#wowah-leiste");
     assert.deepEqual(seen, [401, 200], "first without the cookie, then with it");
     assert.equal(new URL(p2.url()).hash, "#tank");
+    assert.equal(new URL(p2.url()).search, "");
+
+    // Schickt ein Browser das Cookie nie mit, lädt die Seite nicht endlos: einmal, dann ein Link auf dieselbe Stelle.
+    const p3 = await fresh.newPage();
+    const tries = [];
+    const loginPage = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+    await p3.route((url) => url.pathname.startsWith("/planer/"), async (route, req) => {
+      tries.push(req.url());
+      await route.fulfill({ status: 401, contentType: "text/html; charset=utf-8", body: loginPage });
+    });
+    await p3.goto(base + "/planer/Paladin/leistenplaner#heal");
+    await p3.waitForSelector("text=Der Planer lädt gerade nicht");
+    assert.equal(tries.length, 2, tries.join("\n"));
+    assert.match(await p3.getAttribute(".msg a", "href"), /^\/planer\/Paladin\/leistenplaner\?neu=\d+#heal$/);
     await fresh.close();
   } finally {
     await browser.close();

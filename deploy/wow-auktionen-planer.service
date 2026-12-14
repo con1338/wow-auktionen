@@ -9,20 +9,24 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-User=auktionen
-Group=auktionen
+# Eigener Benutzer, nicht „auktionen“: Der Build führt Code aus dem Planer-Repo aus. Als „planer“ kommt er weder an
+# die Secrets des Servers (/etc/wow-auktionen.env, die Umgebung seines Prozesses) noch an die Datenbank. Der Server
+# liest die gebauten Seiten über die Gruppe „planer“ (UMask 0027: Gruppe lesen, sonst niemand).
+User=planer
+Group=planer
+UMask=0027
 WorkingDirectory=/opt/wow-auktionen/app
 # Arbeitsordner mit Checkout, Versionen, Deploy-Key und known_hosts. Der Server zeigt <PLANER_ROOT>/aktuell.
-Environment=PLANER_ROOT=/var/lib/wow-auktionen/planer
+Environment=PLANER_ROOT=/var/lib/wow-planer
 # git und ssh schreiben nichts nach ~, HOME zeigt trotzdem auf einen beschreibbaren Ordner.
-Environment=HOME=/var/lib/wow-auktionen/planer
+Environment=HOME=/var/lib/wow-planer
 ExecStart=/usr/bin/node scripts/planer-update.mjs
 TimeoutStartSec=10min
 
-# Härtung wie beim Server; schreiben darf er nur in /var/lib/wow-auktionen.
+# Härtung wie beim Server; schreiben darf er nur in /var/lib/wow-planer.
 # Bei „status=226/NAMESPACE“ dieselben Zeilen abschalten wie beim Server (docs/eigener-server.md).
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/wow-auktionen
+ReadWritePaths=/var/lib/wow-planer
 PrivateTmp=yes
 ProtectHome=yes

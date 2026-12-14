@@ -25,7 +25,7 @@ Unter `/planer/` (Reiter *Planer*) zeigt dieselbe Seite den Leistenplaner aus de
 | `server/` | Der Server: `server.mjs` (node:http, liefert `public/` aus, `/api/*` an `src/worker.js`) und `d1.mjs` (die Datenbank-Schicht über `node:sqlite`). Keine Abhängigkeiten. |
 | `scripts/blizzard-namen.mjs` | Holt fehlende Gegenstandsnamen von Blizzards API (vom Abruf benutzt). |
 | `src/muster.js`, `scripts/muster-analyse.mjs`, `scripts/muster-claude.mjs` | Die Musterauswertung: Kandidaten und Backtest, der Lauf auf dem Server, der Aufruf an Claude mit Kostendeckel. |
-| `scripts/planer-update.mjs` | Holt den Leistenplaner mit einem Deploy-Key (nur lesen), prüft und baut ihn und schaltet `/planer/` auf die neue Version um. |
+| `scripts/planer-update.mjs` | Holt den Leistenplaner mit einem Deploy-Key (nur lesen), prüft und baut ihn als eigener Benutzer `planer` und schaltet `/planer/` auf die neue Version um. |
 | `deploy/` | systemd-Dienste für den Server, den stündlichen Abruf, die Musterauswertung (alle 2 Tage) und den Planer (alle 2 Minuten nachsehen). |
 | `docs/eigener-server.md` | Einrichten des Servers (LXC auf Proxmox, Cloudflare Tunnel), Updates, Fehler. |
 | `tests/` | `npm test`: App-Logik und Server (SQLite), Marktdaten, Uploader (mit PowerShell), Umrechnung der API-Daten, der Planer unter `/planer/` und sein Update, die Seite im Browser (Playwright, falls installiert). |

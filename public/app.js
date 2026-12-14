@@ -860,9 +860,17 @@ async function itemMuster(id, box) {
 // Wege
 // ---------------------------------------------------------------------------
 // Auf /planer/ kommt diese Seite nur, solange der Server keine Anmeldung sieht. Ist sie da (eben angemeldet, oder das
-// Cookie fehlte nur, weil der Link von einer anderen Seite kam), einmal neu laden: Dann liefert der Server den Planer.
-// Kommt danach wieder diese Seite, lädt sie innerhalb von 10 Sekunden nicht noch einmal, statt endlos zu laden.
+// Cookie fehlte nur, weil der Link von einer anderen Seite kam), einmal dieselbe Adresse mit ?neu=… aufrufen: Diese
+// Navigation geht von der eigenen Seite aus, der Browser schickt das Cookie (SameSite=Strict) also mit, und der Server
+// liefert den Planer. Der #-Teil bleibt; ?neu nimmt die Leiste des Planers wieder aus der Adresse (server/server.mjs).
+// Kommt trotzdem wieder diese Seite, ruft sie sich innerhalb von 10 Sekunden nicht noch einmal auf, statt endlos zu
+// laden, und bietet einen Link an. Jede Seite des Planers löscht diese Sperre wieder.
 const PLANER_NEU = "ah-planer-neu";
+function planerNeu() {
+  const u = new URL(location.href);
+  u.searchParams.set("neu", String(Date.now()));
+  return u.pathname + u.search + u.hash;
+}
 async function planerNachAnmeldung() {
   setNav("planer");
   document.title = "Planer · Auktionshaus";
@@ -870,11 +878,11 @@ async function planerNachAnmeldung() {
   let last = 0;
   try { last = Number(sessionStorage.getItem(PLANER_NEU)) || 0; } catch { /* kein Speicher */ }
   if (Date.now() - last < 10_000) {
-    message('Der Planer lädt gerade nicht. <a href="/planer/">Noch einmal versuchen</a>', true);
+    message(`Der Planer lädt gerade nicht. <a href="${esc(planerNeu())}">Noch einmal versuchen</a>`, true);
     return;
   }
   try { sessionStorage.setItem(PLANER_NEU, String(Date.now())); } catch { /* kein Speicher */ }
-  location.reload();
+  location.replace(planerNeu());
 }
 
 async function route() {
