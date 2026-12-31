@@ -455,7 +455,7 @@ async function musterListe(env, url) {
   const lauf = Number(url.searchParams.get("lauf") || 0);
   const item = Number(url.searchParams.get("item") || 0);
   const [laeufe, monat] = await db.batch([
-    db.prepare(`SELECT l.id, l.at, l.status, l.modell, l.kosten, (SELECT count(*) FROM muster m WHERE m.lauf = l.id) AS muster
+    db.prepare(`SELECT l.id, l.at, l.status, l.modell, l.kosten, (SELECT count(*) FROM muster m WHERE m.lauf = l.id AND m.art <> 'farm') AS muster
       FROM muster_laeufe l ORDER BY l.id DESC LIMIT 60`),
     db.prepare("SELECT coalesce(sum(kosten), 0) AS kosten FROM muster_laeufe WHERE at > ?1").bind(Math.floor(Date.now() / 1000) - 30 * 86400),
   ]);

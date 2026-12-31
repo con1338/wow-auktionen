@@ -2,6 +2,7 @@
 // beurteilt und ordnet sie, sortiert Rauschen aus und nennt das Risiko; die Antwort ist JSON nach SCHEMA (structured
 // outputs). Was zu tun ist (Preise, Häuser, Uhrzeiten), schreibt nicht Claude, sondern die Seite aus den gerechneten
 // Zahlen: Das ist immer gleich aufgebaut, kann nicht danebenliegen und spart Ausgabe. Benutzt von scripts/muster-analyse.mjs.
+// Denselben Aufruf mit einem anderen Auftrag (aufgabe) nimmt der Teil Farmen, siehe scripts/farm-claude.mjs.
 //
 // Kosten: hart begrenzt, bevor etwas abgeschickt wird. Die Eingabe wird gezählt (count_tokens), die Ausgabe ist durch
 // max_tokens begrenzt (Denken zählt mit), und weil eine abgelehnte Anfrage serverseitig noch einmal auf einem
@@ -123,17 +124,21 @@ export function nachricht(kontext, kandidaten, namen) {
   return [{ role: "user", content: `Hier sind die Daten als JSON. Beurteile die Kandidaten.\n\n${JSON.stringify(daten)}` }];
 }
 
+// Ein Auftrag: was Claude tun soll (system), die Form der Antwort (schema), die Daten (nachricht) und, wenn die Antwort
+// mehr hat als die gemeinsamen Felder, wie die geprüft werden (felder).
+export const MUSTER_AUFGABE = { name: "Muster", system: SYSTEM, schema: SCHEMA, nachricht };
+
 // Prüft Claudes Antwort gegen die Kandidaten: nur bekannte ids, jede einmal, Texte gekürzt. Gibt { ... } oder wirft.
-export function pruefeAntwort(json, kandidaten) {
+export function pruefeAntwort(json, kandidaten, felder = null) {
   if (!json || typeof json !== "object" || !Array.isArray(json.bewertungen)) throw new Error("Antwort ohne bewertungen");
-  const ids = new Set(kandidaten.map((k) => k.id));
+  const ids = new Map(kandidaten.map((k) => [k.id, k]));
   const text = (s, n) => (typeof s === "string" ? s.trim().slice(0, n) : "");
   const gesehen = new Set(), bewertungen = [];
   for (const b of json.bewertungen) {
     if (!b || !ids.has(b.id) || gesehen.has(b.id) || !URTEILE.includes(b.urteil)) continue;
     gesehen.add(b.id);
     bewertungen.push({ id: b.id, urteil: b.urteil, rang: Number.isSafeInteger(b.rang) ? b.rang : 999,
-      einschaetzung: text(b.einschaetzung, 500), risiko: text(b.risiko, 300) });
+      einschaetzung: text(b.einschaetzung, 500), risiko: text(b.risiko, 300), ...(felder ? felder(b, ids.get(b.id), text) : {}) });
   }
   if (!bewertungen.length && ids.size) throw new Error("Antwort ohne ein einziges Urteil");
   return { zusammenfassung: text(json.zusammenfassung, 1200), bewertungen };
@@ -188,22 +193,22 @@ function antwortJson(content = []) {
   return undefined;
 }
 
-async function einAufruf({ client, kandidaten, kontext, namen, modell = MODELL, maxKosten, monatMax, bisher, effort = null, nurZaehlen = false, log }) {
+async function einAufruf({ client, aufgabe = MUSTER_AUFGABE, kandidaten, kontext, namen, modell = MODELL, maxKosten, monatMax, bisher, effort = null, nurZaehlen = false, log }) {
   if (!PREISE[modell]) return { status: "fehler", modell, kosten: 0, gesendet: 0, grund: `kein Preis für ${modell} hinterlegt (PREISE in scripts/muster-claude.mjs)` };
   const budget = Math.min(maxKosten, monatMax - bisher);
   if (!(budget > 0)) return { status: "budget", modell, kosten: 0, gesendet: 0, grund: `Monatsbudget erreicht (${bisher.toFixed(2)} von ${monatMax} $ in 30 Tagen)` };
-  const output_config = { format: { type: "json_schema", schema: SCHEMA }, ...(effort ? { effort } : {}) };
+  const output_config = { format: { type: "json_schema", schema: aufgabe.schema }, ...(effort ? { effort } : {}) };
   let liste = kandidaten.slice(), messages, eingabe = 0, maxTokens = 0;
   for (;;) {
     if (!liste.length) return { status: "budget", modell, kosten: 0, gesendet: 0, grund: `auch ein Kandidat passt nicht unter ${budget.toFixed(2)} $` };
-    messages = nachricht(kontext, liste, namen);
-    eingabe = (await client.messages.countTokens({ model: modell, system: SYSTEM, messages, output_config })).input_tokens;
+    messages = aufgabe.nachricht(kontext, liste, namen);
+    eingabe = (await client.messages.countTokens({ model: modell, system: aufgabe.system, messages, output_config })).input_tokens;
     maxTokens = passendeTokens(eingabe, budget, modell);
     if (maxTokens >= Math.min(MAX_TOKENS, Math.max(MIN_TOKENS, 600 * liste.length))) break;
     liste = liste.slice(0, Math.floor(liste.length * 0.7));
   }
   const grenze = schlimmsterFall(eingabe, maxTokens, modell);
-  log(`Claude: ${liste.length} Kandidaten, ${eingabe} Token Eingabe, max_tokens ${maxTokens}, schlimmstenfalls ${grenze.toFixed(3)} $ (Grenze ${budget.toFixed(2)} $)`);
+  log(`Claude (${aufgabe.name}): ${liste.length} Kandidaten, ${eingabe} Token Eingabe, max_tokens ${maxTokens}, schlimmstenfalls ${grenze.toFixed(3)} $ (Grenze ${budget.toFixed(2)} $)`);
   if (nurZaehlen) return { status: "trocken", modell, kosten: 0, schlimmsterFall: grenze, eingabe, maxTokens, gesendet: liste.length };
   let antwort;
   try {
@@ -211,7 +216,7 @@ async function einAufruf({ client, kandidaten, kontext, namen, modell = MODELL, 
     antwort = await client.beta.messages.stream({
       model: modell,
       max_tokens: maxTokens,
-      system: SYSTEM,
+      system: aufgabe.system,
       messages,
       output_config,
       betas: [FALLBACK_BETA],
@@ -237,7 +242,7 @@ async function einAufruf({ client, kandidaten, kontext, namen, modell = MODELL, 
   const json = antwortJson(antwort.content);
   if (json === undefined) return { status: "fehler", ...basis, grund: "Antwort ist kein JSON" };
   try {
-    return { status: "ok", ...basis, ergebnis: pruefeAntwort(json, liste) };
+    return { status: "ok", ...basis, ergebnis: pruefeAntwort(json, liste, aufgabe.felder) };
   } catch (err) {
     return { status: "fehler", ...basis, grund: err.message };
   }

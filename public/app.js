@@ -736,8 +736,9 @@ async function pageChanges() {
 // Aufbau der Seite: oben, was mit den Preisen von jetzt geht; darunter der Rest, geordnet danach, wie sehr ein Muster an
 // Zeiten bindet. Jedes Muster steht genau einmal da, als Zeile mit Kaufpreis, Verkaufspreis und Gewinn; aufgeklappt
 // kommen der Ablauf, Claudes Einschätzung und die Zahlen dahinter. Läufe bis 12/2026 (ohne preise) zeigt altKarte.
+// Die zweite Ansicht, #/muster/farmen, zeigt aus demselben Lauf, was sich in der offenen Welt zu farmen lohnt (art farm).
 const URTEIL = { stark: "stark", mittel: "mittel", schwach: "schwach", rauschen: "Rauschen" };
-const ART = { wochentag: "Wochentag", uhrzeit: "Uhrzeit", haeuser: "Zwischen Häusern", grenze: "Preisgrenze", einbruch: "Einbruch", nachfrage: "Nachfrage" };
+const ART = { wochentag: "Wochentag", uhrzeit: "Uhrzeit", haeuser: "Zwischen Häusern", grenze: "Preisgrenze", einbruch: "Einbruch", nachfrage: "Nachfrage", farm: "Farmen" };
 const GRUPPEN = [
   ["haeuser", "Zwischen den Häusern", "Geht zu jeder Zeit: in einem Haus kaufen, im anderen verkaufen."],
   ["grenze", "Preisgrenzen", "Beim Reinschauen: kaufen, wenn der Preis unter der Grenze liegt, und ein paar Tage später verkaufen, sobald er wieder gestiegen ist."],
@@ -935,6 +936,87 @@ function jetztFrisch(jetzt, laufAt) {
   return { von, grund, jetzt: grund || !isFinite(von) ? null : jetzt };
 }
 
+// ---- Farmen ----
+const imTeil = (lage) => (lage === "Mitte" ? "in der Mitte" : `im ${lage}`);
+const stufen = (k) => (k.min === k.max ? `Stufe ${k.min}` : `Stufe ${k.min}–${k.max}`);
+const farmZone = (p) => esc(p.zone) + (p.grenzt ? ` (an der Grenze zu: ${esc(p.grenzt)})` : "");
+const jeStd = (n) => NUM.format(n >= 10 ? Math.round(n) : n);
+// Geschätztes Gold ohne Kupfer: ab 10 Gold auf ganze Gold, ab 1 Gold auf 10 Silber.
+const grob = (c) => money(c >= 100000 ? Math.round(c / 10000) * 10000 : c >= 10000 ? Math.round(c / 1000) * 1000 : c);
+
+const karte = (x, y) => `${NUM.format(x)},\u00a0${NUM.format(y)}`; // bricht am Zeilenende nicht um
+// Eine Dauer in Worten: unter einer Stunde in Minuten.
+const dauer = (h) => (h < 0.95 ? `${Math.max(5, Math.round(h * 12) * 5)} Minuten` : Math.round(h * 10) === 10 ? "einer Stunde" : `${NUM.format(Math.round(h * 10) / 10)} Stunden`);
+// Wie oft ein seltener Fund kommt, und ob ihn jemand kauft.
+const selten = (x) => {
+  const stunden = Math.round(1 / x.jeStunde);
+  return `(${stunden > 1 ? `etwa einmal in ${NUM.format(stunden)} Stunden` : "etwa jede Stunde einer"}${x.wegProTag != null && x.wegProTag < 10 ? ", wird selten gekauft" : ""})`;
+};
+// Ein Platz: wer oder was dort steht, was in der Stunde zusammenkommt und was nebenbei abfällt.
+function farmPlatz(p, name) {
+  const was = p.art === "bergbau"
+    ? `Bergbau, eine Runde dauert etwa ${NUM.format(p.minuten)} Minuten. In der Stunde etwa ${p.vorkommen.map((v) => `${NUM.format(v.jeStunde)} × ${esc(v.name)}`).join(", ")}. Stationen auf der Karte: ${p.punkte.map(([x, y]) => karte(x, y)).join(" → ")}.`
+    : `${p.kreaturen.map((k) => `<a href="https://www.wowhead.com/classic/de/npc=${Number(k.npc)}" target="_blank" rel="noopener">${esc(k.name)}</a> (${stufen(k)}${k.neutral ? ", neutral" : ""})`).join(", ")}.
+      Dort stehen etwa ${NUM.format(p.anzahl)}, gerechnet ist mit ${NUM.format(p.kills)} in der Stunde${p.knapp ? " (mehr kommen nicht nach)" : ""}.`;
+  return `<b>${farmZone(p)}, ${p.art === "bergbau" ? "vor allem " : ""}${imTeil(p.lage)}${p.x != null ? ` (Karte ${karte(p.x, p.y)})` : ""}:</b> ${was}
+    <div class="small dim">${jeStd(p.jeStunde)} ${esc(name)} je Stunde bringen etwa ${grob(p.gold)}${p.dazu.length ? ` und dazu ${p.dazu.map((x) => `${jeStd(x.jeStunde)} ${itemLink(x.item, x.name)}`).join(", ")}` : ""}. Mit Münzen und Händlerware zusammen etwa ${grob(p.gesamt)} je Stunde.${p.stunden < 8 ? ` Nach etwa ${dauer(p.stunden)} ist beisammen, was davon am Tag wohl Käufer findet.` : ""}</div>
+    ${p.bedingt?.length ? `<div class="small dim">Nicht mitgerechnet: ${p.bedingt.map((x) => `${jeStd(x.jeStunde)} ${itemLink(x.item, x.name)} je Stunde für etwa ${grob(x.gold)}`).join(", ")}. ${[...new Set(p.bedingt.map((x) => esc(x.hinweis)))].join(" ")}</div>` : ""}
+    ${p.glueck?.length ? `<div class="small dim">Mit Glück, nicht mitgerechnet: ${p.glueck.map((x) => `${itemLink(x.item, x.name)} ${selten(x)} für ${money(x.preis)}`).join(" · ")}</div>` : ""}`;
+}
+
+// Eine Zeile wie bei den Mustern: Gegenstand, Ort, Verkauf, Gold je Stunde. titel: wie bei musterZeile.
+function farmZeile(m, jetzt, titel = null) {
+  const d = m.daten, l = d.liquiditaet || {}, haus = jetzt?.[d.haus], heute = haus?.preise?.[m.item]?.[0] ?? null;
+  const name = m.name || d.name || `Gegenstand ${m.item}`, best = d.plaetze[d.ort] || d.plaetze[0], andere = d.plaetze.filter((p) => p !== best);
+  const badge = m.urteil ? `<span class="badge u-${esc(m.urteil)}">${m.urteil === "rauschen" ? "lohnt nicht" : esc(URTEIL[m.urteil] || m.urteil)}</span>` : '<span class="badge u-schwach">nicht beurteilt</span>';
+  const wer = best.art === "bergbau" ? "Bergbau" : best.kreaturen.slice(0, 2).map((k) => esc(k.name)).join(", ") + (best.kreaturen.length > 2 ? " …" : "");
+  return `<details class="m-zeile${m.urteil === "schwach" ? " schwach" : ""}">
+    <summary>
+      <span class="m-name"><b class="q${m.quality ?? 1}">${esc(titel ?? name)}</b> ${badge}</span>
+      <span class="m-kauf"><small>Farmen</small>${esc(best.zone)}<small>${wer}</small></span>
+      <span class="m-verkauf"><small>Verkaufen <span class="ort ${esc(d.haus)}">${esc(HOUSE_NAME[d.haus] || d.haus)}</span></small>um ${money(d.preis)}${!haus ? "" : `<small>${heute == null ? "gerade keins da" : `jetzt ${money(heute)}`}</small>`}</span>
+      <span class="m-gewinn"><small>Je Stunde, alles zusammen</small><b>etwa ${grob(best.gesamt)}</b><small>davon ${jeStd(best.jeStunde)} Stück für ${grob(best.gold)}</small>${l.wegProTag != null ? `<small>${NUM.format(l.wegProTag)} gehen am Tag weg</small>` : ""}</span>
+    </summary>
+    <div class="m-mehr">
+      <div class="m-platz">${farmPlatz(best, name)}</div>
+      ${d.hinweis ? `<p><b>Hinweis:</b> ${esc(d.hinweis)}</p>` : ""}
+      ${m.erklaerung ? `<p><b>Claude meint:</b> ${esc(m.erklaerung)}</p>` : ""}
+      ${m.handlung ? `<p><b>Tipp:</b> ${esc(m.handlung)}</p>` : ""}
+      ${m.risiko ? `<p><b>Risiko:</b> ${esc(m.risiko)}</p>` : ""}
+      ${andere.length ? `<p class="m-wann"><b>Geht auch hier:</b></p><ul>${andere.map((p) => `<li>${farmPlatz(p, name)}</li>`).join("")}</ul>` : ""}
+      <dl class="kv small">
+        <dt>Wird es gekauft?</dt><dd>${NUM.format(l.angebote ?? 0)} Angebote${l.wegProTag != null ? `, etwa ${NUM.format(l.wegProTag)} Stück am Tag verkauft oder zurückgezogen` : ", Verkäufe noch unbekannt"}</dd>
+        <dt>Davon rechnet die Seite dir zu</dt><dd>bis ${NUM.format(d.absatz)} Stück am Tag${d.haendler ? `, den Rest zum Händlerpreis von ${money(d.haendler)}` : "; ein Händler nimmt es nicht"}</dd>
+        <dt>Üblicher Preis in 7 Tagen</dt><dd>${money(d.woche)}</dd>
+        ${d.frueher?.length ? `<dt>Frühere Urteile</dt><dd>${esc(d.frueher.join(", "))}</dd>` : ""}
+      </dl>
+      ${titel === null ? `<p class="small"><a href="#/item/${m.item}">Preisverlauf ansehen</a></p>` : ""}
+    </div>
+  </details>`;
+}
+
+// Die Ansicht „Farmen“ eines Laufs.
+function farmAnsicht(info, farmen, jetzt) {
+  const f = info.farm;
+  if (!f) return '<p class="section">Dieser Lauf hat noch nichts zum Farmen gerechnet. Das kommt mit der nächsten Auswertung.</p>';
+  const offen = farmen.filter((m) => !m.urteil).length;
+  const gut = farmen.filter((m) => m.urteil !== "rauschen"), rauschen = farmen.filter((m) => m.urteil === "rauschen");
+  const zeilen = (liste) => `<div class="m-liste">${liste.map((m) => farmZeile(m, jetzt)).join("")}</div>`;
+  return `${f.zusammenfassung ? `<div class="card">${esc(f.zusammenfassung)}</div>` : ""}
+    ${offen ? `<div class="msg err section"><b>${offen < farmen.length ? `Claude hat ${farmen.length - offen} von ${farmen.length} Vorschlägen beurteilt.` : "Diese Vorschläge hat Claude nicht beurteilt."}</b>
+      ${f.grund ? `(${esc(f.grund)}) ` : ""}Ob ein Ort bequem ist, sagt die Rechnung allein nicht.</div>` : ""}
+    <div class="section"><h2>Farmen in der offenen Welt</h2>
+      <p class="dim small m-text">Was sich leicht sammeln lässt und auch gekauft wird, gerechnet für: ${esc(f.charakter)}, ${f.bergbau ? `Bergbau ${NUM.format(f.bergbau)}` : "ohne Bergbau"}. Zeile antippen für Ort, Gegner und Beute.</p>
+      ${gut.length ? zeilen(gut) : f.status === "fehler" ? `<p>Die Rechnung ist diesmal gescheitert (${esc(f.grund)}). Der nächste Lauf versucht es neu.</p>` : "<p>Gerade lohnt sich nichts, das sich auch gut verkauft.</p>"}</div>
+    ${rauschen.length ? `<details class="section"><summary class="dim">${rauschen.length} ${rauschen.length === 1 ? "lohnt" : "lohnen"} sich nicht</summary>${zeilen(rauschen)}</details>` : ""}
+    <details class="section card"><summary>Wie das gerechnet ist</summary>
+      <p class="small"><b>Orte und Beute</b> sind Werte aus WoW Classic. WoW: Forever kann davon abweichen, und die neuen Gebiete fehlen. Geprüft sind nur Orte außerhalb von Instanzen, ohne Elitegegner und mit mindestens vier Gegnern; Kräuter und Leder sind nicht dabei.</p>
+      <p class="small"><b>Bergbau</b> ${f.bergbau ? `ist mit Fertigkeit ${NUM.format(f.bergbau)} gerechnet und damit, dass die Vorkommen nach fünf Minuten wieder da sind. Das ist unsicher und eher zu günstig: Andere bauen mit ab.` : "ist ausgeschaltet."} In den Daten fehlen Vorkommen: ganz im Ödland, in den Östlichen Pestländern und in Silithus, fast ganz in Un'Goro, der Brennenden Steppe, den Westlichen Pestländern, den Verwüsteten Landen und den Sümpfen des Elends. Fertigkeit, Stufe und Beschreibung lassen sich auf dem Server ändern (<code>MUSTER_FARM_BERGBAU</code>, 0 = kein Bergbau).</p>
+      <p class="small"><b>Gold je Stunde</b> ist eine Schätzung für jemanden, der einen Gegner nach dem anderen besiegt. Mit Flächenschaden geht es schneller, solange genug nachkommen; mit anderen Spielern am selben Ort langsamer. Zum Auktionspreis zählt nur, was im Schnitt auch gekauft wird, alles andere zum Händlerpreis. Die Gebühr ist abgezogen.</p>
+      <p class="small dim">${NUM.format(f.gegenstaende ?? 0)} verkäufliche Gegenstände an ${NUM.format(f.plaetze ?? 0)} Orten verglichen. Fundorte: CMaNGOS classic-db (GPL-3.0) über conUI${f.stand?.conui ? `, Stand ${esc(f.stand.conui)}` : ""}.</p>
+    </details>`;
+}
+
 async function pageMuster() {
   setNav("muster");
   const data = await api(`/api/muster${musterState.lauf ? `?lauf=${musterState.lauf}` : ""}`);
@@ -943,13 +1025,15 @@ async function pageMuster() {
       siehe docs/eigener-server.md) und braucht dafür ein paar Tage stündliche Scans.</p>`);
     return;
   }
-  const lauf = data.lauf, i = lauf.info || {}, alt = data.muster.some((m) => !m.daten.preise);
+  const lauf = data.lauf, i = lauf.info || {}, farmen = data.muster.filter((m) => m.art === "farm"), farmSicht = /^#\/muster\/farmen/.test(location.hash);
+  data.muster = data.muster.filter((m) => m.art !== "farm");
+  const alt = data.muster.some((m) => !m.daten.preise);
   const beurteilt = data.laeufe.find((l) => l.status === "ok" && l.id < lauf.id);
   const zumLauf = (l, text) => `<button type="button" class="link" data-lauf="${l.id}">${text}</button>`;
   // Ohne Urteil: sagen, was das heißt, statt nur einen Fehler zu nennen. Auch wenn nur ein Teil fehlt (ein zweiter Versuch
   // schickt die bessere Hälfte).
   const offen = data.muster.filter((m) => !m.urteil).length, warnung = "Bei Mustern ohne Urteil können Zufallstreffer dabei sein.";
-  const hinweis = !offen ? "" : offen < data.muster.length
+  const hinweis = !offen || farmSicht ? "" : offen < data.muster.length
     ? `<div class="msg err section"><b>Claude hat ${data.muster.length - offen} von ${data.muster.length} Mustern beurteilt.</b> Die übrigen stehen mit „nicht beurteilt“ da. ${warnung}</div>`
     : `<div class="msg err section"><b>Diesen Lauf hat Claude nicht beurteilt</b>${i.grund ? ` (${esc(i.grund)})` : lauf.status === "ohne-claude" ? " (ohne Claude gestartet)" : ""}. ${warnung}
         ${beurteilt ? zumLauf(beurteilt, `Letzter beurteilter Lauf: ${stamp(beurteilt.at)}`) : ""}</div>`;
@@ -958,7 +1042,9 @@ async function pageMuster() {
   const f = jetztFrisch(data.jetzt, lauf.at), scanStunden = Math.round((Date.now() / 1000 - f.von) / 3600);
 
   let liste;
-  if (!data.muster.length) {
+  if (farmSicht) {
+    liste = farmAnsicht(i, farmen, f.jetzt);
+  } else if (!data.muster.length) {
     liste = '<p class="section">In diesem Lauf fand sich kein Muster, das sich lohnt.</p>';
   } else if (alt) {
     const zufall = data.muster.filter((m) => m.urteil === "rauschen").length;
@@ -990,15 +1076,16 @@ async function pageMuster() {
     ? `${esc(lauf.modell)}: ${i.kostenGeschaetzt ? "höchstens " : ""}${lauf.kosten.toFixed(3).replace(".", ",")} $ für diesen Lauf, ${data.monat.toFixed(2).replace(".", ",")} $ in 30 Tagen${i.monatMax ? ` (Grenze ${i.monatMax} $)` : ""}`
     : "ohne Claude";
   view.innerHTML = `<div class="row"><h1>Muster</h1><span class="spacer"></span><span class="dim small">Auswertung vom ${stamp(lauf.at)}</span></div>
-    ${lauf.zusammenfassung ? `<div class="card">${esc(lauf.zusammenfassung)}${trend ? `<div class="small dim" style="margin-top:.5rem">Markt in einer Woche: ${trend}</div>` : ""}</div>`
+    <nav class="seg m-sicht" aria-label="Ansicht"><a href="#/muster"${farmSicht ? "" : ' class="on" aria-current="page"'}>Handeln</a><a href="#/muster/farmen"${farmSicht ? ' class="on" aria-current="page"' : ""}>Farmen</a></nav>
+    ${farmSicht ? "" : lauf.zusammenfassung ? `<div class="card">${esc(lauf.zusammenfassung)}${trend ? `<div class="small dim" style="margin-top:.5rem">Markt in einer Woche: ${trend}</div>` : ""}</div>`
       : trend ? `<p class="small dim">Markt in einer Woche: ${trend}</p>` : ""}
     ${neuester}
     ${hinweis}
     ${liste}
     <details class="section card"><summary>Über diese Auswertung</summary>
-      <p class="small">Alle Angaben sind Hinweise aus der Vergangenheit, gekauft wird nichts. Getestet wird jede Regel nur mit Daten, die am jeweiligen Tag schon bekannt waren,
+      ${farmSicht ? "" : `<p class="small">Alle Angaben sind Hinweise aus der Vergangenheit, gekauft wird nichts. Getestet wird jede Regel nur mit Daten, die am jeweiligen Tag schon bekannt waren,
         und nach Abzug der Gebühr (5 % im Fraktionshaus, 15 % im neutralen). Nicht enthalten sind die Einstellgebühr und die Frage, ob sich das Stück zum genannten Preis wirklich verkauft.
-        Wie viele Stück es zum gezeigten Preis gibt, wissen die Scans nicht: Sieh vor dem Kauf nach, wie viele unter der Kaufgrenze liegen.</p>
+        Wie viele Stück es zum gezeigten Preis gibt, wissen die Scans nicht: Sieh vor dem Kauf nach, wie viele unter der Kaufgrenze liegen.</p>`}
       <p class="small dim">Scans ${stamp(lauf.von)} bis ${stamp(lauf.bis)} (${NUM.format(i.tage ?? 0)} Tage, ${NUM.format(lauf.scans)} Scans, ${NUM.format(i.gegenstaende ?? 0)} Gegenstände) ·
         ${NUM.format(i.gefunden ?? 0)} Kandidaten, ${NUM.format(i.nachFilter ?? 0)} nach Filtern · ${kosten}</p>
       ${i.marktTage?.length ? `<p class="small dim">Tage, an denen fast alles anders kostete: ${i.marktTage.map((t) => `${esc(t.datum)} ${esc(HOUSE_NAME[t.haus] || t.haus)} ${change(1 + t.abweichung, 1)}`).join(", ")}</p>` : ""}
@@ -1012,10 +1099,12 @@ async function pageMuster() {
 // Auf der Seite eines Gegenstands: seine Muster aus dem neuesten Lauf (still, wenn es keine gibt).
 async function itemMuster(id, box) {
   try {
-    const { muster, jetzt } = await api(`/api/muster?item=${id}`);
-    if (!muster.length) return;
+    const { muster: alle, jetzt } = await api(`/api/muster?item=${id}`);
+    if (!alle.length) return;
+    const farmen = alle.filter((m) => m.art === "farm"), muster = alle.filter((m) => m.art !== "farm");
     const neu = muster.filter((m) => m.daten.preise), alt = muster.filter((m) => !m.daten.preise);
-    box.innerHTML = `<h2>Muster <span class="dim small">(${stamp(muster[0].at)}, <a href="#/muster">alle</a>)</span></h2>
+    box.innerHTML = `<h2>Muster <span class="dim small">(${stamp(alle[0].at)}, <a href="#/muster${muster.length ? "" : "/farmen"}">alle</a>)</span></h2>
+      ${farmen.length ? `<div class="m-liste">${farmen.map((m) => farmZeile(m, jetztFrisch(jetzt, m.at).jetzt, ART.farm)).join("")}</div>` : ""}
       ${neu.length ? `<div class="m-liste">${neu.map((m) => musterZeile(mitPreisen(m, jetztFrisch(jetzt, m.at).jetzt), ART[m.art] || m.art)).join("")}</div>` : ""}
       ${alt.length ? `<ul>${alt.map((m) => `<li>${esc(regelText(m))}${m.urteil ? ` · <span class="badge u-${esc(m.urteil)}">${esc(URTEIL[m.urteil] || m.urteil)}</span>` : ""}
         ${m.handlung ? `<div class="small dim">${esc(m.handlung)}</div>` : ""}</li>`).join("")}</ul>` : ""}`;

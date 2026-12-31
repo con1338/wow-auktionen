@@ -73,7 +73,11 @@ main { max-width: 1200px; margin: 0 auto; padding: 1rem; }
 .controls label.check { flex-direction: row; align-items: center; gap: .4rem; color: var(--text); }
 .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
 .seg button { border: 0; border-radius: 0; background: var(--panel); }
-.seg button.on { background: var(--panel-2); color: var(--accent); }
+.seg button.on, .seg a.on { background: var(--panel-2); color: var(--accent); }
+.seg a { padding: .35rem .9rem; background: var(--panel); color: var(--text); text-decoration: none; }
+.seg a + a { border-left: 1px solid var(--line); }
+.seg a:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.m-sicht { margin-bottom: 1rem; }
 
 .tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; }
 table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
@@ -155,7 +159,7 @@ td.a, th.a { color: var(--alliance); }
 .m-mehr > * { max-width: 44rem; }
 .m-mehr ol { margin: .6rem 0; padding-left: 1.3rem; }
 .m-mehr li { margin: .25rem 0; }
-.m-mehr p { margin: .6rem 0; }
+.m-mehr p, .m-platz { margin: .6rem 0; }
 .m-mehr p.m-wann { margin-bottom: 0; }
 .m-mehr ul.m-wann { margin: .1rem 0 .6rem; padding-left: 1.3rem; }
 .m-mehr .kv { margin-top: .8rem; }

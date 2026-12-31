@@ -14,6 +14,7 @@ import { DatabaseSync } from "node:sqlite";
 import { D1 } from "../server/d1.mjs";
 import worker, { SCHEMA, berlinDay } from "../src/worker.js";
 import { analyse, waehleGegenstaende, waehleSpannen, fruehereUrteile, speichern, kostenBisher, bericht, geld, regelText, parseArgs, BEHALTEN_LAEUFE } from "../scripts/muster-analyse.mjs";
+import { ladeDaten } from "../src/farm.js";
 import { beispielScans, START } from "./fixtures/make-muster.mjs";
 
 const DIR = mkdtempSync(join(tmpdir(), "muster-"));
@@ -165,6 +166,77 @@ test("analyse: ohne Claude, mit nachgebautem Client, trocken und mit erschöpfte
   assert.equal(fehler.lauf.status, "fehler");
   assert.match(fehler.lauf.info.grund, /HTTP 401/);
   assert.ok(fehler.muster.length > 0 && fehler.muster.every((m) => m.urteil === null));
+});
+
+// Fundorte für die Beispieldaten: Rauschstaub (1005) und Grenzstoff (1004) fallen von zwei Lagern in zwei Zonen.
+const FUNDORTE = ladeDaten({ stand: { conui: "test" }, zonen: { 1: "Winterquell", 2: "Azshara" }, items: { 1004: ["Stoff", 100, 1], 1005: ["Staub", 100, 1] }, erzarten: [], erze: {}, adern: [],
+  kreaturen: [[10, "Sturm", 50, 51, 1, null, "Norden", 50, 10, 1, 0, 0, 40, 300, 20, 0, 100, [1005, 0.2]], [20, "Bö", 50, 50, 2, null, "Süden", 40, 90, 1, 5000, 0, 40, 300, 20, 0, 100, [1004, 0.1, 1005, 0.05]]] });
+// Beantwortet beide Aufträge; farm: was beim Farmen passiert.
+function beideClient(farm) {
+  const calls = [];
+  const muster = fakeClient();
+  return { calls, messages: muster.messages, beta: { messages: { stream: (p, o) => {
+    const daten = JSON.parse(p.messages[0].content.replace(/^[^{]*/, "")), istFarm = daten.kandidaten.some((k) => k.plaetze);
+    calls.push({ istFarm, daten, max: p.max_tokens });
+    return istFarm ? { finalMessage: async () => farm(daten) } : muster.beta.messages.stream(p, o);
+  } } } };
+}
+const farmUrteil = (daten) => ({ model: "claude-sonnet-5-5", stop_reason: "end_turn", usage: { input_tokens: 5000, output_tokens: 1000 }, content: [{ type: "text", text: JSON.stringify({
+  zusammenfassung: "Erst der Staub.", bewertungen: daten.kandidaten.map((k, i) => ({ id: k.id, urteil: i ? "schwach" : "stark", rang: i + 1, ort: k.plaetze.length, einschaetzung: "Geht gut weg.", tipp: "Mehrere holen.", risiko: "Voll." })) }) }] });
+
+test("Farmen: eigener Aufruf im selben Lauf, Muster bleiben gleich, auch wenn er scheitert", async () => {
+  const d = kopie(), ohne = await analyse({ db: d, jetzt: JETZT, client: fakeClient(), trocken: true, farm: false });
+  assert.equal(ohne.lauf.info.farm, undefined);
+  const client = beideClient(farmUrteil), log = [];
+  const mit = await analyse({ db: d, jetzt: JETZT, client, farmDaten: () => FUNDORTE, farm: { charakter: "Testpaladin" }, log: (t) => log.push(t) });
+  assert.deepEqual(client.calls.map((c) => c.istFarm), [false, true]);
+  const muster = mit.muster.filter((m) => m.art !== "farm"), farmen = mit.muster.filter((m) => m.art === "farm");
+  assert.deepEqual(muster.map((m) => m.id).sort(), ohne.muster.map((m) => m.id).sort());
+  assert.deepEqual([client.calls[1].daten.kontext.charakter, client.calls[1].daten.kontext.bergbau, mit.lauf.info.farm.bergbau], ["Testpaladin", 300, 300]);
+  // Kosten und Tokens beider Aufrufe stehen im Lauf: 0,05 $ für die Muster, 0,02 $ fürs Farmen.
+  assert.ok(Math.abs(mit.lauf.kosten - 0.07) < 1e-9, String(mit.lauf.kosten));
+  assert.deepEqual([mit.lauf.tokens_ein, mit.lauf.tokens_aus], [15000, 4000]);
+  assert.deepEqual([mit.lauf.info.farm.status, mit.lauf.info.farm.zusammenfassung, mit.lauf.zusammenfassung], ["ok", "Erst der Staub.", "Vier Muster."]);
+  const staub = farmen.find((m) => m.item === 1005);
+  assert.equal(staub.name, "Rauschstaub", "der Name aus der Datenbank geht vor");
+  assert.deepEqual([staub.handlung, staub.daten.ort, staub.daten.plaetze.length], ["Mehrere holen.", 1, 2]);
+  const text = bericht(mit);
+  assert.match(text, /## Farmen\n\nFür: Testpaladin, Bergbau 300\./);
+  assert.match(text, /\*\*Platz:\*\* Azshara, Süden \(40, 90\): Bö \(Stufe 50\), etwa 40 dort/);
+  assert.match(text, new RegExp(`, ${muster.length} ausgewählt`), "der Bericht zählt die Muster ohne das Farmen");
+
+  // Der nächste Lauf kennt das frühere Urteil. Scheitert der Farm-Aufruf, bleiben die Muster beurteilt.
+  const kaputt = beideClient(() => { throw Object.assign(new Error("kaputt"), { status: 400 }); });
+  const halb = await analyse({ db: d, jetzt: JETZT, client: kaputt, farmDaten: () => FUNDORTE });
+  assert.match(kaputt.calls[1].daten.kandidaten[0].frueher.join(), /stark|schwach/);
+  assert.deepEqual([halb.lauf.status, halb.lauf.info.farm.status], ["ok", "fehler"]);
+  assert.ok(halb.muster.filter((m) => m.art !== "farm").every((m) => m.urteil));
+  assert.ok(halb.muster.filter((m) => m.art === "farm").every((m) => m.urteil === null));
+  // Der zweite Aufruf bekommt nur, was der erste vom Budget übrig ließ.
+  const knapp = beideClient(farmUrteil);
+  const eng = await analyse({ db: d, jetzt: JETZT, client: knapp, farmDaten: () => FUNDORTE, maxKosten: 0.3 });
+  assert.ok(eng.lauf.kosten <= 0.3);
+  assert.ok(!knapp.calls[1] || knapp.calls[1].max < knapp.calls[0].max);
+  // Ohne lesbare Fundorte läuft der Rest, und das Protokoll sagt es.
+  const leer = await analyse({ db: d, jetzt: JETZT, ohneClaude: true, trocken: true, farmDaten: () => { throw Object.assign(new Error("weg"), { code: "ENOENT" }); }, log: (x) => log.push(x) });
+  assert.equal(leer.muster.length, muster.length);
+  assert.deepEqual([leer.lauf.info.farm.status, leer.lauf.info.farm.grund], ["fehler", "Fundorte nicht lesbar, ENOENT"], "die Seite sagt es auch");
+  assert.match(log.join("\n"), /Farmen fällt aus: Fundorte nicht lesbar, ENOENT/);
+  const falsch = await analyse({ db: d, jetzt: JETZT, ohneClaude: true, trocken: true, farmDaten: () => ({}) });
+  assert.deepEqual([falsch.muster.length, falsch.lauf.info.farm.status], [muster.length, "fehler"], "auch eine Datei in falscher Form");
+
+  // Stürzt die Rechnung selbst ab, ist der bezahlte Musterlauf trotzdem gespeichert.
+  const absturz = await analyse({ db: kopie(), jetzt: JETZT, client: fakeClient(), farmDaten: () => ({ items: FUNDORTE.items }) });
+  assert.deepEqual([absturz.lauf.status, absturz.lauf.modell, absturz.lauf.info.farm.status], ["ok", "claude-sonnet-5-5", "fehler"]);
+  assert.ok(absturz.lauf.id > 0 && absturz.muster.length === muster.length);
+
+  // Die Seite bekommt beide; gezählt werden je Lauf nur die Muster.
+  const lesen = new D1(d.prepare("PRAGMA database_list").get().file);
+  const res = await worker.fetch(new Request("https://x.test/api/muster", { headers: { Authorization: `Bearer ${TOKEN}` } }), { AH_TOKEN: TOKEN, DB: lesen });
+  const body = await res.json();
+  lesen.db.close();
+  assert.equal(body.laeufe[0].muster, body.muster.filter((m) => m.art !== "farm").length);
+  assert.ok(body.muster.some((m) => m.art === "farm") && body.jetzt.Horde.preise[1005]);
 });
 
 test("GET /api/muster: neuester Lauf, ein bestimmter, je Gegenstand, unbekannter", async () => {
