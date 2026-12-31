@@ -3,7 +3,7 @@
 Seite, Datenbank und stündlicher Abruf von Blizzard laufen in einem Container auf dem eigenen Proxmox. Von außen erreichbar ist die Seite über einen Cloudflare Tunnel unter `https://auktionen.<deine-domain>`.
 
 - `server/server.mjs` liefert `public/` aus und beantwortet `/api/*` mit `src/worker.js`, die Daten liegen in SQLite (`node:sqlite`). Server und Abruf haben keine Abhängigkeiten; nur die Musterauswertung braucht das SDK von Anthropic (`npm ci --omit=dev`, [B7](#b7-musterauswertung-mit-claude-freiwillig)).
-- `scripts/muster-analyse.mjs` sucht alle 2 Tage Muster in den Scans (Wochentag, Uhrzeit, Spanne zwischen Häusern, Einbrüche, Nachfrage), prüft sie im Backtest und lässt sie von Claude beurteilen (`deploy/wow-auktionen-muster.timer`). Die Seite zeigt sie unter *Muster*.
+- `scripts/muster-analyse.mjs` sucht alle 2 Tage Muster in den Scans (Spanne zwischen Häusern, Preisgrenze, Wochentag, Uhrzeit), prüft sie im Backtest und lässt sie von Claude beurteilen (`deploy/wow-auktionen-muster.timer`). Die Seite zeigt sie unter *Muster*.
 - `scripts/blizzard-abruf.mjs` holt jede Stunde um Minute 45 die drei PvE-Häuser und schickt sie an den Server (`deploy/wow-auktionen-abruf.timer`). Danach holt es fehlende Gegenstandsnamen (Deutsch, mit Qualität) von Blizzards API; einmal am Anfang alle auf einmal (`deploy/wow-auktionen-namen.service`, etwa eine halbe Minute). Gemessen kennt Blizzard 97 % der Gegenstände; der Rest sind neue Forever-Gegenstände, die nur ein conUI-Scan benennen kann.
 - `scripts/planer-update.mjs` holt alle 2 Minuten den Leistenplaner aus dem privaten Repo `con1338/World-of-Warcraft` (Deploy-Key, nur lesen), prüft und baut ihn als eigener Benutzer `planer` und schaltet `/planer/` um (`deploy/wow-auktionen-planer.timer`, [B8](#b8-leistenplaner-unter-planer)).
 - Aufbewahrung: rohe Scans 183 Tage (`KEEP_SCAN_DAYS`), das ist auch der Stundenverlauf (für Muster nach Wochentag und Uhrzeit braucht es viele Wochen davon); Tageszeilen 183 Tage (`KEEP_DAILY_DAYS`). `daily` wird bei jedem Upload geschrieben (nur geänderte Zeilen), aufgeräumt beim ersten Upload jedes Tages.
@@ -144,6 +144,8 @@ TRUST_PROXY=1
 # MUSTER_MAX_KOSTEN=0.60
 # MUSTER_MONAT_MAX=10
 # MUSTER_TAGE=91
+# Nur diese Häuser auswerten (Alliance, Horde, Neutral), mit Komma getrennt.
+# MUSTER_HAEUSER=Horde,Neutral
 ```
 
 Speichern mit Strg+O, Enter, Strg+X.
@@ -308,9 +310,16 @@ Der Freund meldet sich auf `https://auktionen.<deine-domain>` mit seinem Token a
 
 ### B7 Musterauswertung mit Claude (freiwillig)
 
-Alle 2 Tage um 6:50 Uhr liest `scripts/muster-analyse.mjs` die Scans der letzten 91 Tage, nimmt je Haus die 200 umsatzstärksten Gegenstände und sucht Muster: billige und teure Wochentage und Uhrzeiten, eine Spanne zwischen Fraktionshaus und neutralem Haus, die über Tage hält, kurze Einbrüche, wann Käufer zugreifen. Jedes Muster wird an der Vergangenheit geprüft (walk-forward: die Regel nur aus früheren Tagen, Gebühr abgezogen). Eine Spanne zwischen zwei Häusern zählt nach der dünneren Seite; hat das Verkaufshaus im Median weniger als 3 Angebote und zeigt der Verkaufs-Schätzer dort nicht mindestens 3 Stück weg je Tag, fällt sie weg (ein einzelnes Angebot ist kein Marktpreis). Dann geht **ein** Aufruf an Claude (`claude-sonnet-5-5`) mit den bis zu 40 besten Kandidaten, ihren Namen und Zahlen; Claude beurteilt, erklärt und ordnet sie und sortiert Rauschen aus. Die Seite zeigt das Ergebnis unter *Muster*, die Gegenstandsseite die Muster des Gegenstands. Gekauft wird nichts.
+Alle 2 Tage um 6:50 Uhr liest `scripts/muster-analyse.mjs` die Scans der letzten 91 Tage aus den Häusern in `MUSTER_HAEUSER` (Horde und neutral), nimmt je Haus die 200 umsatzstärksten Gegenstände und je Richtung bis zu 150 mit einem Preisunterschied zwischen den Häusern und sucht vier Arten von Mustern:
 
-**Kosten:** Vor dem Aufruf wird die Eingabe gezählt; die Ausgabe ist durch `max_tokens` begrenzt. Der schlimmste Fall zählt doppelt (lehnt Claude ab, kann der Server die Anfrage auf einem Ersatzmodell wiederholen, *server-side fallback*). Er muss unter `MUSTER_MAX_KOSTEN` (0,60 $) und unter dem Rest von `MUSTER_MONAT_MAX` (10 $ in 30 Tagen) liegen, sonst gehen weniger Kandidaten oder gar keine hinaus. Ein Lauf kostet erwartungsgemäß um 0,10 $, alle 2 Tage also etwa 1,50–2 $ im Monat. Die tatsächlichen Kosten jedes Laufs stehen auf der Seite und im Journal.
+- **Zwischen den Häusern:** in einem Haus über Tage deutlich billiger als im anderen. Die Uhrzeit ist egal.
+- **Preisgrenze:** kaufen, wenn der Preis beim Reinschauen unter dem unteren Zehntel der letzten 7 Tage liegt, und bei einem späteren Besuch verkaufen, sobald nach Gebühr 10 % bleiben, spätestens nach 7 Tagen zum Preis des Tages. Gerechnet für jemanden, der einmal am Tag zu wechselnder Stunde kommt; ein Preis zählt nur, wenn er in zwei Scans nacheinander stand. Diese Art ersetzt seit 12/2026 die „Einbrüche“: Die dauerten oft nur einen Scan oder waren der Anfang eines Preissturzes.
+- **Wochentag:** an einem Tag billig, an einem anderen teuer (ab 28 Tagen Daten).
+- **Uhrzeit:** in einem Fenster von vier Stunden billig, in einem anderen teuer.
+
+Jedes Muster wird an der Vergangenheit geprüft (walk-forward: die Regel nur aus früheren Tagen, Gebühr abgezogen) und fällt weg, wenn weniger als 10 % bleiben, wenn der Test weniger als 2 Käufe hat oder weniger als 60 % davon Gewinn brachten, wenn der Test insgesamt oder in den letzten 7 Tagen Verlust ergibt (beim Wochentag zählt nur der ganze Test), wenn es den Gegenstand in den letzten zwei Tagen nicht mehr gab, wenn der Markt zu dünn ist (unter 8 Angebote; am Verkaufsort einer Spanne unter 5, dort genügt aber auch belegter Umsatz; immer, wenn der Verkaufs-Schätzer unter 5 Stück am Tag zeigt) oder wenn weniger als 1 Gold am Tag herauskommt. Dann geht ein Aufruf an Claude (`claude-sonnet-5-5`) mit den bis zu 24 besten Kandidaten, ihren Namen und Zahlen und den letzten Urteilen; Claude beurteilt und ordnet sie und sortiert Rauschen aus. Den Ablauf mit Preisen und Zeiten schreibt die Seite aus den gerechneten Zahlen. Sie zeigt das Ergebnis unter *Muster* zusammen mit den Preisen des neuesten Scans (nicht mehr, wenn die Auswertung älter als 8 Tage oder der Scan älter als einen Tag ist), die Gegenstandsseite die Muster des Gegenstands. Gekauft wird nichts.
+
+**Kosten:** Vor dem Aufruf wird die Eingabe gezählt; die Ausgabe ist durch `max_tokens` begrenzt. Der schlimmste Fall zählt doppelt (lehnt Claude ab, kann der Server die Anfrage auf einem Ersatzmodell wiederholen, *server-side fallback*). Er muss unter `MUSTER_MAX_KOSTEN` (0,60 $) und unter dem Rest von `MUSTER_MONAT_MAX` (10 $ in 30 Tagen) liegen, sonst gehen weniger Kandidaten oder gar keine hinaus. Wird eine Antwort trotz `max_tokens` von 24.000 abgeschnitten, folgt ein zweiter Versuch mit der besseren Hälfte der Kandidaten; beide zusammen bleiben unter `MUSTER_MAX_KOSTEN`. Auch eine abgewiesene Anfrage (überlastet, HTTP 429 oder 5xx, kostet nichts) bekommt nach 20 Sekunden einen zweiten Versuch; von selbst wiederholt das SDK den Aufruf nicht. Ein Lauf kostet geschätzt 0,10–0,20 $, alle 2 Tage also etwa 1,50–3 $ im Monat. Die Kosten jedes Laufs stehen auf der Seite und im Journal; bricht die Verbindung ab, bevor die Rechnung da ist, zählt der schlimmste Fall („höchstens …“).
 
 Den Schlüssel trägst du selbst in `/etc/wow-auktionen.env` ein (A5, `ANTHROPIC_API_KEY=…`), nie in einen Chat oder in das Repo. Dann das SDK installieren (einmal, und nach Updates mit geänderter `package-lock.json`):
 
@@ -336,7 +345,7 @@ systemctl start wow-auktionen-muster.service
 journalctl -u wow-auktionen-muster.service -n 20 --no-pager
 ```
 
-Erwartet etwa: „600 Gegenstände, 3 Häuser“, „… Scans, … Tage: … Kandidaten“, „Claude: 25 Kandidaten, … Token Eingabe, max_tokens 16000, schlimmstenfalls 0.35 $“, „Claude: ok, 0.0900 $“, „Lauf 1 gespeichert“. Dann den Timer:
+Erwartet etwa: „450 Gegenstände, 2 Häuser“, „… Scans, … Tage: … Kandidaten“, „Claude: 24 Kandidaten, … Token Eingabe, max_tokens 24000, schlimmstenfalls 0.53 $“, „Claude: ok, 0.1500 $“, „Lauf 1 gespeichert“. Dann den Timer:
 
 ```sh
 systemctl enable --now wow-auktionen-muster.timer
@@ -352,7 +361,7 @@ Nur rechnen, ohne Claude und ohne zu speichern, mit einem Bericht als Markdown (
 runuser -u auktionen -- node /opt/wow-auktionen/app/scripts/muster-analyse.mjs --db /var/lib/wow-auktionen/auktionen.db --trocken --bericht /tmp/muster.md
 ```
 
-In den ersten zwei Wochen gibt es noch keine Wochentags-Muster (sie brauchen jeden Wochentag zweimal); `--wenig-daten` senkt die Schwellen für einen ersten Blick. Weniger oft: im Timer `OnCalendar=Mon *-*-* 06:50:00` (wöchentlich), dann `systemctl daemon-reload`.
+In den ersten vier Wochen gibt es noch keine Wochentags-Muster (mit weniger lässt sich ein Wochentag nicht von einer einzelnen schlechten Woche trennen); `--wenig-daten` senkt die Schwellen für einen ersten Blick. Weniger oft: im Timer `OnCalendar=Mon *-*-* 06:50:00` (wöchentlich), dann `systemctl daemon-reload`.
 
 ### B8 Leistenplaner unter /planer/
 
@@ -525,6 +534,8 @@ systemctl restart wow-auktionen.service
 **Abruf meldet „keine Auktionen“ oder „verschiedenen Ständen“:** Blizzard lieferte ein leeres Haus oder war mitten im Schreiben; für dieses Haus gibt es diese Stunde keinen Scan, der nächste Abruf holt es. Hält es an, `journalctl -u wow-auktionen-abruf.service` lesen.
 
 **Musterauswertung meldet `Claude: budget`:** Der schlimmste Fall des Laufs passte nicht mehr unter `MUSTER_MONAT_MAX` (Kosten der letzten 30 Tage plus diesen Lauf). Die Kandidaten sind trotzdem gerechnet und auf der Seite, nur ohne Claudes Urteil. Höher setzen oder warten.
+
+**Musterauswertung meldet „Antwort zu lang, bei … Token abgeschnitten“** (früher „bei max_tokens abgeschnitten“): Claudes Antwort passte auch im zweiten Versuch nicht in die Grenze. Die Kandidaten stehen ohne Urteil auf der Seite, der nächste Lauf versucht es neu. Kommt es wieder vor, in `src/muster.js` `maxKandidaten` senken.
 
 **Musterauswertung meldet `HTTP 401` oder `Cannot find package '@anthropic-ai/sdk'`:** `ANTHROPIC_API_KEY` fehlt oder ist falsch (in `/etc/wow-auktionen.env`, danach braucht es keinen Neustart), oder `npm ci --omit=dev` fehlt (B7).
 

@@ -432,6 +432,24 @@ const parseJson = (text, fallback) => {
     return fallback;
   }
 };
+// Was die Gegenstände dieser Muster gerade kosten: aus dem neuesten Scan der Häuser, in denen sie handeln,
+// { Horde: { at, preise: { id: [Preis, Stück, Angebote] } } }. So sagt die Seite zu jedem Muster, ob es jetzt geht, obwohl
+// die Auswertung nur alle 2 Tage läuft.
+async function jetztPreise(db, muster) {
+  const items = new Set(muster.map((m) => m.item));
+  const arten = [...new Set(muster.flatMap((m) => [m.daten?.haus, m.daten?.regel?.verkaufHaus]))].filter((k) => typeof k === "string");
+  const out = {};
+  if (!arten.length) return out;
+  const { results } = await db.prepare(`SELECT h.kind, s.at, s.data FROM houses h
+    JOIN scans s ON s.id = (SELECT id FROM scans WHERE house = h.id ORDER BY at DESC LIMIT 1)
+    WHERE h.kind IN (${arten.map((_, n) => `?${n + 1}`).join(",")}) ORDER BY s.at`).bind(...arten).all();
+  for (const r of results) {
+    const preise = {};
+    for (const z of parseJson(r.data, {}).items ?? []) if (items.has(z[0])) preise[z[0]] = [z[3], z[4], z[5]];
+    out[r.kind] = { at: r.at, preise };
+  }
+  return out;
+}
 async function musterListe(env, url) {
   const db = env.DB;
   const lauf = Number(url.searchParams.get("lauf") || 0);
@@ -444,18 +462,20 @@ async function musterListe(env, url) {
   const zeile = (m) => ({ ...m, daten: parseJson(m.daten, {}) });
   if (Number.isSafeInteger(item) && item > 0) {
     const { results } = await db.prepare(`SELECT m.*, l.at FROM muster m JOIN muster_laeufe l ON l.id = m.lauf
-      WHERE m.item = ?1 AND m.lauf = (SELECT max(lauf) FROM muster WHERE item = ?1) ORDER BY coalesce(m.rang, 1e9), m.platz`).bind(item).all();
-    return json({ muster: results.map(zeile) });
+      WHERE m.item = ?1 AND m.lauf = (SELECT max(id) FROM muster_laeufe) ORDER BY coalesce(m.rang, 1e9), m.platz`).bind(item).all();
+    const muster = results.map(zeile);
+    return json({ muster, jetzt: await jetztPreise(db, muster) });
   }
   const id = Number.isSafeInteger(lauf) && lauf > 0 ? lauf : laeufe.results[0]?.id;
   const kopf = id ? await db.prepare("SELECT * FROM muster_laeufe WHERE id = ?1").bind(id).first() : null;
   if (!kopf) return json({ laeufe: laeufe.results, monat: monat.results[0].kosten, lauf: null, muster: [] }, lauf ? 404 : 200);
   const { results } = await db.prepare(`SELECT m.*, i.name, i.quality FROM muster m LEFT JOIN items i ON i.id = m.item
     WHERE m.lauf = ?1 ORDER BY coalesce(m.rang, 1e9), m.platz`).bind(id).all();
+  const muster = results.map(zeile);
   return json({
     laeufe: laeufe.results, monat: monat.results[0].kosten,
     lauf: { ...kopf, pruefen: parseJson(kopf.pruefen, []), info: parseJson(kopf.info, {}) },
-    muster: results.map(zeile),
+    muster, jetzt: await jetztPreise(db, muster),
   });
 }
 

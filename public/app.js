@@ -356,7 +356,7 @@ async function pageStart() {
     <div class="section"><h2>Ansichten</h2><div class="grid">
       <a class="card" href="#/vergleich"><b>Beide Häuser</b><div class="dim small">Der letzte Scan zweier Häuser nebeneinander, mit dem Preisunterschied.</div></a>
       <a class="card" href="#/aenderungen"><b>Größte Änderungen</b><div class="dim small">Was seit dem letzten Scan, gestern oder letzter Woche am stärksten gefallen oder gestiegen ist.</div></a>
-      <a class="card" href="#/muster"><b>Muster</b><div class="dim small">Wiederkehrende Preis-Muster mit Backtest, von Claude beurteilt (alle 2 Tage).</div></a>
+      <a class="card" href="#/muster"><b>Muster</b><div class="dim small">Was sich gerade zu kaufen lohnt und wo es sich wieder verkauft, von Claude beurteilt.</div></a>
       <a class="card" href="/planer/"><b>Leistenplaner</b><div class="dim small">Paladin und Magier: Leisten, Makros, Stufenplan, Route, Berufe und Ausrüstung.</div></a>
       <div class="card"><b>Preisverlauf</b><div class="dim small">Oben einen Gegenstand suchen: Preis und Stückzahl der Häuser über die Tage.</div></div>
     </div></div>
@@ -733,40 +733,87 @@ async function pageChanges() {
 // ---------------------------------------------------------------------------
 // Muster (scripts/muster-analyse.mjs, alle 2 Tage auf dem Server)
 // ---------------------------------------------------------------------------
+// Aufbau der Seite: oben, was mit den Preisen von jetzt geht; darunter der Rest, geordnet danach, wie sehr ein Muster an
+// Zeiten bindet. Jedes Muster steht genau einmal da, als Zeile mit Kaufpreis, Verkaufspreis und Gewinn; aufgeklappt
+// kommen der Ablauf, Claudes Einschätzung und die Zahlen dahinter. Läufe bis 12/2026 (ohne preise) zeigt altKarte.
 const URTEIL = { stark: "stark", mittel: "mittel", schwach: "schwach", rauschen: "Rauschen" };
-const ART = { wochentag: "Wochentag", uhrzeit: "Uhrzeit", haeuser: "Zwischen Häusern", einbruch: "Einbruch", nachfrage: "Nachfrage" };
+const ART = { wochentag: "Wochentag", uhrzeit: "Uhrzeit", haeuser: "Zwischen Häusern", grenze: "Preisgrenze", einbruch: "Einbruch", nachfrage: "Nachfrage" };
+const GRUPPEN = [
+  ["haeuser", "Zwischen den Häusern", "Geht zu jeder Zeit: in einem Haus kaufen, im anderen verkaufen."],
+  ["grenze", "Preisgrenzen", "Beim Reinschauen: kaufen, wenn der Preis unter der Grenze liegt, und ein paar Tage später verkaufen, sobald er wieder gestiegen ist."],
+  ["wochentag", "Feste Wochentage", "An einem Tag kaufen, an einem anderen verkaufen."],
+  ["uhrzeit", "Feste Uhrzeiten", "Braucht zwei Besuche zu bestimmten Zeiten."],
+];
 const STATUS = {
-  ok: "von Claude beurteilt", "ohne-claude": "ohne Claude gerechnet", budget: "nicht an Claude geschickt (Budget)",
-  abgelehnt: "von Claude abgelehnt", fehler: "Fehler beim Aufruf", keine: "keine Kandidaten",
+  ok: "von Claude beurteilt", "ohne-claude": "ohne Claude gerechnet", budget: "ohne Urteil (Budget)",
+  abgelehnt: "ohne Urteil (abgelehnt)", fehler: "ohne Urteil (Fehler)", keine: "keine Kandidaten",
 };
 const WT_KURZ = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+const WT_LANG = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"];
 const pct = (x) => (x == null || !isFinite(x) ? "–" : `${Math.round(x * 100)} %`);
 const uhr = (h) => `${String(h).padStart(2, "0")} Uhr`;
-const musterState = { lauf: 0, rauschen: false };
+const musterState = { lauf: 0 };
+const IM_HAUS = { Horde: "im Horde-Haus", Alliance: "im Allianz-Haus", Neutral: "im neutralen Haus" };
+
+const MUSTER_GEBUEHR = (haus) => (haus === "Neutral" ? 0.15 : 0.05);
+const verkaufHaus = (m) => m.daten.regel?.verkaufHaus || m.daten.haus;
+const nachGebuehr = (preis, haus) => (preis - 1) * (1 - MUSTER_GEBUEHR(haus));
 
 // Die Regel als Satz (wie regelText in scripts/muster-analyse.mjs).
 function regelText(m) {
   const d = m.daten, r = d.regel || {}, haus = HOUSE_NAME[d.haus] || d.haus;
   switch (m.art) {
-    case "wochentag": return `${haus}: ${r.kauf} kaufen, ${r.verkauf} verkaufen`;
-    case "uhrzeit": return `${haus}: um ${uhr(r.kaufStunde)} kaufen, um ${uhr(r.verkaufStunde)} verkaufen`;
     case "haeuser": return `${HOUSE_NAME[r.kaufHaus]} kaufen, ${HOUSE_NAME[r.verkaufHaus]} verkaufen (Spanne an ${pct(d.traegt)} der Tage)`;
+    case "grenze": return `${haus}: unter der Preisgrenze kaufen, verkaufen, sobald der Preis wieder gestiegen ist`;
+    case "wochentag": return `${haus}: ${r.kauf} kaufen, ${r.verkauf} verkaufen`;
+    case "uhrzeit": return r.kaufBis == null ? `${haus}: um ${uhr(r.kaufStunde)} kaufen, um ${uhr(r.verkaufStunde)} verkaufen`
+      : `${haus}: ${r.kaufStunde}–${r.kaufBis} Uhr kaufen, ${r.verkaufStunde}–${r.verkaufBis} Uhr verkaufen`;
     case "einbruch": return `${haus}: unter ${pct(r.unter)} des Üblichen kaufen, nach 24–48 Stunden verkaufen (${d.einbrueche} Einbrüche)`;
     case "nachfrage": return `${haus}: ${pct(r.anteil)} der Käufe zwischen ${uhr(r.vonStunde)} und ${uhr(r.bisStunde)}`;
     default: return m.art;
   }
 }
 
-// Ein kleines Balkenprofil (Wochentage oder Stunden); kauf grün, verkauf bernstein.
+// Wochentag (0 = Montag) und Stunde in Berlin, jetzt.
+const BERLIN_JETZT = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Berlin", weekday: "short", hour: "2-digit", hourCycle: "h23" });
+function berlinJetzt() {
+  const p = Object.fromEntries(BERLIN_JETZT.formatToParts(new Date()).map((x) => [x.type, x.value]));
+  return { tag: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].indexOf(p.weekday), stunde: Number(p.hour) };
+}
+
+// Ein Muster mit den Preisen von jetzt (jetzt: { Haus: { at, preise: { id: [Preis, Stück, Angebote] } } }):
+//   da             es gibt überhaupt aktuelle Preise dieses Hauses (sonst sagt die Zeile nichts über jetzt)
+//   kauf, verkauf  die heutigen Tiefstpreise am Kauf- und Verkaufsort (null: nicht im Angebot)
+//   zeit           bei Uhrzeit und Wochentag: gerade ist die Zeit zum Kaufen
+//   geht           jetzt kaufen lohnt: unter der Kaufgrenze; zwischen Häusern muss auch der Verkaufspreis von jetzt tragen,
+//                  bei Uhrzeit und Wochentag die Zeit stimmen oder der Preis so tief sein wie sonst zu dieser Zeit
+//                  (die Kaufgrenze allein liegt dort über dem üblichen Preis und wäre fast immer erfüllt)
+//   gewinn         was je Stück nach Gebühr etwa bleibt, wenn man für einkauf kauft; außer zwischen Häusern (dort zählen
+//                  die Preise von jetzt) nie mehr als im Test
+function mitPreisen(m, jetzt) {
+  const d = m.daten, p = d.preise, r = d.regel, vh = verkaufHaus(m), preis = (haus) => jetzt?.[haus]?.preise?.[m.item]?.[0] ?? null;
+  const kauf = preis(d.haus), verkauf = preis(vh), nun = berlinJetzt();
+  const zeit = m.art === "uhrzeit" ? (nun.stunde - r.kaufStunde + 24) % 24 < 4 : m.art === "wochentag" ? nun.tag === r.kaufTag : null;
+  let geht = kauf != null && kauf <= p.kaufenBis;
+  if (m.art === "haeuser") geht = geht && verkauf != null && (verkauf >= p.verkaufen || nachGebuehr(verkauf, vh) >= kauf * 1.1);
+  else if (zeit === false) geht = geht && kauf <= p.kaufen;
+  const bleibt = nachGebuehr(m.art === "haeuser" && verkauf != null ? Math.min(verkauf, p.verkaufen) : p.verkaufen, vh) - kauf;
+  return { m, da: !!jetzt?.[d.haus], kauf, verkauf, zeit, geht, einkauf: geht ? kauf : p.kaufen,
+    gewinn: Math.round(!geht ? d.gewinn : m.art === "haeuser" ? bleibt : Math.min(bleibt, d.gewinn)) };
+}
+
+// Ein kleines Balkenprofil (Wochentage oder Stunden); Kauf grün, Verkauf bernstein.
 function profil(m) {
   const d = m.daten, r = d.regel || {}, werte = d.profil;
   if (!Array.isArray(werte) || !werte.some((v) => v != null)) return "";
   const stunden = werte.length === 24;
   const ok = werte.filter((v) => v != null), min = Math.min(...ok), max = Math.max(...ok);
+  const in4 = (i, von) => (i - von + 24) % 24 < 4;
   const markiert = (i) => {
     if (m.art === "wochentag") return i === r.kaufTag ? "buy" : i === r.verkaufTag ? "sell" : "";
+    if (m.art === "uhrzeit" && r.kaufBis != null) return in4(i, r.kaufStunde) ? "buy" : in4(i, r.verkaufStunde) ? "sell" : "";
     if (m.art === "uhrzeit") return i === r.kaufStunde ? "buy" : i === r.verkaufStunde ? "sell" : "";
-    if (m.art === "nachfrage") return (i - r.vonStunde + 24) % 24 < 4 ? "sell" : "";
+    if (m.art === "nachfrage") return in4(i, r.vonStunde) ? "sell" : "";
     return "";
   };
   const name = (i) => (stunden ? uhr(i) : WT_KURZ[i]);
@@ -780,32 +827,112 @@ function profil(m) {
   return `<div class="profil">${bars}</div><div class="profil-x">${achse}</div>`;
 }
 
-function musterKarte(m) {
-  const d = m.daten, bt = d.backtest, l = d.liquiditaet || {}, lv = m.art === "haeuser" ? d.liquiditaetVerkauf : null;
-  const titel = m.titel || `${m.name || `Gegenstand ${m.item}`}: ${ART[m.art] || m.art}`;
-  const urteil = m.urteil ? `<span class="badge u-${esc(m.urteil)}">${esc(URTEIL[m.urteil] || m.urteil)}</span>` : "";
-  const backtest = bt
-    ? `<dt>Backtest</dt><dd>${NUM.format(bt.handel)} Käufe, ${NUM.format(bt.gewonnen)} mit Gewinn</dd>
-       <dt>Gewinn je Stück</dt><dd>${money(bt.schnittGewinn)}</dd><dt>davon Median</dt><dd>${money(bt.medianGewinn)}</dd>`
-    : "";
-  return `<div class="card muster house-${esc(d.haus)}${m.urteil === "rauschen" ? " rauschen" : ""}">
-    <div class="kopf"><h2>${esc(titel)}</h2>${urteil}</div>
+// Der Ablauf in Schritten, mit den Preisen des Musters.
+function ablauf(m) {
+  const d = m.daten, r = d.regel, p = d.preise, hier = IM_HAUS[d.haus], dort = IM_HAUS[verkaufHaus(m)];
+  const gebuehr = `${Math.round(MUSTER_GEBUEHR(verkaufHaus(m)) * 100)}\u00a0% Gebühr`;
+  const stunden = (von, bis) => `zwischen ${von} und ${bis} Uhr`;
+  switch (m.art) {
+    case "haeuser": return [
+      `Kaufe ${hier}, höchstens ${money(p.kaufenBis)} je Stück. Üblich sind dort zurzeit ${money(p.ueblich)}.`,
+      `Stelle es ${dort} für etwa ${money(p.verkaufen)} je Stück ein. Davon gehen ${gebuehr} ab.`];
+    case "grenze": return [
+      `Wenn du ohnehin ins Auktionshaus schaust: Kostet es ${hier} höchstens ${money(p.kaufenBis)}, kaufe. Üblich sind ${money(p.ueblich)}.`,
+      `Sieh bei einem späteren Besuch wieder nach dem Preis. Liegt er bei mindestens ${money(r.verkaufAb)}, verkaufe: Dann bleiben nach ${gebuehr} mindestens 10\u00a0%.`,
+      `Ist er nach ${r.maxTage} Tagen noch darunter, verkaufe zum Preis des Tages. Genau so wurde getestet.`];
+    case "wochentag": return [
+      `Kaufe am ${WT_LANG[r.kaufTag]} ${hier}, höchstens ${money(p.kaufenBis)} je Stück.`,
+      `Stelle es am ${WT_LANG[r.verkaufTag]} für etwa ${money(p.verkaufen)} ein. Davon gehen ${gebuehr} ab.`];
+    default: return [
+      `Kaufe ${stunden(r.kaufStunde, r.kaufBis)} ${hier}, höchstens ${money(p.kaufenBis)} je Stück.`,
+      `Stelle es ${stunden(r.verkaufStunde, r.verkaufBis)} für etwa ${money(p.verkaufen)} ein. Davon gehen ${gebuehr} ab.`];
+  }
+}
+
+// Die Antwort auf „Muss ich ständig nachsehen?“, für jede Art.
+function nachsehen({ m, geht, zeit }) {
+  const d = m.daten, e = d.erreicht;
+  const jetzt = !geht ? "" : zeit ? " Gerade ist die richtige Zeit zum Kaufen."
+    : " Gerade kostet es so wenig wie sonst zu dieser Zeit, du kannst also auch jetzt kaufen. Getestet ist nur der Kauf zur genannten Zeit.";
+  switch (m.art) {
+    case "haeuser": return `Nein, die Uhrzeit ist egal. Der Preisunterschied war an ${pct(d.traegt)} der Tage größer als die Gebühr.`;
+    case "wochentag": return `Nein. Es reicht ein Besuch an jedem der beiden Tage.${jetzt}`;
+    case "uhrzeit": return `Nein, aber es braucht zwei Besuche zu diesen Zeiten. In den vier Stunden ist es egal, wann genau.${jetzt}`;
+    case "grenze": return `Nein. In den letzten ${e.von} Tagen war es an ${e.tage} ${e.tage === 1 ? "Tag" : "Tagen"} so billig${e.stunden ? `, meist etwa ${NUM.format(e.stunden)} Stunden am Stück` : ""}.
+      ${d.haltenTage ? `Verkauft war es im Test nach etwa ${Math.round(d.haltenTage) <= 1 ? "einem Tag" : `${Math.round(d.haltenTage)} Tagen`}.` : ""}`;
+    default: return "";
+  }
+}
+const kaeufe = (n) => (Math.round(n) <= 1 ? "1 Kauf" : `${NUM.format(Math.round(n))} Käufe`);
+
+function musterDetails(x, mitLink) {
+  const { m, kauf } = x;
+  const d = m.daten, bt = d.backtest, l = d.liquiditaet || {}, lv = d.liquiditaetVerkauf, e = d.erreicht, z = bt.zuletzt || {};
+  const umsatz = (u) => `${u.angebote === 1 ? "1 Angebot" : `${NUM.format(u.angebote ?? 0)} Angebote`}${u.wegProTag != null ? `, etwa ${NUM.format(u.wegProTag)} Stück am Tag verkauft oder zurückgezogen` : ""}`;
+  // Wann es zuletzt so billig war, das Neueste zuerst.
+  const wann = e?.zuletzt?.length ? `<p class="m-wann"><b>Zuletzt so billig:</b></p><ul class="m-wann">${e.zuletzt.slice().reverse()
+    .map(([von, bis, tief]) => `<li>${stamp(von)} bis ${stamp(bis)}, ab ${money(tief)}</li>`).join("")}</ul>` : "";
+  return `<div class="m-mehr">
+    <ol>${ablauf(m).map((t) => `<li>${t}</li>`).join("")}</ol>
+    <p><b>Muss ich ständig nachsehen?</b> ${nachsehen(x)}</p>
+    ${wann}
+    ${m.erklaerung ? `<p><b>Claude meint:</b> ${esc(m.erklaerung)}</p>` : ""}
+    ${m.risiko ? `<p><b>Risiko:</b> ${esc(m.risiko)}</p>` : ""}
+    ${profil(m)}
+    <dl class="kv small">
+      <dt>An alten Tagen getestet</dt><dd>${kaeufe(bt.handel)}, ${pct(bt.quote)} mit Gewinn, im Schnitt ${pct(bt.schnittRendite)}</dd>
+      ${z.handel >= 0.5 ? `<dt>Letzte 7 Tage</dt><dd>${kaeufe(z.handel)}, im Schnitt ${pct(z.schnittRendite)}</dd>` : ""}
+      <dt>Realistische Menge</dt><dd>bis ${NUM.format(d.menge)} Stück am Tag, Einsatz etwa ${money(d.menge * Math.min(kauf ?? d.preise.kaufen, d.preise.kaufenBis))}</dd>
+      <dt>${lv ? "Umsatz am Kaufort" : "Umsatz"}</dt><dd>${umsatz(l)}</dd>
+      ${lv ? `<dt>Umsatz am Verkaufsort</dt><dd>${umsatz(lv)}</dd>` : ""}
+      ${d.kaeufer ? `<dt>Meiste Käufer</dt><dd>${d.kaeufer.vonStunde}–${d.kaeufer.bisStunde} Uhr</dd>` : ""}
+      ${d.frueher?.length ? `<dt>Frühere Urteile</dt><dd>${esc(d.frueher.join(", "))}</dd>` : ""}
+    </dl>
+    ${mitLink ? `<p class="small"><a href="#/item/${m.item}">Preisverlauf ansehen</a></p>` : ""}
+  </div>`;
+}
+
+// titel: auf der Seite des Gegenstands steht dort die Art des Musters statt seines Namens.
+function musterZeile(x, titel = null) {
+  const { m, da, kauf, verkauf, geht, gewinn, einkauf } = x, d = m.daten, p = d.preise, r = d.regel, vh = verkaufHaus(m);
+  const wann = { wochentag: [WT_KURZ[r.kaufTag], WT_KURZ[r.verkaufTag]], uhrzeit: [`${r.kaufStunde}–${r.kaufBis} Uhr`, `${r.verkaufStunde}–${r.verkaufBis} Uhr`] }[m.art] || ["", ""];
+  const ort = (haus, zeit) => `<span class="ort ${esc(haus)}">${esc(HOUSE_NAME[haus] || haus)}</span>${zeit ? ` · ${esc(zeit)}` : ""}`;
+  const heute = (preis, gut) => (!da ? "" : `<small>${preis == null ? "gerade keins da" : `jetzt ${money(preis)}${gut ? ' <span class="down">✓</span>' : ""}`}</small>`);
+  const badge = m.urteil ? `<span class="badge u-${esc(m.urteil)}">${esc(URTEIL[m.urteil] || m.urteil)}</span>` : '<span class="badge u-schwach">nicht beurteilt</span>';
+  return `<details class="m-zeile${geht ? " geht" : ""}${m.urteil === "schwach" ? " schwach" : ""}">
+    <summary>
+      <span class="m-name"><b class="q${m.quality ?? 1}">${esc(titel ?? (m.name || `Gegenstand ${m.item}`))}</b> ${badge}</span>
+      <span class="m-kauf"><small>Kaufen ${ort(d.haus, wann[0])}</small>bis ${money(p.kaufenBis)}${heute(kauf, geht)}</span>
+      <span class="m-verkauf"><small>Verkaufen ${ort(vh, wann[1])}</small>${m.art === "grenze" ? `ab ${money(r.verkaufAb)}` : `um ${money(p.verkaufen)}`}${m.art === "haeuser" ? heute(verkauf) : `<small>üblich ${money(p.ueblich)}</small>`}</span>
+      <span class="m-gewinn"><small>Bleibt je Stück etwa</small><b>${money(gewinn)}</b><small>${m.art === "grenze" ? "im Schnitt des Tests" : `beim Kauf für ${money(einkauf)}`}</small></span>
+    </summary>
+    ${musterDetails(x, titel === null)}
+  </details>`;
+}
+
+// Muster aus Läufen bis 12/2026 (andere Regeln, ohne Kaufgrenze und Verkaufspreis).
+function altKarte(m) {
+  const d = m.daten, bt = d.backtest;
+  return `<div class="card muster house-${esc(d.haus)}">
+    <div class="kopf"><h2>${esc(m.titel || `${m.name || `Gegenstand ${m.item}`}: ${ART[m.art] || m.art}`)}</h2>${m.urteil ? `<span class="badge u-${esc(m.urteil)}">${esc(URTEIL[m.urteil] || m.urteil)}</span>` : ""}</div>
     <div class="small">${itemLink(m.item, m.name, m.quality)} · <span class="dim">${esc(ART[m.art] || m.art)}</span></div>
     <p class="regel">${esc(regelText(m))}</p>
     ${profil(m)}
-    <dl class="kv small">
-      <dt>Preis (Median)</dt><dd>${money(d.preis)}</dd>
-      ${m.art === "nachfrage" ? "" : `<dt>Vorteil nach Gebühr</dt><dd>${pct(d.effekt)}</dd>`}
-      ${backtest}
-      <dt>Menge${lv ? " (Kaufhaus)" : ""}</dt><dd>${NUM.format(l.stueck ?? 0)} Stück, ${NUM.format(l.angebote ?? 0)} Angebote</dd>
-      ${l.wegProTag != null ? `<dt>Weg je Tag</dt><dd>etwa ${NUM.format(l.wegProTag)} Stück</dd>` : ""}
-      ${lv ? `<dt>Menge (Verkaufshaus)</dt><dd>${NUM.format(lv.stueck ?? 0)} Stück, ${NUM.format(lv.angebote ?? 0)} Angebote${lv.wegProTag != null ? `, etwa ${NUM.format(lv.wegProTag)} weg je Tag` : ""}</dd>` : ""}
-      <dt>Tage</dt><dd>${NUM.format(d.tage ?? 0)}</dd>
-    </dl>
+    <dl class="kv small"><dt>Preis (Median)</dt><dd>${money(d.preis)}</dd>
+      ${bt ? `<dt>Backtest</dt><dd>${NUM.format(bt.handel)} Käufe, ${NUM.format(bt.gewonnen)} mit Gewinn</dd><dt>Gewinn je Stück</dt><dd>${money(bt.schnittGewinn)}</dd>` : ""}</dl>
     ${m.erklaerung ? `<p>${esc(m.erklaerung)}</p>` : ""}
     ${m.handlung ? `<p><b>Handlung:</b> ${esc(m.handlung)}</p>` : ""}
     ${m.risiko ? `<p class="dim"><b>Risiko:</b> ${esc(m.risiko)}</p>` : ""}
   </div>`;
+}
+
+// Nur mit frischen Daten wird „jetzt“ gesagt: Auswertung höchstens 8 Tage alt (auch wöchentliche Läufe), Scan höchstens einen Tag.
+const MUSTER_ALT = 8 * 86400, SCAN_ALT = 86400;
+const tageAlt = (at) => { const n = Math.floor((Date.now() / 1000 - at) / 86400); return n === 1 ? "einen Tag" : `${NUM.format(n)} Tage`; };
+function jetztFrisch(jetzt, laufAt) {
+  const von = Math.min(...Object.values(jetzt || {}).map((h) => h.at)), nun = Date.now() / 1000;
+  const grund = nun - laufAt > MUSTER_ALT ? `Diese Auswertung ist ${tageAlt(laufAt)} alt.` : isFinite(von) && nun - von > SCAN_ALT ? `Der letzte Scan ist ${tageAlt(von)} alt.` : "";
+  return { von, grund, jetzt: grund || !isFinite(von) ? null : jetzt };
 }
 
 async function pageMuster() {
@@ -816,40 +943,82 @@ async function pageMuster() {
       siehe docs/eigener-server.md) und braucht dafür ein paar Tage stündliche Scans.</p>`);
     return;
   }
-  const lauf = data.lauf, i = lauf.info || {};
-  const zeigen = data.muster.filter((m) => musterState.rauschen || m.urteil !== "rauschen");
-  const versteckt = data.muster.length - zeigen.length;
+  const lauf = data.lauf, i = lauf.info || {}, alt = data.muster.some((m) => !m.daten.preise);
+  const beurteilt = data.laeufe.find((l) => l.status === "ok" && l.id < lauf.id);
+  const zumLauf = (l, text) => `<button type="button" class="link" data-lauf="${l.id}">${text}</button>`;
+  // Ohne Urteil: sagen, was das heißt, statt nur einen Fehler zu nennen. Auch wenn nur ein Teil fehlt (ein zweiter Versuch
+  // schickt die bessere Hälfte).
+  const offen = data.muster.filter((m) => !m.urteil).length, warnung = "Bei Mustern ohne Urteil können Zufallstreffer dabei sein.";
+  const hinweis = !offen ? "" : offen < data.muster.length
+    ? `<div class="msg err section"><b>Claude hat ${data.muster.length - offen} von ${data.muster.length} Mustern beurteilt.</b> Die übrigen stehen mit „nicht beurteilt“ da. ${warnung}</div>`
+    : `<div class="msg err section"><b>Diesen Lauf hat Claude nicht beurteilt</b>${i.grund ? ` (${esc(i.grund)})` : lauf.status === "ohne-claude" ? " (ohne Claude gestartet)" : ""}. ${warnung}
+        ${beurteilt ? zumLauf(beurteilt, `Letzter beurteilter Lauf: ${stamp(beurteilt.at)}`) : ""}</div>`;
+  const neuester = data.laeufe[0] && data.laeufe[0].id !== lauf.id ? `<p class="small">Du siehst einen früheren Lauf. ${zumLauf(data.laeufe[0], "Zum neuesten")}</p>` : "";
+  const trend = (i.trend || []).map((t) => `${esc(HOUSE_NAME[t.haus] || t.haus)} ${change(1 + t.woche, 1)}`).join(", ");
+  const f = jetztFrisch(data.jetzt, lauf.at), scanStunden = Math.round((Date.now() / 1000 - f.von) / 3600);
+
+  let liste;
+  if (!data.muster.length) {
+    liste = '<p class="section">In diesem Lauf fand sich kein Muster, das sich lohnt.</p>';
+  } else if (alt) {
+    const zufall = data.muster.filter((m) => m.urteil === "rauschen").length;
+    liste = `<p class="dim">Dieser Lauf ist noch nach den alten Regeln gerechnet (bis Dezember 2026), ohne Kaufgrenze und Verkaufspreis.</p>
+      <div class="grid section">${data.muster.filter((m) => m.urteil !== "rauschen").map(altKarte).join("")}</div>
+      ${zufall ? `<p class="dim small">${zufall} als Zufall aussortiert.</p>` : ""}
+      ${lauf.pruefen.length ? `<div class="section"><h3>Weitere Prüfungen</h3><ul>${lauf.pruefen.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></div>` : ""}`;
+  } else {
+    const alle = data.muster.map((m) => mitPreisen(m, f.jetzt));
+    const gut = alle.filter((x) => x.m.urteil !== "rauschen"), rauschen = alle.filter((x) => x.m.urteil === "rauschen");
+    const jetzt = gut.filter((x) => x.geht);
+    const gruppen = GRUPPEN.map(([art, titel, text]) => {
+      const zeilen = gut.filter((x) => !x.geht && x.m.art === art);
+      const spaeter = art === "wochentag" && i.wochentagAb
+        ? `<p class="dim small">Wochentage lassen sich erst ab ${i.wochentagAb} Tagen Daten beurteilen, bisher sind es ${NUM.format(i.tage)}.</p>` : "";
+      if (!zeilen.length && !spaeter) return "";
+      return `<div class="section"><h2>${titel}</h2><p class="dim small m-text">${text}</p>${spaeter}${zeilen.length ? `<div class="m-liste">${zeilen.map((x) => musterZeile(x)).join("")}</div>` : ""}</div>`;
+    }).join("");
+    const jetztTeil = f.jetzt ? `<div class="section" id="jetzt"><h2>Jetzt möglich <span class="dim">(${jetzt.length})</span></h2>
+        <p class="dim small m-text">${jetzt.length ? "Diese Preise sind gerade niedrig genug." : "Gerade ist nichts billig genug."}
+          Preise von ${stamp(f.von)}, stündlich neu.${scanStunden > 3 ? ` <b>Dieser Scan ist ${scanStunden} Stunden alt, die Preise können sich geändert haben.</b>` : ""} Zeile antippen für den Ablauf.</p>
+        ${jetzt.length ? `<div class="m-liste">${jetzt.map((x) => musterZeile(x)).join("")}</div>` : ""}</div>`
+      : `<p class="section">${f.grund} Ob sich etwas gerade lohnt, lässt sich damit nicht sagen.</p>`;
+    liste = `${jetztTeil}
+      ${gruppen ? `<h2 class="section m-trenner">${f.jetzt ? "Merkliste für später" : "Merkliste"}</h2>${gruppen}` : ""}
+      ${rauschen.length ? `<details class="section"><summary class="dim">${rauschen.length} als Zufall aussortiert</summary><div class="m-liste">${rauschen.map((x) => musterZeile(x)).join("")}</div></details>` : ""}`;
+  }
   const kosten = lauf.modell
-    ? `${esc(lauf.modell)}: ${lauf.kosten.toFixed(3).replace(".", ",")} $ für diesen Lauf, ${data.monat.toFixed(2).replace(".", ",")} $ in 30 Tagen${i.monatMax ? ` (Grenze ${i.monatMax} $)` : ""}`
+    ? `${esc(lauf.modell)}: ${i.kostenGeschaetzt ? "höchstens " : ""}${lauf.kosten.toFixed(3).replace(".", ",")} $ für diesen Lauf, ${data.monat.toFixed(2).replace(".", ",")} $ in 30 Tagen${i.monatMax ? ` (Grenze ${i.monatMax} $)` : ""}`
     : "ohne Claude";
-  view.innerHTML = `<div class="row"><h1>Muster</h1><span class="spacer"></span>
-      <label class="small dim">Lauf <select id="lauf">${data.laeufe.map((l) => `<option value="${l.id}" ${l.id === lauf.id ? "selected" : ""}>${stamp(l.at)} · ${esc(STATUS[l.status] || l.status)} · ${l.muster}</option>`).join("")}</select></label>
-      <label class="small check"><input type="checkbox" id="rauschen" ${musterState.rauschen ? "checked" : ""}> Rauschen zeigen</label></div>
-    <div class="card">
-      ${lauf.zusammenfassung ? `<p style="margin-top:0">${esc(lauf.zusammenfassung)}</p>` : ""}
-      <p class="small dim" style="margin:0">${stamp(lauf.at)} · ${esc(STATUS[lauf.status] || lauf.status)}${i.grund ? ` (${esc(i.grund)})` : ""} ·
-        Scans ${stamp(lauf.von)} bis ${stamp(lauf.bis)} (${NUM.format(i.tage ?? 0)} Tage, ${NUM.format(lauf.scans)} Scans, ${NUM.format(i.gegenstaende ?? 0)} Gegenstände) ·
+  view.innerHTML = `<div class="row"><h1>Muster</h1><span class="spacer"></span><span class="dim small">Auswertung vom ${stamp(lauf.at)}</span></div>
+    ${lauf.zusammenfassung ? `<div class="card">${esc(lauf.zusammenfassung)}${trend ? `<div class="small dim" style="margin-top:.5rem">Markt in einer Woche: ${trend}</div>` : ""}</div>`
+      : trend ? `<p class="small dim">Markt in einer Woche: ${trend}</p>` : ""}
+    ${neuester}
+    ${hinweis}
+    ${liste}
+    <details class="section card"><summary>Über diese Auswertung</summary>
+      <p class="small">Alle Angaben sind Hinweise aus der Vergangenheit, gekauft wird nichts. Getestet wird jede Regel nur mit Daten, die am jeweiligen Tag schon bekannt waren,
+        und nach Abzug der Gebühr (5 % im Fraktionshaus, 15 % im neutralen). Nicht enthalten sind die Einstellgebühr und die Frage, ob sich das Stück zum genannten Preis wirklich verkauft.
+        Wie viele Stück es zum gezeigten Preis gibt, wissen die Scans nicht: Sieh vor dem Kauf nach, wie viele unter der Kaufgrenze liegen.</p>
+      <p class="small dim">Scans ${stamp(lauf.von)} bis ${stamp(lauf.bis)} (${NUM.format(i.tage ?? 0)} Tage, ${NUM.format(lauf.scans)} Scans, ${NUM.format(i.gegenstaende ?? 0)} Gegenstände) ·
         ${NUM.format(i.gefunden ?? 0)} Kandidaten, ${NUM.format(i.nachFilter ?? 0)} nach Filtern · ${kosten}</p>
-      <p class="small dim" style="margin-bottom:0">Nur Hinweise, gekauft wird nichts. Backtest: die Regel jeweils nur aus früheren Tagen, Gebühr abgezogen
-        (5 % Fraktion, 15 % neutral), ohne Einstellgebühr; ob zum damaligen Tiefstpreis wirklich verkauft worden wäre, ist offen.</p>
-    </div>
-    <div class="grid section">${zeigen.map(musterKarte).join("") || '<p class="dim">Keine Muster in diesem Lauf.</p>'}</div>
-    ${versteckt ? `<p class="dim small">${versteckt} als Rauschen beurteilt, ausgeblendet.</p>` : ""}
-    ${lauf.pruefen?.length ? `<div class="section card"><h2>Weitere Prüfungen</h2><ul>${lauf.pruefen.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></div>` : ""}
-    ${i.marktTage?.length ? `<div class="section card"><h2>Marktweite Tage</h2><ul>${i.marktTage.map((t) =>
-      `<li>${esc(t.datum)} (${esc(t.wochentag)}), ${esc(HOUSE_NAME[t.haus] || t.haus)}: ${change(1 + t.abweichung, 1)} bei ${NUM.format(t.gegenstaende)} Gegenständen</li>`).join("")}</ul></div>` : ""}`;
-  $("#lauf").addEventListener("change", (ev) => { musterState.lauf = Number(ev.target.value); pageMuster().catch(() => {}); });
-  $("#rauschen").addEventListener("change", (ev) => { musterState.rauschen = ev.target.checked; pageMuster().catch(() => {}); });
+      ${i.marktTage?.length ? `<p class="small dim">Tage, an denen fast alles anders kostete: ${i.marktTage.map((t) => `${esc(t.datum)} ${esc(HOUSE_NAME[t.haus] || t.haus)} ${change(1 + t.abweichung, 1)}`).join(", ")}</p>` : ""}
+      <label class="small dim">Früherer Lauf <select id="lauf">${data.laeufe.map((l) => `<option value="${l.id}" ${l.id === lauf.id ? "selected" : ""}>${stamp(l.at)} · ${esc(STATUS[l.status] || l.status)} · ${l.muster}</option>`).join("")}</select></label>
+    </details>`;
+  const zeige = (id) => { musterState.lauf = Number(id); pageMuster().catch(() => {}); };
+  $("#lauf").addEventListener("change", (ev) => zeige(ev.target.value));
+  for (const b of view.querySelectorAll("[data-lauf]")) b.addEventListener("click", () => zeige(b.dataset.lauf));
 }
 
-// Auf der Seite eines Gegenstands: seine Muster aus dem neuesten Lauf, der welche hat (still, wenn es keine gibt).
+// Auf der Seite eines Gegenstands: seine Muster aus dem neuesten Lauf (still, wenn es keine gibt).
 async function itemMuster(id, box) {
   try {
-    const { muster } = await api(`/api/muster?item=${id}`);
+    const { muster, jetzt } = await api(`/api/muster?item=${id}`);
     if (!muster.length) return;
+    const neu = muster.filter((m) => m.daten.preise), alt = muster.filter((m) => !m.daten.preise);
     box.innerHTML = `<h2>Muster <span class="dim small">(${stamp(muster[0].at)}, <a href="#/muster">alle</a>)</span></h2>
-      <ul>${muster.map((m) => `<li>${esc(regelText(m))}${m.urteil ? ` · <span class="badge u-${esc(m.urteil)}">${esc(URTEIL[m.urteil] || m.urteil)}</span>` : ""}
-        ${m.handlung ? `<div class="small dim">${esc(m.handlung)}</div>` : ""}</li>`).join("")}</ul>`;
+      ${neu.length ? `<div class="m-liste">${neu.map((m) => musterZeile(mitPreisen(m, jetztFrisch(jetzt, m.at).jetzt), ART[m.art] || m.art)).join("")}</div>` : ""}
+      ${alt.length ? `<ul>${alt.map((m) => `<li>${esc(regelText(m))}${m.urteil ? ` · <span class="badge u-${esc(m.urteil)}">${esc(URTEIL[m.urteil] || m.urteil)}</span>` : ""}
+        ${m.handlung ? `<div class="small dim">${esc(m.handlung)}</div>` : ""}</li>`).join("")}</ul>` : ""}`;
     box.hidden = false;
   } catch {
     /* ohne Muster bleibt die Seite, wie sie ist */

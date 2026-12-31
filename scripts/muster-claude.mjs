@@ -1,12 +1,18 @@
 // Musterauswertung, der Teil mit Claude: ein Aufruf der Messages-API mit den Kandidaten aus src/muster.js. Claude
-// beurteilt, erklärt und ordnet sie, sortiert Rauschen aus und schlägt weitere Prüfungen vor; die Antwort ist JSON
-// nach SCHEMA (structured outputs). Benutzt von scripts/muster-analyse.mjs.
+// beurteilt und ordnet sie, sortiert Rauschen aus und nennt das Risiko; die Antwort ist JSON nach SCHEMA (structured
+// outputs). Was zu tun ist (Preise, Häuser, Uhrzeiten), schreibt nicht Claude, sondern die Seite aus den gerechneten
+// Zahlen: Das ist immer gleich aufgebaut, kann nicht danebenliegen und spart Ausgabe. Benutzt von scripts/muster-analyse.mjs.
 //
 // Kosten: hart begrenzt, bevor etwas abgeschickt wird. Die Eingabe wird gezählt (count_tokens), die Ausgabe ist durch
 // max_tokens begrenzt (Denken zählt mit), und weil eine abgelehnte Anfrage serverseitig noch einmal auf einem
 // Ersatzmodell laufen kann (fallbacks), zählt der schlimmste Fall doppelt. Passt das nicht unter maxKosten (je Lauf)
 // und unter das, was von monatMax in den letzten 30 Tagen übrig ist, werden Kandidaten weggelassen (die schwächsten
 // zuerst) und, wenn auch das nicht reicht, gar nichts geschickt.
+//
+// Abgeschnitten (stop_reason max_tokens): Bis 12/2026 gingen 40 Kandidaten mit langen Texten hinaus; Antwort und Denken
+// brauchten 13.500 bis über 16.000 Token bei einer Grenze von 16.000, und 7 von 10 Läufen scheiterten. Jetzt sind es
+// höchstens 24 mit kurzen Texten bei 24.000, und eine abgeschnittene Antwort wird einmal mit der besseren Hälfte der
+// Kandidaten wiederholt, wenn das Budget des Laufs dafür noch reicht.
 //
 // Zugang: ANTHROPIC_API_KEY aus der Umgebung (auf dem Server in /etc/wow-auktionen.env), gelesen vom SDK selbst. Der
 // Schlüssel erscheint in keiner Ausgabe.
@@ -22,8 +28,9 @@ export const MODELL = "claude-sonnet-5-5";
 export const FALLBACK_BETA = "server-side-fallback-2026-07-01";
 // Zuschlag auf die gezählte Eingabe (das Schema, falls count_tokens es nicht ganz mitzählt).
 const EINGABE_ZUSCHLAG = 1.1;
-const MAX_TOKENS = 16000;
+export const MAX_TOKENS = 24000;
 const MIN_TOKENS = 4000;
+const VERSUCHE = 2;
 
 export const URTEILE = ["stark", "mittel", "schwach", "rauschen"];
 export const SCHEMA = {
@@ -38,41 +45,38 @@ export const SCHEMA = {
           id: { type: "string" },
           urteil: { type: "string", enum: URTEILE },
           rang: { type: "integer" },
-          titel: { type: "string" },
-          erklaerung: { type: "string" },
-          handlung: { type: "string" },
+          einschaetzung: { type: "string" },
           risiko: { type: "string" },
         },
-        required: ["id", "urteil", "rang", "titel", "erklaerung", "handlung", "risiko"],
+        required: ["id", "urteil", "rang", "einschaetzung", "risiko"],
         additionalProperties: false,
       },
     },
-    pruefen: { type: "array", items: { type: "string" } },
   },
-  required: ["zusammenfassung", "bewertungen", "pruefen"],
+  required: ["zusammenfassung", "bewertungen"],
   additionalProperties: false,
 };
 
-export const SYSTEM = `Du prüfst Muster im Auktionshaus von World of Warcraft: Forever (Regeln wie WoW Classic) für einen einzelnen Spieler, der nebenbei handelt. Er kauft und verkauft immer selbst im Spiel; die Ergebnisse erscheinen nur als Hinweise auf seiner Webseite und im Addon.
+export const SYSTEM = `Du prüfst Handelsmuster im Auktionshaus von World of Warcraft: Forever (Regeln wie WoW Classic) für einen einzelnen Spieler. Er schaut unregelmäßig ins Auktionshaus, an manchen Tagen gar nicht, und kann es nicht stundenlang beobachten. Er kauft und verkauft immer selbst im Spiel; die Ergebnisse sind nur Hinweise auf seiner Webseite und im Addon.
 
-Die Kandidaten hat ein Programm aus stündlichen Scans der drei Häuser (Allianz, Horde, neutral) berechnet:
-- wochentag: an einem Wochentag (Berliner Zeit) billig, an einem anderen teuer. profil = Preis je Wochentag (Mo bis So) relativ zum Wochenumfeld.
-- uhrzeit: zu einer Stunde billig, zu einer anderen teuer. profil = Preis je Stunde (0 bis 23 Uhr) relativ zum Tagesumfeld.
-- haeuser: in einem Haus dauerhaft billiger als im anderen; traegt = Anteil der Tage, an denen die Spanne nach Gebühr positiv war. Ein Charakter kann ein Fraktionshaus und das neutrale Haus nutzen.
-- einbruch: der Tiefstpreis fiel unter einen Anteil (regel.unter) des Üblichen der Vortage; gekauft im Einbruch, verkauft 24 bis 48 Stunden später.
-- nachfrage: wann Käufer zugreifen (Stück, die mit langer Restzeit binnen einer Stunde verschwanden, gekauft oder zurückgezogen); ohne Backtest.
+Ein Programm hat die Kandidaten aus stündlichen Scans berechnet und geprüft:
+- haeuser: in einem Haus dauerhaft billiger als im anderen. Kaufen und Verkaufen gehen zu jeder Zeit. traegt = Anteil der Tage, an denen die Spanne nach Gebühr positiv war.
+- grenze: beim Reinschauen kaufen, wenn der Preis höchstens kaufenBis_g ist, bei einem späteren Besuch verkaufen, sobald er mindestens regel.verkaufAb_g ist (dann bleiben 10 %), spätestens nach regel.maxTage Tagen zum Preis des Tages. erreicht = an wie vielen der letzten Tage der Preis so tief war und wie viele Stunden am Stück. haltenTage = übliche Zeit bis zum Verkauf.
+- wochentag: an einem Wochentag billig, an einem anderen teuer (Berliner Zeit).
+- uhrzeit: in einem Fenster von vier Stunden billig, in einem anderen teuer (Berliner Zeit). Verlangt zwei Besuche zu festen Zeiten.
 - effekt: erwarteter Vorteil nach der Gebühr des Verkaufshauses (5 % Fraktion, 15 % neutral) als Anteil (0.12 = 12 %).
-- backtest: walk-forward; die Regel wurde jeweils nur aus früheren Tagen gewählt. handel = Zahl der Käufe, gewonnen = davon mit Gewinn, schnittGewinn_g = mittlerer Gewinn je Stück in Gold nach Gebühr. Ohne Einstellgebühr und unter der Annahme, dass zum damaligen Tiefstpreis verkauft wird.
-- liquiditaet: stueck und angebote im Median, wegProTag = geschätzte Stück, die je Tag gekauft (oder zurückgezogen) wurden (null, solange es dafür noch keine Daten gibt). Bei haeuser gilt liquiditaet für das Kaufhaus und liquiditaetVerkauf ebenso für das Verkaufshaus; die dünnere Seite begrenzt, was sich handeln lässt.
-- tage = Tage mit Daten. Wenige Tage oder wenige Käufe heißen: unsicher.
+- preise: kaufenBis_g = höchster sinnvoller Kaufpreis, verkaufen_g = erwarteter Verkaufspreis, ueblich_g = heute üblicher Preis am Kaufort, alles je Stück in Gold.
+- backtest: walk-forward; die Regel wurde jeweils nur aus früheren Tagen gewählt. handel = Käufe, quote = Anteil mit Gewinn, schnittRendite = mittlerer Gewinn nach Gebühr als Anteil, zuletzt = dasselbe nur für die letzten 7 Tage. Ohne Einstellgebühr und unter der Annahme, dass zum damaligen Tiefstpreis verkauft wird.
+- umsatz: angebote im Median, wegProTag = geschätzte Stück, die je Tag gekauft (oder zurückgezogen) wurden. Bei haeuser zählt vor allem umsatzVerkauf. menge = Stück je Tag, die das Programm einem Spieler zutraut; gewinn_g = was zu den heutigen Preisen je Stück nach Gebühr bleibt.
+- frueher: Urteile über dasselbe Muster aus früheren Läufen; gesehen = in wie vielen der letzten Läufe es vorkam. Ein Urteil nur ändern, wenn die Zahlen es verlangen.
+- kontext.trend: wie sich der ganze Markt eines Hauses in einer Woche bewegt hat. In einem fallenden Markt sind grenze-Käufe riskant.
 
-Deine Aufgabe:
-1. Beurteile jeden Kandidaten: stark (klar, wiederholt, genug Menge), mittel, schwach, oder rauschen (Zufall, zu wenige Tage oder Käufe, Gewinn nur aus einzelnen Ausreißern, zu wenig Menge oder Gold, Spielmechanik spricht dagegen). Sei streng; mit wenigen Tagen ist fast alles schwach oder rauschen.
-2. Gib jedem einen Rang (1 = am lohnendsten), einen kurzen Titel mit dem Gegenstand, eine Erklärung in ein bis drei Sätzen, die konkrete Handlung (zum Beispiel "Mo/Di früh kaufen, Sa abends einstellen") und das größte Risiko.
-3. Schreibe Deutsch, sachlich, ohne Anrede (kein du, Sie oder Ihr). Beträge in Gold, Silber, Kupfer (1 g = 100 s = 10.000 c).
-4. Unter pruefen: höchstens fünf weitere Prüfungen, die die Daten noch nicht zeigen, aber nützen würden.
-5. zusammenfassung: zwei bis vier Sätze zum Gesamtbild und dazu, wie belastbar es ist.
-Bewerte genau die Kandidaten mit ihrer id; erfinde keine neuen.`;
+Aufgabe:
+1. Beurteile jeden Kandidaten: stark (klar, wiederholt, auch zuletzt, genug Umsatz am Verkaufsort), mittel, schwach, oder rauschen (Zufall, Einzelangebote, unglaubwürdige Preise, zu wenig Umsatz oder Gold, Spielmechanik spricht dagegen). Sei streng, vor allem bei Spannen über 100 %: Oft steht der hohe Preis nur da und niemand zahlt ihn.
+2. rang: 1 = für diesen Spieler am lohnendsten. Was ohne feste Zeiten geht, ist für ihn mehr wert als gleich viel Gewinn zu festen Uhrzeiten.
+3. einschaetzung: ein bis zwei kurze Sätze, warum das Urteil so ausfällt. Kauf- und Verkaufspreise, Häuser und Zeiten nicht wiederholen, sie stehen schon daneben. risiko: ein kurzer Satz.
+4. zusammenfassung: höchstens drei Sätze. Was lohnt sich gerade am ehesten, und wie belastbar ist es?
+Schreibe einfaches, klares Deutsch ohne Fachwörter wie Backtest, Median oder walk-forward und ohne Anrede. Bewerte genau die Kandidaten mit ihrer id; erfinde keine neuen.`;
 
 // Kosten einer Antwort in Dollar aus usage (bei einem Ersatzmodell je Durchgang, sonst gesamt).
 export function kostenAus(usage, modell) {
@@ -98,16 +102,19 @@ export function passendeTokens(eingabe, budget, modell) {
 // Was Claude über einen Kandidaten liest: knapp, Preise in Gold.
 const gold = (c) => (Number.isFinite(c) ? Math.round(c) / 10000 : null);
 export function fuerClaude(k, name) {
-  const bt = k.backtest && {
-    handel: k.backtest.handel, gewonnen: k.backtest.gewonnen,
-    schnittGewinn_g: gold(k.backtest.schnittGewinn), medianGewinn_g: gold(k.backtest.medianGewinn), schnittRendite: k.backtest.schnittRendite,
-  };
-  const out = { id: k.id, art: k.art, gegenstand: name || `Gegenstand ${k.item}`, haus: k.haus, preis_g: gold(k.preis), tage: k.tage,
-    effekt: k.effekt, regel: k.regel, backtest: bt, liquiditaet: k.liquiditaet };
-  if (k.profil) out.profil = k.profil;
+  const bt = k.backtest;
+  const umsatz = (l) => ({ angebote: l.angebote, wegProTag: l.wegProTag });
+  const out = { id: k.id, art: k.art, gegenstand: name || `Gegenstand ${k.item}`, haus: k.haus, tage: k.tage, effekt: k.effekt, regel: k.regel,
+    preise: { kaufenBis_g: gold(k.preise?.kaufenBis), verkaufen_g: gold(k.preise?.verkaufen), ueblich_g: gold(k.preise?.ueblich) },
+    backtest: bt && { handel: bt.handel, quote: bt.quote, schnittRendite: bt.schnittRendite, schnittGewinn_g: gold(bt.schnittGewinn),
+      zuletzt: { handel: bt.zuletzt?.handel, schnittRendite: bt.zuletzt?.schnittRendite } },
+    umsatz: umsatz(k.liquiditaet), menge: k.menge, gewinn_g: gold(k.gewinn) };
+  if (k.art === "grenze") out.regel = { maxTage: k.regel.maxTage, verkaufAb_g: gold(k.regel.verkaufAb) };
   if (k.traegt != null) out.traegt = k.traegt;
-  if (k.einbrueche != null) { out.einbrueche = k.einbrueche; out.proWochentag = k.proWochentag; }
-  if (k.liquiditaetVerkauf) out.liquiditaetVerkauf = k.liquiditaetVerkauf;
+  if (k.erreicht) { out.erreicht = { tage: k.erreicht.tage, von: k.erreicht.von, stunden: k.erreicht.stunden }; out.haltenTage = k.haltenTage; }
+  if (k.liquiditaetVerkauf) out.umsatzVerkauf = umsatz(k.liquiditaetVerkauf);
+  if (k.frueher?.length) out.frueher = k.frueher;
+  if (k.gesehen) out.gesehen = k.gesehen;
   return out;
 }
 
@@ -125,19 +132,63 @@ export function pruefeAntwort(json, kandidaten) {
   for (const b of json.bewertungen) {
     if (!b || !ids.has(b.id) || gesehen.has(b.id) || !URTEILE.includes(b.urteil)) continue;
     gesehen.add(b.id);
-    bewertungen.push({ id: b.id, urteil: b.urteil, rang: Number.isSafeInteger(b.rang) ? b.rang : 999, titel: text(b.titel, 120),
-      erklaerung: text(b.erklaerung, 700), handlung: text(b.handlung, 240), risiko: text(b.risiko, 300) });
+    bewertungen.push({ id: b.id, urteil: b.urteil, rang: Number.isSafeInteger(b.rang) ? b.rang : 999,
+      einschaetzung: text(b.einschaetzung, 500), risiko: text(b.risiko, 300) });
   }
-  return { zusammenfassung: text(json.zusammenfassung, 1200), bewertungen,
-    pruefen: Array.isArray(json.pruefen) ? json.pruefen.map((p) => text(p, 300)).filter(Boolean).slice(0, 5) : [] };
+  if (!bewertungen.length && ids.size) throw new Error("Antwort ohne ein einziges Urteil");
+  return { zusammenfassung: text(json.zusammenfassung, 1200), bewertungen };
 }
 
 // Der Aufruf. client: ein Anthropic-Client (oder im Test ein nachgebauter mit messages.countTokens und
-// beta.messages.create). bisher: Kosten der letzten 30 Tage in Dollar.
-// Gibt { status, modell, kosten, schlimmsterFall, usage, gesendet, ergebnis | grund } zurück:
+// beta.messages.stream). bisher: Kosten der letzten 30 Tage in Dollar.
+// Gibt { status, modell, kosten, schlimmsterFall, usage, gesendet, versuche, ergebnis | grund } zurück:
 //   status "ok", "budget" (nichts geschickt), "abgelehnt" (refusal), "fehler", "trocken" (nurZaehlen).
+// kosten und usage sind die Summe aller Versuche; auch zusammen bleiben sie unter maxKosten. Einen zweiten Versuch gibt
+// es nach einer abgeschnittenen Antwort (mit der besseren Hälfte) und nach einer abgewiesenen Anfrage (überlastet, 429
+// oder 5xx: nichts berechnet; nach pause Millisekunden mit denselben Kandidaten).
 // nurZaehlen: alles bis auf den eigentlichen Aufruf (für --trocken); gibt dann status "trocken" zurück.
-export async function bewerten({ client, kandidaten, kontext, namen, modell = MODELL, maxKosten = 0.6, monatMax = 10, bisher = 0, effort = null, nurZaehlen = false, log = () => {} }) {
+export async function bewerten({ kandidaten, monatMax = 10, bisher = 0, maxKosten = 0.6, pause = 20000, log = () => {}, ...rest }) {
+  let liste = kandidaten.slice(), kosten = 0, usage = null, r;
+  for (let versuch = 1; ; versuch++) {
+    let neu;
+    try {
+      neu = await einAufruf({ ...rest, kandidaten: liste, monatMax, bisher: bisher + kosten, maxKosten: maxKosten - kosten, log });
+    } catch (err) {
+      // Schon das Zählen scheiterte. Beim zweiten Versuch darf das die Kosten des ersten nicht verschlucken.
+      if (versuch === 1) throw err;
+      return { ...r, grund: `${r.grund}; der zweite Versuch kam nicht zustande (${fehlerText(err)})` };
+    }
+    // Reicht das Budget nicht für den zweiten Versuch, bleibt es beim Fehler des ersten.
+    if (versuch > 1 && neu.status === "budget") return { ...r, grund: `${r.grund}; für einen zweiten Versuch reichte das Budget nicht` };
+    kosten += neu.kosten;
+    if (neu.usage) usage = { ein: (usage?.ein ?? 0) + neu.usage.ein, aus: (usage?.aus ?? 0) + neu.usage.aus };
+    r = { ...neu, kosten, versuche: versuch, ...(usage ? { usage } : {}) };
+    if (versuch >= VERSUCHE) return r;
+    if (neu.abgewiesen) {
+      log(`Claude: ${neu.grund}, zweiter Versuch in ${Math.round(pause / 1000)} Sekunden`);
+      await new Promise((fertig) => setTimeout(fertig, pause));
+    } else if (neu.abgeschnitten && liste.length > 1) {
+      liste = liste.slice(0, Math.ceil(neu.gesendet / 2));
+      log(`Claude: ${neu.grund}, zweiter Versuch mit ${liste.length} Kandidaten`);
+    } else return r;
+  }
+}
+
+const fehlerText = (err) => `${err?.status ? `HTTP ${err.status}` : err?.name || "Fehler"}: ${String(err?.message || err).slice(0, 300)}`;
+
+// Der Text der Antwort. Hat unterwegs ein Ersatzmodell übernommen, steht vor dem Block „fallback“ der angefangene Text des
+// ersten Modells: Es gilt, was danach kommt; ergibt das allein kein JSON, setzte es den Anfang fort.
+function antwortJson(content = []) {
+  const text = (bloecke) => bloecke.filter((b) => b.type === "text").map((b) => b.text).join("");
+  for (const teil of [content.slice(content.findLastIndex((b) => b.type === "fallback") + 1), content]) {
+    try {
+      return JSON.parse(text(teil));
+    } catch { /* weiter */ }
+  }
+  return undefined;
+}
+
+async function einAufruf({ client, kandidaten, kontext, namen, modell = MODELL, maxKosten, monatMax, bisher, effort = null, nurZaehlen = false, log }) {
   if (!PREISE[modell]) return { status: "fehler", modell, kosten: 0, gesendet: 0, grund: `kein Preis für ${modell} hinterlegt (PREISE in scripts/muster-claude.mjs)` };
   const budget = Math.min(maxKosten, monatMax - bisher);
   if (!(budget > 0)) return { status: "budget", modell, kosten: 0, gesendet: 0, grund: `Monatsbudget erreicht (${bisher.toFixed(2)} von ${monatMax} $ in 30 Tagen)` };
@@ -156,7 +207,8 @@ export async function bewerten({ client, kandidaten, kontext, namen, modell = MO
   if (nurZaehlen) return { status: "trocken", modell, kosten: 0, schlimmsterFall: grenze, eingabe, maxTokens, gesendet: liste.length };
   let antwort;
   try {
-    antwort = await client.beta.messages.create({
+    // Als Stream, damit eine lange Antwort nicht an einer Zeitgrenze für die ganze Anfrage scheitert.
+    antwort = await client.beta.messages.stream({
       model: modell,
       max_tokens: maxTokens,
       system: SYSTEM,
@@ -164,14 +216,14 @@ export async function bewerten({ client, kandidaten, kontext, namen, modell = MO
       output_config,
       betas: [FALLBACK_BETA],
       fallbacks: "default",
-    });
+      // Nie von selbst wiederholen: Jede Anfrage kann etwas kosten, gezählt würde nur die letzte (siehe bewerten).
+    }, { maxRetries: 0 }).finalMessage();
   } catch (err) {
     // Typ und Status nennen, nie Kopfzeilen (dort stünde der Schlüssel). Mit einer HTTP-Antwort wurde die Anfrage
     // abgewiesen und nicht berechnet; ohne (Zeitüberschreitung, Verbindung weg) ist das unbekannt, dann zählt der
     // schlimmste Fall fürs Monatsbudget.
-    const status = err?.status ? `HTTP ${err.status}` : err?.name || "Fehler";
     return { status: "fehler", modell, kosten: err?.status ? 0 : grenze, kostenGeschaetzt: !err?.status, schlimmsterFall: grenze,
-      gesendet: liste.length, grund: `${status}: ${String(err?.message || err).slice(0, 300)}` };
+      gesendet: liste.length, abgewiesen: err?.status === 429 || err?.status >= 500, grund: fehlerText(err) };
   }
   const kosten = kostenAus(antwort.usage, modell);
   const usage = { ein: antwort.usage?.input_tokens ?? 0, aus: antwort.usage?.output_tokens ?? 0 };
@@ -179,14 +231,11 @@ export async function bewerten({ client, kandidaten, kontext, namen, modell = MO
   if (antwort.stop_reason === "refusal") {
     return { status: "abgelehnt", ...basis, grund: `abgelehnt (${antwort.stop_details?.category ?? "ohne Kategorie"})` };
   }
-  if (antwort.stop_reason === "max_tokens") return { status: "fehler", ...basis, grund: "Antwort bei max_tokens abgeschnitten" };
-  const textBlock = (antwort.content || []).find((b) => b.type === "text");
-  let json;
-  try {
-    json = JSON.parse(textBlock?.text ?? "");
-  } catch {
-    return { status: "fehler", ...basis, grund: "Antwort ist kein JSON" };
+  if (antwort.stop_reason === "max_tokens") {
+    return { status: "fehler", ...basis, abgeschnitten: true, grund: `Antwort zu lang, bei ${maxTokens} Token abgeschnitten` };
   }
+  const json = antwortJson(antwort.content);
+  if (json === undefined) return { status: "fehler", ...basis, grund: "Antwort ist kein JSON" };
   try {
     return { status: "ok", ...basis, ergebnis: pruefeAntwort(json, liste) };
   } catch (err) {
@@ -194,8 +243,9 @@ export async function bewerten({ client, kandidaten, kontext, namen, modell = MO
   }
 }
 
-// Der echte Client, erst hier geladen: Abruf, Server und Tests ohne Claude brauchen das SDK nicht.
+// Der echte Client, erst hier geladen: Abruf, Server und Tests ohne Claude brauchen das SDK nicht. maxRetries gilt nur
+// fürs Zählen (kostenlos); der Aufruf selbst schaltet es ab.
 export async function echterClient() {
   const { default: Anthropic } = await import("@anthropic-ai/sdk");
-  return new Anthropic({ maxRetries: 1, timeout: 5 * 60 * 1000 });
+  return new Anthropic({ maxRetries: 1, timeout: 10 * 60 * 1000 });
 }
