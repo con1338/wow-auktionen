@@ -2,15 +2,15 @@
 // eingebauten Mustern und einem Gegenstand, der nur rauscht. Benutzt von tests/muster.test.mjs.
 //
 //   1001 Wochentag   Horde, Mo/Di 15 % billiger, Sa 20 % teurer, dazu ein leichter Aufwärtstrend; Käufer abends 18–22 Uhr
-//   1002 Uhrzeit     Horde, um 5 Uhr 15 % billiger, um 20 Uhr 20 % teurer
+//   1002 Uhrzeit     Horde, von 4 bis 8 Uhr 15 % billiger, von 18 bis 22 Uhr 20 % teurer
 //   1003 Häuser      im neutralen Haus 2 g, bei der Horde 3 g (kaufen neutral, verkaufen Horde lohnt; umgekehrt nicht)
-//   1004 Einbruch    Horde, alle 5 Tage für 3 Stunden auf die Hälfte (jedes Mal zu einer anderen Stunde)
+//   1004 Preisgrenze Horde, jeden 4. Tag 20 Stunden lang auf 60 %
 //   1005 Rauschen    Horde, jede Stunde zufällig ±10 %, Käufer gleichmäßig über den Tag
 // Die Stunde jedes Scans ist :37 (wie Blizzards neuer Stand); Berliner Zeit.
 
 export const HORDE = { key: "Forever-PvE - Horde", kind: "Horde" };
 export const NEUTRAL = { key: "Forever-PvE - Neutral", kind: "Neutral" };
-export const NAMEN = { 1001: "Wochentagskraut", 1002: "Stundenerz", 1003: "Häuserleder", 1004: "Einbruchsstoff", 1005: "Rauschstaub" };
+export const NAMEN = { 1001: "Wochentagskraut", 1002: "Stundenerz", 1003: "Häuserleder", 1004: "Grenzstoff", 1005: "Rauschstaub" };
 // Montag, 2.11.2026, 0:37 Uhr in Berlin (UTC+1).
 export const START = Date.UTC(2026, 10, 1, 23, 37) / 1000;
 
@@ -54,7 +54,7 @@ export function beispielScans({ tage = 35, seed = 7, mitFluss = true, luecken = 
     horde.push([1001, NAMEN[1001], 1, wackeln(50000 * wtFaktor * (1 + 0.003 * tag), 0.01), 200, 30]);
     flussH.push([1001, stunde >= 18 && stunde < 22 ? 20 : 1, 3]);
     // 1002: Uhrzeit
-    const hFaktor = stunde === 5 ? 0.85 : stunde === 20 ? 1.2 : 1;
+    const hFaktor = stunde >= 4 && stunde < 8 ? 0.85 : stunde >= 18 && stunde < 22 ? 1.2 : 1;
     horde.push([1002, NAMEN[1002], 1, wackeln(20000 * hFaktor, 0.01), 300, 40]);
     flussH.push([1002, 3, 3]);
     // 1003: Häuser
@@ -62,10 +62,10 @@ export function beispielScans({ tage = 35, seed = 7, mitFluss = true, luecken = 
     neutral.push([1003, NAMEN[1003], 1, wackeln(20000, 0.02), 80, 20]);
     flussH.push([1003, 2, 2]);
     flussN.push([1003, 2, 2]);
-    // 1004: Einbruch alle 5 Tage ab Tag 4, drei Stunden lang, jedes Mal zu einer anderen Stunde
-    const einbruch = tag >= 4 && tag % 5 === 4 && stunde >= (tag % 11) + 4 && stunde < (tag % 11) + 7;
-    horde.push([1004, NAMEN[1004], 2, wackeln(einbruch ? 20000 : 40000, 0.01), einbruch ? 60 : 120, 25]);
-    flussH.push([1004, 2, 2]);
+    // 1004: jeden 4. Tag 20 Stunden lang billig (immer derselbe Preis, wie ein Angebot, das stehen bleibt)
+    const billig = tag % 4 === 3 && stunde < 20;
+    horde.push([1004, NAMEN[1004], 2, billig ? 24000 : wackeln(40000, 0.01), billig ? 60 : 120, 25]);
+    flussH.push([1004, 4, 4]);
     // 1005: nur Rauschen
     horde.push([1005, NAMEN[1005], 1, wackeln(30000, 0.1), 150, 30]);
     flussH.push([1005, 2, 2]);

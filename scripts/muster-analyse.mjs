@@ -7,32 +7,38 @@
 //   weitere Schalter:
 //     --db <datei>              Datenbank (sonst DB_PATH oder /var/lib/wow-auktionen/auktionen.db)
 //     --tage <n>                wie viele Tage zurück (sonst MUSTER_TAGE oder 91)
-//     --max-gegenstaende <n>    je Haus die n umsatzstärksten Gegenstände (sonst 200)
-//     --wenig-daten             kleinere Schwellen für die ersten Tage (Wochentag ab 7 statt 14 Tagen)
+//     --haeuser <liste>         nur diese Häuser (sonst MUSTER_HAEUSER oder Horde,Neutral; auch Alliance)
+//     --max-gegenstaende <n>    je Haus die n umsatzstärksten Gegenstände (sonst 200), dazu bis zu 150 Spannen je Richtung
+//     --wenig-daten             kleinere Schwellen für die ersten Tage (Wochentag ab 14 statt 28 Tagen)
 //     --ohne-claude             nur rechnen und speichern, kein Aufruf
 //     --trocken                 rechnen, Token zählen und den schlimmsten Fall zeigen; nichts schicken, nichts speichern
 //     --bericht <datei.md>      den Lauf als Markdown schreiben
 //     --json <datei.json>       den Lauf als JSON schreiben
 //
 // Umgebung: ANTHROPIC_API_KEY (auf dem Server in /etc/wow-auktionen.env; erscheint in keiner Ausgabe),
-//   MUSTER_MODELL (claude-sonnet-5-5), MUSTER_MAX_KOSTEN (0.60 $ je Lauf), MUSTER_MONAT_MAX (10 $ in 30 Tagen).
+//   MUSTER_MODELL (claude-sonnet-5-5), MUSTER_MAX_KOSTEN (0.60 $ je Lauf), MUSTER_MONAT_MAX (10 $ in 30 Tagen), MUSTER_HAEUSER.
 // Node 22.13 oder neuer; braucht @anthropic-ai/sdk (npm ci --omit=dev) nur für den Aufruf.
 
 import { DatabaseSync } from "node:sqlite";
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { SCHEMA } from "../src/worker.js";
-import { Verlauf, kandidaten, marktTage, median, berlinZeit, wochentagName, GEBUEHR } from "../src/muster.js";
+import { Verlauf, kandidaten, marktTage, marktTrend, median, berlinZeit, wochentagName, hausPaare, GEBUEHR, STANDARD } from "../src/muster.js";
 import { bewerten, echterClient, MODELL, PREISE } from "./muster-claude.mjs";
 
 export const BEHALTEN_LAEUFE = 60;
+export const HAEUSER = ["Horde", "Neutral"]; // die Häuser, in denen gehandelt wird
+const WENIG_DATEN = { wochentagTage: 14, uhrzeitTage: 5, haeuserTage: 3, grenzeTage: 8 };
 const TAG = 86400;
+
+const tageszeilen = (db, houses, nach, bis) => db.prepare(`SELECT item, house, day, low, last, offers FROM daily
+  WHERE day > ? AND day <= ? AND house IN (${houses.map(() => "?").join(",")})`).all(nach, bis, ...houses.map((h) => h.id));
 
 // Welche Gegenstände sich lohnen: aus daily der letzten fensterTage je Haus die, die an mindestens 60 % der Tage
 // da waren, mit mindestens 3 Angeboten und 1 Silber im Median; davon die maxJeHaus mit dem größten Preis × Angebote.
 // Ein Gegenstand, der in einem Haus gewählt ist, wird in allen Häusern gesammelt (für die Spanne zwischen Häusern).
-export function waehleGegenstaende(db, { bisTag, fensterTage = 28, maxJeHaus = 200 }) {
-  const zeilen = db.prepare("SELECT item, house, day, low, offers FROM daily WHERE day > ? AND day <= ?").all(bisTag - fensterTage, bisTag);
+export function waehleGegenstaende(db, { bisTag, houses, fensterTage = 28, maxJeHaus = 200 }) {
+  const zeilen = tageszeilen(db, houses, bisTag - fensterTage, bisTag);
   const proHaus = new Map();
   for (const z of zeilen) {
     let h = proHaus.get(z.house);
@@ -59,6 +65,60 @@ export function waehleGegenstaende(db, { bisTag, fensterTage = 28, maxJeHaus = 2
   return gewaehlt;
 }
 
+// Dazu die Spannen: Gegenstände, die in den letzten 14 Tagen in einem Haus meist deutlich billiger waren als im anderen
+// (letzter Preis des Tages, nach Gebühr). Sie sind oft klein (Rezepte, Tränke, Haustiere) und kämen nach Umsatz allein nie
+// in die Auswahl, halten aber am zuverlässigsten. Je Richtung die max mit dem größten Gewinn × Angebote der dünneren Seite.
+export function waehleSpannen(db, { bisTag, houses, fensterTage = 14, max = 150, minEffekt = STANDARD.minEffekt }) {
+  const proHaus = new Map(houses.map((h) => [h.id, new Map()]));
+  for (const z of tageszeilen(db, houses, bisTag - fensterTage, bisTag)) {
+    const items = proHaus.get(z.house);
+    if (!items.has(z.item)) items.set(z.item, { last: new Map(), offers: [] });
+    const it = items.get(z.item);
+    it.last.set(z.day, z.last);
+    it.offers.push(z.offers);
+  }
+  const gewaehlt = new Set();
+  for (const [a, b] of hausPaare(houses.map((house) => ({ house })))) {
+    const itemsB = proHaus.get(b.house.id), gebuehr = GEBUEHR[b.house.kind] ?? 0.05, liste = [];
+    for (const [id, x] of proHaus.get(a.house.id)) {
+      const y = itemsB.get(id);
+      if (!y) continue;
+      const tage = [...x.last].filter(([t]) => y.last.has(t)).map(([t, kauf]) => ({ kauf, gewinn: (y.last.get(t) - 1) * (1 - gebuehr) - kauf }));
+      const angebote = Math.min(median(x.offers), median(y.offers));
+      if (tage.length < 3 || angebote < 3) continue;
+      if (median(tage.map((t) => t.gewinn / t.kauf)) < minEffekt || tage.filter((t) => t.gewinn > 0).length < tage.length * 0.7) continue;
+      liste.push([id, median(tage.map((t) => t.gewinn)) * angebote]);
+    }
+    liste.sort((p, q) => q[1] - p[1]);
+    for (const [id] of liste.slice(0, max)) gewaehlt.add(id);
+  }
+  return gewaehlt;
+}
+
+// Was Claude früher über dieselben Muster sagte (id → ["23.12. mittel", …], die letzten drei Urteile) und in wie vielen
+// der letzten 10 Läufe sie vorkamen. Damit springt das Urteil nicht von Lauf zu Lauf.
+export function fruehereUrteile(db) {
+  const out = { urteile: new Map(), gesehen: new Map(), laeufe: 0 };
+  let zeilen;
+  try {
+    const ids = db.prepare("SELECT id FROM muster_laeufe WHERE scans > 0 ORDER BY id DESC LIMIT 10").all().map((r) => r.id);
+    out.laeufe = ids.length;
+    if (!ids.length) return out;
+    zeilen = db.prepare(`SELECT m.id, m.urteil, l.at FROM muster m JOIN muster_laeufe l ON l.id = m.lauf
+      WHERE m.lauf IN (${ids.map(() => "?").join(",")}) ORDER BY l.id DESC`).all(...ids);
+  } catch {
+    return out; // Tabelle fehlt (trocken an einer alten Datenbank)
+  }
+  for (const z of zeilen) {
+    out.gesehen.set(z.id, (out.gesehen.get(z.id) || 0) + 1);
+    if (!z.urteil) continue;
+    if (!out.urteile.has(z.id)) out.urteile.set(z.id, []);
+    if (out.urteile.get(z.id).length < 3) out.urteile.get(z.id).push(`${tagMonat(z.at)} ${z.urteil}`);
+  }
+  return out;
+}
+const tagMonat = (at) => new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", day: "2-digit", month: "2-digit" }).format(new Date(at * 1000));
+
 // Kosten der Läufe in den letzten 30 Tagen (für das Monatsbudget).
 export function kostenBisher(db, jetzt) {
   try {
@@ -75,16 +135,17 @@ const zahl = (v, fallback) => {
 
 // Ein Lauf. client: für Tests ein nachgebauter; sonst der echte (erst geladen, wenn er gebraucht wird).
 export async function analyse({
-  db, jetzt = Math.floor(Date.now() / 1000), tage = 91, maxJeHaus = 200, wenigDaten = false, ohneClaude = false, trocken = false,
+  db, jetzt = Math.floor(Date.now() / 1000), tage = 91, maxJeHaus = 200, haeuser = HAEUSER, wenigDaten = false, ohneClaude = false, trocken = false,
   client = null, modell = MODELL, maxKosten = 0.6, monatMax = 10, log = () => {},
 }) {
   if (!trocken) for (const sql of SCHEMA) db.exec(sql);
-  const houses = db.prepare("SELECT id, key, kind FROM houses ORDER BY kind <> 'Neutral', key").all();
+  const houses = db.prepare("SELECT id, key, kind FROM houses ORDER BY kind <> 'Neutral', key").all().filter((h) => haeuser.includes(h.kind));
+  if (!houses.length) throw new Error(`Keins der Häuser ${haeuser.join(", ")} in der Datenbank`);
   const letzte = db.prepare("SELECT max(at) AS at FROM scans").get().at;
   if (!letzte) throw new Error("Keine Scans in der Datenbank");
   const von = letzte - tage * TAG;
   const bisTag = berlinZeit(letzte).tag;
-  const items = waehleGegenstaende(db, { bisTag, maxJeHaus });
+  const items = new Set([...waehleGegenstaende(db, { bisTag, houses, maxJeHaus }), ...waehleSpannen(db, { bisTag, houses })]);
   log(`${items.size} Gegenstände, ${houses.length} Häuser, ab ${new Date(von * 1000).toISOString().slice(0, 10)}`);
 
   // Die Scans je Haus der Reihe nach; jeder wird gelesen und gleich wieder vergessen (je etwa 300 KB).
@@ -106,8 +167,7 @@ export async function analyse({
   }
   const tageMitDaten = new Set(verlaeufe.flatMap((v) => v.tag)).size;
   const erster = verlaeufe.length ? Math.min(...verlaeufe.map((v) => v.at[0])) : letzte;
-  const opt = wenigDaten ? { wochentagTage: 7, uhrzeitTage: 2, haeuserTage: 2, einbruchTage: 3, nachfrageTage: 1 } : {};
-  const k = kandidaten(verlaeufe, opt);
+  const k = kandidaten(verlaeufe, wenigDaten ? WENIG_DATEN : {});
   const markt = marktTage(verlaeufe);
   log(`${scans} Scans, ${tageMitDaten} Tage: ${k.gefunden} Kandidaten, ${k.nachFilter} nach Filtern, ${k.kandidaten.length} ausgewählt`);
 
@@ -116,10 +176,17 @@ export async function analyse({
     const ids = [...new Set(k.kandidaten.map((c) => c.item))];
     for (const r of db.prepare(`SELECT id, name FROM items WHERE id IN (${ids.map(() => "?").join(",")})`).all(...ids)) namen.set(r.id, r.name);
   }
+  const frueher = fruehereUrteile(db);
+  for (const c of k.kandidaten) {
+    if (frueher.urteile.has(c.id)) c.frueher = frueher.urteile.get(c.id);
+    if (frueher.laeufe) c.gesehen = `${frueher.gesehen.get(c.id) || 0} von ${frueher.laeufe}`;
+  }
+  const trend = marktTrend(verlaeufe);
   const kontext = {
     von: erster, bis: letzte, tage: tageMitDaten, scans,
     haeuser: verlaeufe.map((v) => ({ id: v.house.id, haus: v.house.kind, scans: v.scans })),
-    gebuehr: GEBUEHR,
+    gebuehr: Object.fromEntries(verlaeufe.map((v) => [v.house.kind, GEBUEHR[v.house.kind]])),
+    trend,
     marktTage: markt.slice(-10).map((m) => ({ ...m, datum: new Date(m.tag * TAG * 1000).toISOString().slice(0, 10), wochentag: wochentagName((((m.tag + 3) % 7) + 7) % 7) })),
   };
 
@@ -146,19 +213,20 @@ export async function analyse({
     const { id, art, house, item, platz, ...daten } = c;
     const b = urteil.get(id);
     return { id, art, house, item, name: namen.get(item) ?? null, platz, urteil: b?.urteil ?? null, rang: b?.rang ?? null,
-      titel: b?.titel ?? null, erklaerung: b?.erklaerung ?? null, handlung: b?.handlung ?? null, risiko: b?.risiko ?? null, daten };
+      titel: null, erklaerung: b?.einschaetzung ?? null, handlung: null, risiko: b?.risiko ?? null, daten };
   }).sort((a, b) => (a.rang ?? 1e9) - (b.rang ?? 1e9) || a.platz - b.platz);
 
   const info = {
     gegenstaende: items.size, gefunden: k.gefunden, nachFilter: k.nachFilter, weg: k.weg, gesendet: claude.gesendet ?? 0,
     schlimmsterFall: claude.schlimmsterFall ?? null, grund: claude.grund ?? null, bisher, monatMax, maxKosten,
-    kostenGeschaetzt: claude.kostenGeschaetzt || undefined, wenigDaten: wenigDaten || undefined, marktTage: kontext.marktTage,
-    tage: tageMitDaten,
+    kostenGeschaetzt: claude.kostenGeschaetzt || undefined, wenigDaten: wenigDaten || undefined, marktTage: kontext.marktTage, trend,
+    versuche: claude.versuche, tage: tageMitDaten, haeuser: verlaeufe.map((v) => v.house.kind),
+    wochentagAb: tageMitDaten < (wenigDaten ? WENIG_DATEN : STANDARD).wochentagTage ? (wenigDaten ? WENIG_DATEN : STANDARD).wochentagTage : undefined,
   };
   const lauf = {
     at: jetzt, von: erster, bis: letzte, scans, status: claude.status, modell: claude.status === "keine" || claude.status === "ohne-claude" ? null : claude.modell ?? modell,
     kosten: claude.kosten ?? 0, tokens_ein: claude.usage?.ein ?? null, tokens_aus: claude.usage?.aus ?? null,
-    zusammenfassung: claude.ergebnis?.zusammenfassung ?? null, pruefen: claude.ergebnis?.pruefen ?? [], info,
+    zusammenfassung: claude.ergebnis?.zusammenfassung ?? null, pruefen: [], info,
   };
   if (!trocken) lauf.id = speichern(db, lauf, muster);
   return { lauf, muster, claude };
@@ -177,9 +245,10 @@ export function speichern(db, lauf, muster) {
     for (const m of muster) {
       ins.run(id, m.id, m.art, m.house, m.item, m.platz, m.urteil, m.rang, m.titel, m.erklaerung, m.handlung, m.risiko, JSON.stringify(m.daten));
     }
-    const alt = `SELECT id FROM muster_laeufe ORDER BY id DESC LIMIT -1 OFFSET ${BEHALTEN_LAEUFE}`;
-    db.exec(`DELETE FROM muster WHERE lauf IN (${alt})`);
-    db.exec(`DELETE FROM muster_laeufe WHERE id IN (${alt})`);
+    // Läufe der letzten 31 Tage bleiben immer: Aus ihnen kommen die Kosten fürs Monatsbudget (kostenBisher).
+    const alt = `SELECT id FROM muster_laeufe WHERE at < ? AND id NOT IN (SELECT id FROM muster_laeufe ORDER BY id DESC LIMIT ${BEHALTEN_LAEUFE})`;
+    db.prepare(`DELETE FROM muster WHERE lauf IN (${alt})`).run(lauf.at - 31 * TAG);
+    db.prepare(`DELETE FROM muster_laeufe WHERE id IN (${alt})`).run(lauf.at - 31 * TAG);
     db.exec("COMMIT");
     return id;
   } catch (err) {
@@ -203,24 +272,29 @@ const HAUS = { Alliance: "Allianz", Horde: "Horde", Neutral: "neutral" };
 const datum = (at) => new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", dateStyle: "medium", timeStyle: "short" }).format(new Date(at * 1000));
 const zweistellig = (h) => `${String(h).padStart(2, "0")} Uhr`;
 
-// Die Regel als Satz, für Bericht und Seite (public/app.js hat dieselbe).
+// Die Regel als Satz, für den Bericht (public/app.js hat dieselbe). einbruch und nachfrage gibt es nur noch in alten Läufen.
 export function regelText(m) {
   const d = m.daten, r = d.regel, haus = HAUS[d.haus] ?? d.haus;
   switch (m.art) {
-    case "wochentag": return `${haus}: ${r.kauf} kaufen, ${r.verkauf} verkaufen`;
-    case "uhrzeit": return `${haus}: um ${zweistellig(r.kaufStunde)} kaufen, um ${zweistellig(r.verkaufStunde)} verkaufen`;
     case "haeuser": return `${HAUS[r.kaufHaus]} kaufen, ${HAUS[r.verkaufHaus]} verkaufen (Spanne an ${prozent(d.traegt)} der Tage)`;
+    case "grenze": return `${haus}: bis ${geld(d.preise.kaufenBis)} kaufen, ab ${geld(r.verkaufAb)} verkaufen`;
+    case "wochentag": return `${haus}: ${r.kauf} kaufen, ${r.verkauf} verkaufen`;
+    case "uhrzeit": return r.kaufBis == null ? `${haus}: um ${zweistellig(r.kaufStunde)} kaufen, um ${zweistellig(r.verkaufStunde)} verkaufen`
+      : `${haus}: ${r.kaufStunde}–${r.kaufBis} Uhr kaufen, ${r.verkaufStunde}–${r.verkaufBis} Uhr verkaufen`;
     case "einbruch": return `${haus}: unter ${prozent(r.unter)} des Üblichen kaufen, nach 24–48 Stunden verkaufen (${d.einbrueche} Einbrüche)`;
     case "nachfrage": return `${haus}: ${prozent(r.anteil)} der Käufe zwischen ${zweistellig(r.vonStunde)} und ${zweistellig(r.bisStunde)}`;
     default: return m.art;
   }
 }
+const WEG = { duennerMarkt: "zu dünner Markt", zuWenigEffekt: "unter 10 % Vorteil", zuWenigHandel: "zu selten", verlustImBacktest: "Verlust im Backtest",
+  zuletztVerlust: "zuletzt Verlust", zuWenigGold: "zu wenig Gold" };
 
 export function bericht({ lauf, muster }) {
   const i = lauf.info, z = [];
   z.push(`# Musterauswertung ${datum(lauf.at)}`, "");
   z.push(`Daten: ${datum(lauf.von)} bis ${datum(lauf.bis)} (${i.tage} Tage mit Daten, ${lauf.scans} Scans), ${i.gegenstaende} Gegenstände angesehen.`);
-  z.push(`Kandidaten: ${i.gefunden} gefunden, ${i.nachFilter} nach Filtern (weg: ${i.weg.zuWenigEffekt} zu wenig Effekt, ${i.weg.verlustImBacktest} Verlust im Backtest, ${i.weg.zuWenigGold} zu wenig Gold, ${i.weg.duenneVerkaufsseite ?? 0} Verkaufshaus zu dünn), ${muster.length} ausgewählt.`);
+  z.push(`Kandidaten: ${i.gefunden} gefunden, ${i.nachFilter} nach Filtern (weg: ${Object.entries(i.weg).map(([k, n]) => `${n} ${WEG[k] ?? k}`).join(", ")}), ${muster.length} ausgewählt.`);
+  if (i.trend?.length) z.push(`Markt in einer Woche: ${i.trend.map((t) => `${HAUS[t.haus]} ${prozent(t.woche)}`).join(", ")}.`);
   const kosten = lauf.status === "trocken"
     ? `Trocken: nichts geschickt. Schlimmstenfalls ${i.schlimmsterFall?.toFixed(3)} $ für ${i.gesendet} Kandidaten`
     : lauf.modell ? `Claude (${lauf.modell}): ${lauf.status}, ${lauf.kosten.toFixed(3)} $${i.schlimmsterFall ? ` (schlimmstenfalls ${i.schlimmsterFall.toFixed(3)} $)` : ""}` : `Ohne Claude (${lauf.status})`;
@@ -230,19 +304,18 @@ export function bericht({ lauf, muster }) {
   if (!muster.length) z.push("Keine.", "");
   muster.forEach((m, n) => {
     const d = m.daten, bt = d.backtest, l = d.liquiditaet;
-    z.push(`### ${n + 1}. ${m.titel || `${m.name ?? `Gegenstand ${m.item}`}: ${m.art}`}${m.urteil ? ` (${m.urteil})` : ""}`, "");
+    z.push(`### ${n + 1}. ${`${m.name ?? `Gegenstand ${m.item}`}: ${m.art}`}${m.urteil ? ` (${m.urteil})` : ""}`, "");
     z.push(`- ${m.name ?? m.item} (${m.item}) · ${regelText(m)}`);
-    z.push(`- Preis im Median ${geld(d.preis)}, Effekt nach Gebühr ${prozent(d.effekt)}, ${d.tage} Tage`);
-    if (bt) z.push(`- Backtest (walk-forward): ${bt.handel} Käufe, ${bt.gewonnen} mit Gewinn, im Schnitt ${geld(bt.schnittGewinn)} je Stück nach Gebühr (Median ${geld(bt.medianGewinn)})`);
+    z.push(`- Kaufen bis ${geld(d.preise.kaufenBis)}, verkaufen ${m.art === "grenze" ? `ab ${geld(d.regel.verkaufAb)}` : `um ${geld(d.preise.verkaufen)}`}, üblich am Kaufort ${geld(d.preise.ueblich)}; Vorteil nach Gebühr ${prozent(d.effekt)}, ${d.tage} Tage`);
+    z.push(`- Backtest (walk-forward): ${bt.handel} Käufe, ${bt.gewonnen} mit Gewinn, im Schnitt ${geld(bt.schnittGewinn)} je Stück nach Gebühr (${prozent(bt.schnittRendite)}, letzte 7 Tage ${prozent(bt.zuletzt.schnittRendite)})`);
+    if (d.erreicht) z.push(`- Grenze an ${d.erreicht.tage} von ${d.erreicht.von} Tagen erreicht, etwa ${d.erreicht.stunden} Stunden am Stück; verkauft nach etwa ${d.haltenTage} Tagen`);
     const menge = (x) => `${x.stueck} Stück in ${x.angebote} Angeboten${x.wegProTag != null ? `, etwa ${x.wegProTag} Stück je Tag weg` : ""}`;
     const lv = m.art === "haeuser" ? d.liquiditaetVerkauf : null;
     z.push(lv ? `- Menge: im Kaufhaus ${menge(l)}; im Verkaufshaus ${menge(lv)}` : `- Menge: ${menge(l)}`);
     if (m.erklaerung) z.push(`- ${m.erklaerung}`);
-    if (m.handlung) z.push(`- Handlung: ${m.handlung}`);
     if (m.risiko) z.push(`- Risiko: ${m.risiko}`);
     z.push("");
   });
-  if (lauf.pruefen?.length) z.push("## Weitere Prüfungen", "", ...lauf.pruefen.map((p) => `- ${p}`), "");
   if (i.marktTage?.length) z.push("## Marktweite Tage", "", ...i.marktTage.map((m) => `- ${m.datum} (${m.wochentag}), ${HAUS[m.haus]}: ${prozent(m.abweichung)} (${m.gegenstaende} Gegenstände)`), "");
   return z.join("\n");
 }
@@ -250,9 +323,11 @@ export function bericht({ lauf, muster }) {
 // ---------------------------------------------------------------------------
 // Aufruf von der Kommandozeile
 // ---------------------------------------------------------------------------
+const hausListe = (text) => String(text ?? "").split(",").map((x) => x.trim()).filter(Boolean);
 export function parseArgs(argv, env = process.env) {
   const o = {
     db: env.DB_PATH || "/var/lib/wow-auktionen/auktionen.db", tage: zahl(env.MUSTER_TAGE, 91), maxJeHaus: 200,
+    haeuser: hausListe(env.MUSTER_HAEUSER).length ? hausListe(env.MUSTER_HAEUSER) : HAEUSER,
     wenigDaten: false, ohneClaude: false, trocken: false, bericht: null, json: null,
     modell: env.MUSTER_MODELL || MODELL, maxKosten: zahl(env.MUSTER_MAX_KOSTEN, 0.6), monatMax: zahl(env.MUSTER_MONAT_MAX, 10),
   };
@@ -264,6 +339,7 @@ export function parseArgs(argv, env = process.env) {
     if (a === "--db") o.db = wert();
     else if (a === "--tage") o.tage = zahl(wert(), NaN);
     else if (a === "--max-gegenstaende") o.maxJeHaus = zahl(wert(), NaN);
+    else if (a === "--haeuser") o.haeuser = hausListe(wert());
     else if (a === "--wenig-daten") o.wenigDaten = true;
     else if (a === "--ohne-claude") o.ohneClaude = true;
     else if (a === "--trocken") o.trocken = true;
@@ -272,6 +348,8 @@ export function parseArgs(argv, env = process.env) {
     else throw new Error(`Unbekannter Schalter ${a}`);
   }
   if (!(o.tage >= 1) || !(o.maxJeHaus >= 1)) throw new Error("--tage und --max-gegenstaende brauchen eine Zahl ab 1");
+  const fremd = o.haeuser.find((h) => !(h in GEBUEHR));
+  if (fremd !== undefined || !o.haeuser.length) throw new Error(`MUSTER_HAEUSER/--haeuser: ${fremd ?? "leer"} (erlaubt: ${Object.keys(GEBUEHR).join(", ")})`);
   if (!PREISE[o.modell]) throw new Error(`MUSTER_MODELL ${o.modell}: kein Preis hinterlegt (${Object.keys(PREISE).join(", ")})`);
   return o;
 }

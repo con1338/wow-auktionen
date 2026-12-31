@@ -276,6 +276,12 @@ test("hintLine: each kind of pattern as digits and commas; noise, unjudged and b
   assert.equal(hintLine(m("uhrzeit", { kaufStunde: 5, verkaufStunde: 20 })), "2589,2,5,20,1,1234");
   assert.equal(hintLine(m("haeuser", { kaufHaus: "Neutral", verkaufHaus: "Horde" }, { traegt: 0.857 })), "2589,3,2,86,1,1234");
   assert.equal(hintLine(m("einbruch", { unter: 0.7, verkaufNachStunden: [24, 48] })), "2589,4,70,24,1,1234");
+  // grenze (seit 12/2026) nutzt dieselbe Art: Grenze als Anteil am Üblichen, übliche Haltezeit in Stunden, in den Grenzen des Vertrags.
+  const grenze = (preise, haltenTage, extra = {}) => hintLine(m("grenze", { maxTage: 7 }, { preise, haltenTage, ...extra }));
+  assert.equal(grenze({ kaufenBis: 24000, ueblich: 40000 }, 1.5), "2589,4,60,36,1,1234");
+  assert.equal(grenze({ kaufenBis: 24000, ueblich: 40000 }, 1.5, { gewinn: 900 }), "2589,4,60,36,1,1234", "profit is the mean of the past days, as the contract says");
+  assert.equal(grenze({ kaufenBis: 50000, ueblich: 40000 }, 30), "2589,4,99,168,1,1234");
+  assert.equal(grenze({ kaufenBis: 24000 }, 1), null);
   assert.equal(hintLine({ ...m("nachfrage", { vonStunde: 22, bisStunde: 2 }), urteil: "mittel", daten: { regel: { vonStunde: 22, bisStunde: 2 }, backtest: null } }), "2589,5,22,2,2,");
   assert.equal(hintLine({ ...m("uhrzeit", { kaufStunde: 5, verkaufStunde: 20 }), daten: { regel: { kaufStunde: 5, verkaufStunde: 20 }, backtest: { schnittGewinn: -50 } } }), "2589,2,5,20,1,");
   assert.equal(hintLine({ ...m("uhrzeit", { kaufStunde: 5, verkaufStunde: 20 }), urteil: "rauschen" }), null);

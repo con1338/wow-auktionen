@@ -148,10 +148,11 @@ export function luaString(text) {
 //   art 1 Wochentag  a, b = Kauf- und Verkaufstag (1 Montag … 7 Sonntag)
 //   art 2 Uhrzeit    a, b = Kauf- und Verkaufsstunde (0–23)
 //   art 3 Häuser     a = Haus zum Verkaufen (1 Allianz, 2 Horde, 3 neutral), b = Anteil der Tage in Prozent
-//   art 4 Einbruch   a = unter wie viel Prozent des Üblichen kaufen, b = nach wie vielen Stunden verkaufen
+//   art 4 Grenze     a = unter wie viel Prozent des Üblichen kaufen, b = nach wie vielen Stunden verkaufen (die Art grenze;
+//                    in Läufen bis 12/2026 einbruch)
 //   art 5 Nachfrage  a, b = erste Stunde und Ende (ohne) des 4-Stunden-Fensters mit den meisten Käufen
 //   urteil 1 stark, 2 mittel; gewinn = mittlerer Gewinn je Stück im Backtest in Kupfer nach Gebühr (leer ohne)
-export const HINT_ART = { wochentag: 1, uhrzeit: 2, haeuser: 3, einbruch: 4, nachfrage: 5 };
+export const HINT_ART = { wochentag: 1, uhrzeit: 2, haeuser: 3, einbruch: 4, grenze: 4, nachfrage: 5 };
 export const HINT_URTEIL = { stark: 1, mittel: 2 };
 const HINT_HAUS = { Alliance: 1, Horde: 2, Neutral: 3 };
 export const HINT_MAX_AGE = 14 * DAY_S;
@@ -162,6 +163,12 @@ export async function hintRun(db, now = Math.floor(Date.now() / 1000)) {
     .bind(now - HINT_MAX_AGE).first();
 }
 
+// Die Preisgrenze als Anteil am Üblichen (1–99 %) und die übliche Haltezeit in Stunden (1–168), wie der Vertrag sie erlaubt.
+function grenzeAB({ preise = {}, haltenTage }) {
+  const a = Math.round((preise.kaufenBis / preise.ueblich) * 100), b = Math.round((haltenTage ?? 1) * 24);
+  return Number.isFinite(a) ? [Math.min(99, Math.max(1, a)), Math.min(168, Math.max(1, b))] : [null, null];
+}
+
 // Eine Hinweiszeile aus einer Zeile von muster (daten schon geparst), oder null, wenn sie nicht passt.
 export function hintLine(m) {
   const art = HINT_ART[m.art], urteil = HINT_URTEIL[m.urteil], r = m.daten?.regel || {};
@@ -170,7 +177,7 @@ export function hintLine(m) {
     1: [r.kaufTag + 1, r.verkaufTag + 1],
     2: [r.kaufStunde, r.verkaufStunde],
     3: [HINT_HAUS[r.verkaufHaus], Math.round((m.daten.traegt ?? 0) * 100)],
-    4: [Math.round((r.unter ?? 0) * 100), Array.isArray(r.verkaufNachStunden) ? r.verkaufNachStunden[0] : null],
+    4: m.art === "grenze" ? grenzeAB(m.daten) : [Math.round((r.unter ?? 0) * 100), Array.isArray(r.verkaufNachStunden) ? r.verkaufNachStunden[0] : null],
     5: [r.vonStunde, r.bisStunde],
   }[art];
   if (!ab.every((x) => whole(x) !== null)) return null;
