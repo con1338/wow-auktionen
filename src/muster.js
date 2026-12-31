@@ -143,7 +143,7 @@ export class Verlauf {
 }
 
 // Je Berliner Tag der Median der stündlichen Tiefstpreise (mit mindestens minStunden Werten) als Map tag → Wert.
-function tagesMedian(v, reihe, minStunden = 6) {
+export function tagesMedian(v, reihe, minStunden = 6) {
   const proTag = new Map();
   for (let i = 0; i < reihe.low.length; i++) {
     if (!Number.isFinite(reihe.low[i])) continue;
@@ -193,11 +193,11 @@ function backtestErgebnis(trades, bisTag, opt, je = 1) {
 const letzterTag = (v) => v.tag[v.tag.length - 1];
 // Gibt es für m (Map tag → Wert) noch Daten aus den letzten Tagen des Hauses? Sonst ist der Gegenstand dort weg, und
 // „üblich“ wäre ein Preis von vor Wochen.
-const frisch = (v, m) => Math.max(...m.keys()) >= letzterTag(v) - 2;
+export const frisch = (v, m) => Math.max(...m.keys()) >= letzterTag(v) - 2;
 // Median der letzten n Werte einer Map tag → Wert.
-const zuletztMedian = (m, n) => median([...m.keys()].sort((a, b) => a - b).slice(-n).map((t) => m.get(t)));
+export const zuletztMedian = (m, n) => median([...m.keys()].sort((a, b) => a - b).slice(-n).map((t) => m.get(t)));
 // Was nach dem Verkauf (1 Kupfer unter dem Tiefstpreis) übrig bleibt, und der höchste Kaufpreis, bei dem ziel bleibt.
-const erloes = (preis, gebuehr) => (preis - 1) * (1 - gebuehr);
+export const erloes = (preis, gebuehr) => (preis - 1) * (1 - gebuehr);
 const kaufenBis = (verkauf, gebuehr, o) => Math.max(1, Math.floor(erloes(verkauf, gebuehr) / (1 + o.ziel)));
 function quantil(werte, q) {
   const a = [...werte].sort((x, y) => x - y);
@@ -205,7 +205,7 @@ function quantil(werte, q) {
 }
 
 // Menge der letzten 14 Tage: Stück und Angebote im Median, Stück weg je Tag (flow).
-function liquiditaet(v, reihe) {
+export function liquiditaet(v, reihe) {
   const ab = letzterTag(v) - 14;
   const wegProTag = new Map(), flussStunden = new Map(), units = [], offers = [];
   for (let i = 0; i < reihe.weg.length; i++) {

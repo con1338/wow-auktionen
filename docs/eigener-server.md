@@ -146,6 +146,11 @@ TRUST_PROXY=1
 # MUSTER_TAGE=91
 # Nur diese Häuser auswerten (Alliance, Horde, Neutral), mit Komma getrennt.
 # MUSTER_HAEUSER=Horde,Neutral
+# Farmen: für wen gerechnet wird (Beschreibung für Claude, Stufe, Bergbau-Fertigkeit, 0 = kein Bergbau); „aus“ schaltet es ab.
+# MUSTER_FARM_CHARAKTER="Paladin Stufe 60, Vergeltung oder Schutz, spielt allein, mit Reittier"
+# MUSTER_FARM_STUFE=60
+# MUSTER_FARM_BERGBAU=300
+# MUSTER_FARM=aus
 ```
 
 Speichern mit Strg+O, Enter, Strg+X.
@@ -319,7 +324,9 @@ Alle 2 Tage um 6:50 Uhr liest `scripts/muster-analyse.mjs` die Scans der letzten
 
 Jedes Muster wird an der Vergangenheit geprüft (walk-forward: die Regel nur aus früheren Tagen, Gebühr abgezogen) und fällt weg, wenn weniger als 10 % bleiben, wenn der Test weniger als 2 Käufe hat oder weniger als 60 % davon Gewinn brachten, wenn der Test insgesamt oder in den letzten 7 Tagen Verlust ergibt (beim Wochentag zählt nur der ganze Test), wenn es den Gegenstand in den letzten zwei Tagen nicht mehr gab, wenn der Markt zu dünn ist (unter 8 Angebote; am Verkaufsort einer Spanne unter 5, dort genügt aber auch belegter Umsatz; immer, wenn der Verkaufs-Schätzer unter 5 Stück am Tag zeigt) oder wenn weniger als 1 Gold am Tag herauskommt. Dann geht ein Aufruf an Claude (`claude-sonnet-5-5`) mit den bis zu 24 besten Kandidaten, ihren Namen und Zahlen und den letzten Urteilen; Claude beurteilt und ordnet sie und sortiert Rauschen aus. Den Ablauf mit Preisen und Zeiten schreibt die Seite aus den gerechneten Zahlen. Sie zeigt das Ergebnis unter *Muster* zusammen mit den Preisen des neuesten Scans (nicht mehr, wenn die Auswertung älter als 8 Tage oder der Scan älter als einen Tag ist), die Gegenstandsseite die Muster des Gegenstands. Gekauft wird nichts.
 
-**Kosten:** Vor dem Aufruf wird die Eingabe gezählt; die Ausgabe ist durch `max_tokens` begrenzt. Der schlimmste Fall zählt doppelt (lehnt Claude ab, kann der Server die Anfrage auf einem Ersatzmodell wiederholen, *server-side fallback*). Er muss unter `MUSTER_MAX_KOSTEN` (0,60 $) und unter dem Rest von `MUSTER_MONAT_MAX` (10 $ in 30 Tagen) liegen, sonst gehen weniger Kandidaten oder gar keine hinaus. Wird eine Antwort trotz `max_tokens` von 24.000 abgeschnitten, folgt ein zweiter Versuch mit der besseren Hälfte der Kandidaten; beide zusammen bleiben unter `MUSTER_MAX_KOSTEN`. Auch eine abgewiesene Anfrage (überlastet, HTTP 429 oder 5xx, kostet nichts) bekommt nach 20 Sekunden einen zweiten Versuch; von selbst wiederholt das SDK den Aufruf nicht. Ein Lauf kostet geschätzt 0,10–0,20 $, alle 2 Tage also etwa 1,50–3 $ im Monat. Die Kosten jedes Laufs stehen auf der Seite und im Journal; bricht die Verbindung ab, bevor die Rechnung da ist, zählt der schlimmste Fall („höchstens …“).
+**Farmen:** Im selben Lauf rechnet `src/farm.js`, was sich in der offenen Welt zu farmen lohnt. Die Fundorte kommen aus `farmdaten/farmdaten.json` (Werte aus WoW Classic: Lager ab vier Gegnern ohne Elite, Erzvorkommen), Preise und Verkäufe aus den Scans der letzten 15 Tage im eigenen und im neutralen Haus. Zum Auktionspreis zählt ein Gegenstand nur, wenn mindestens 3 Angebote da sind und mindestens 10 Stück am Tag weggehen, und davon höchstens ein Fünftel des Umsatzes (solange die Verkäufe noch unbekannt sind, reichen die Angebote, und es zählt ein Zehntel der Stücke, die gerade stehen); alles andere zählt zum Händlerpreis. Seltene teure Funde stehen dabei, zählen aber nicht. Vorgeschlagen wird, was im Auktionshaus mindestens 1 Gold je Stunde mehr bringt als beim Händler und mindestens ein Fünftel vom Ertrag des Platzes ausmacht. Bergbau ist mit Fertigkeit 300 gerechnet (`MUSTER_FARM_BERGBAU`); in den Daten fehlen Vorkommen, siehe `farmdaten/README.md`. Die bis zu 16 besten gehen mit je bis zu drei Orten in einem zweiten Aufruf an Claude; es beurteilt, wie bequem sie für den Charakter in `MUSTER_FARM_CHARAKTER` sind, und rät zu einem Ort. Scheitert dieser Teil, bleiben die Muster davon unberührt. Die Seite zeigt ihn unter *Muster › Farmen*.
+
+**Kosten:** Vor dem Aufruf wird die Eingabe gezählt; die Ausgabe ist durch `max_tokens` begrenzt. Der schlimmste Fall zählt doppelt (lehnt Claude ab, kann der Server die Anfrage auf einem Ersatzmodell wiederholen, *server-side fallback*). Er muss unter `MUSTER_MAX_KOSTEN` (0,60 $) und unter dem Rest von `MUSTER_MONAT_MAX` (10 $ in 30 Tagen) liegen, sonst gehen weniger Kandidaten oder gar keine hinaus. Wird eine Antwort trotz `max_tokens` von 24.000 abgeschnitten, folgt ein zweiter Versuch mit der besseren Hälfte der Kandidaten; beide zusammen bleiben unter `MUSTER_MAX_KOSTEN`. Der Aufruf fürs Farmen bekommt, was davon übrig ist. Auch eine abgewiesene Anfrage (überlastet, HTTP 429 oder 5xx, kostet nichts) bekommt nach 20 Sekunden einen zweiten Versuch; von selbst wiederholt das SDK den Aufruf nicht. Ein Lauf kostet geschätzt 0,15–0,30 $ (davon fürs Farmen 0,05–0,10 $), alle 2 Tage also etwa 2,30–4,50 $ im Monat. Die Kosten jedes Laufs stehen auf der Seite und im Journal; bricht die Verbindung ab, bevor die Rechnung da ist, zählt der schlimmste Fall („höchstens …“).
 
 Den Schlüssel trägst du selbst in `/etc/wow-auktionen.env` ein (A5, `ANTHROPIC_API_KEY=…`), nie in einen Chat oder in das Repo. Dann das SDK installieren (einmal, und nach Updates mit geänderter `package-lock.json`):
 
@@ -345,7 +352,7 @@ systemctl start wow-auktionen-muster.service
 journalctl -u wow-auktionen-muster.service -n 20 --no-pager
 ```
 
-Erwartet etwa: „450 Gegenstände, 2 Häuser“, „… Scans, … Tage: … Kandidaten“, „Claude: 24 Kandidaten, … Token Eingabe, max_tokens 24000, schlimmstenfalls 0.53 $“, „Claude: ok, 0.1500 $“, „Lauf 1 gespeichert“. Dann den Timer:
+Erwartet etwa: „450 Gegenstände, 2 Häuser“, „… Scans, … Tage: … Kandidaten“, „Claude (Muster): 24 Kandidaten, … Token Eingabe, max_tokens 24000, schlimmstenfalls 0.53 $“, „Claude: ok, 0.1500 $“, „Farmen: … Plätze, 16 ausgewählt“, „Claude zum Farmen: ok, …“, „Lauf 1 gespeichert“. Dann den Timer:
 
 ```sh
 systemctl enable --now wow-auktionen-muster.timer

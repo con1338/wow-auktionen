@@ -288,6 +288,7 @@ test("hintLine: each kind of pattern as digits and commas; noise, unjudged and b
   assert.equal(hintLine({ ...m("uhrzeit", { kaufStunde: 5, verkaufStunde: 20 }), urteil: null }), null);
   assert.equal(hintLine(m("uhrzeit", { kaufStunde: "5; os.exit()", verkaufStunde: 20 })), null);
   assert.equal(hintLine(m("anders", {})), null);
+  assert.equal(hintLine({ art: "farm", item: 2589, urteil: "stark", daten: { haus: "Horde", plaetze: [] } }), null, "Farmvorschläge sind keine Hinweise fürs Addon");
   assert.equal(hintLine({ ...m("uhrzeit", { kaufStunde: 5, verkaufStunde: 20 }), item: 82800 }), null);
 });
 
@@ -309,6 +310,7 @@ test("GET /api/addon-data?hints=1: the newest judged run as a hints block; witho
   await muster(2, "wochentag-1-2589", "wochentag", 1, 2589, "rauschen", { regel: { kaufTag: 0, verkaufTag: 5 } });
   await muster(2, "haeuser-2-2589-Horde", "haeuser", 2, 2589, "mittel", { regel: { kaufHaus: "Neutral", verkaufHaus: "Horde" }, traegt: 1, backtest: { schnittGewinn: 3 } });
   await muster(2, "uhrzeit-3-2589", "uhrzeit", 3, 2589, "stark", { regel: { kaufStunde: 5, verkaufStunde: 20 } }); // Allianz: kein Scan, nicht in der Datei
+  await muster(2, "farm-1-2589", "farm", 1, 2589, "stark", { haus: "Horde", plaetze: [] }); // Farmen: nur auf der Seite
   await lauf(now - 60, "ohne-claude");
   await muster(3, "uhrzeit-1-4711", "uhrzeit", 1, 4711, null, { regel: { kaufStunde: 5, verkaufStunde: 20 } });
   const res = await get("?hints=1");

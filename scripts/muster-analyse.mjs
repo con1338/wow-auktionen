@@ -2,6 +2,8 @@
 // Musterauswertung: liest die stündlichen Scans aus der Datenbank des Servers, sucht Kandidaten für Muster und prüft
 // sie an der Vergangenheit (src/muster.js), lässt sie von Claude beurteilen (scripts/muster-claude.mjs) und speichert
 // das Ergebnis in muster_laeufe und muster. Die Seite zeigt es unter #/muster. Kauft und verkauft nichts.
+// Im selben Lauf der Teil Farmen: was der eigene Charakter in der offenen Welt leicht zusammenbekommt und wieder los wird
+// (src/farm.js mit farmdaten/farmdaten.json), beurteilt in einem zweiten Aufruf (scripts/farm-claude.mjs).
 //
 //   node scripts/muster-analyse.mjs                 ein Lauf (auf dem Server alle 2 Tage per systemd-Timer)
 //   weitere Schalter:
@@ -11,25 +13,31 @@
 //     --max-gegenstaende <n>    je Haus die n umsatzstärksten Gegenstände (sonst 200), dazu bis zu 150 Spannen je Richtung
 //     --wenig-daten             kleinere Schwellen für die ersten Tage (Wochentag ab 14 statt 28 Tagen)
 //     --ohne-claude             nur rechnen und speichern, kein Aufruf
+//     --ohne-farmen             den Teil Farmen auslassen (wie MUSTER_FARM=aus)
 //     --trocken                 rechnen, Token zählen und den schlimmsten Fall zeigen; nichts schicken, nichts speichern
 //     --bericht <datei.md>      den Lauf als Markdown schreiben
 //     --json <datei.json>       den Lauf als JSON schreiben
 //
 // Umgebung: ANTHROPIC_API_KEY (auf dem Server in /etc/wow-auktionen.env; erscheint in keiner Ausgabe),
-//   MUSTER_MODELL (claude-sonnet-5-5), MUSTER_MAX_KOSTEN (0.60 $ je Lauf), MUSTER_MONAT_MAX (10 $ in 30 Tagen), MUSTER_HAEUSER.
+//   MUSTER_MODELL (claude-sonnet-5-5), MUSTER_MAX_KOSTEN (0.60 $ je Lauf), MUSTER_MONAT_MAX (10 $ in 30 Tagen), MUSTER_HAEUSER,
+//   MUSTER_FARM (aus), MUSTER_FARM_CHARAKTER (Beschreibung für Claude), MUSTER_FARM_STUFE (60), MUSTER_FARM_BERGBAU (300, 0 = keiner).
 // Node 22.13 oder neuer; braucht @anthropic-ai/sdk (npm ci --omit=dev) nur für den Aufruf.
 
 import { DatabaseSync } from "node:sqlite";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { SCHEMA } from "../src/worker.js";
 import { Verlauf, kandidaten, marktTage, marktTrend, median, berlinZeit, wochentagName, hausPaare, GEBUEHR, STANDARD } from "../src/muster.js";
+import { farmKandidaten, farmGegenstaende, ladeDaten, FARM } from "../src/farm.js";
 import { bewerten, echterClient, MODELL, PREISE } from "./muster-claude.mjs";
+import { FARM_AUFGABE, CHARAKTER } from "./farm-claude.mjs";
 
 export const BEHALTEN_LAEUFE = 60;
 export const HAEUSER = ["Horde", "Neutral"]; // die Häuser, in denen gehandelt wird
 const WENIG_DATEN = { wochentagTage: 14, uhrzeitTage: 5, haeuserTage: 3, grenzeTage: 8 };
 const TAG = 86400;
+const FARM_TAGE = 15; // fürs Farmen zählen nur die Preise und Verkäufe von jetzt
+export const farmDatei = () => ladeDaten(JSON.parse(readFileSync(new URL("../farmdaten/farmdaten.json", import.meta.url), "utf8")));
 
 const tageszeilen = (db, houses, nach, bis) => db.prepare(`SELECT item, house, day, low, last, offers FROM daily
   WHERE day > ? AND day <= ? AND house IN (${houses.map(() => "?").join(",")})`).all(nach, bis, ...houses.map((h) => h.id));
@@ -133,10 +141,13 @@ const zahl = (v, fallback) => {
   return v !== undefined && v !== "" && Number.isFinite(n) && n >= 0 ? n : fallback;
 };
 
-// Ein Lauf. client: für Tests ein nachgebauter; sonst der echte (erst geladen, wenn er gebraucht wird).
+const fehlerGrund = (err) => `${err?.status ? `HTTP ${err.status}` : err?.name || "Fehler"}: ${String(err?.message || err).slice(0, 300)}`;
+
+// Ein Lauf. client: für Tests ein nachgebauter; sonst der echte (erst geladen, wenn er gebraucht wird). farm: Einstellungen für
+// den Teil Farmen (Schlüssel wie FARM in src/farm.js, dazu charakter) oder false; farmDaten: liest die Fundorte.
 export async function analyse({
   db, jetzt = Math.floor(Date.now() / 1000), tage = 91, maxJeHaus = 200, haeuser = HAEUSER, wenigDaten = false, ohneClaude = false, trocken = false,
-  client = null, modell = MODELL, maxKosten = 0.6, monatMax = 10, log = () => {},
+  client = null, modell = MODELL, maxKosten = 0.6, monatMax = 10, farm = {}, farmDaten = farmDatei, log = () => {},
 }) {
   if (!trocken) for (const sql of SCHEMA) db.exec(sql);
   const houses = db.prepare("SELECT id, key, kind FROM houses ORDER BY kind <> 'Neutral', key").all().filter((h) => haeuser.includes(h.kind));
@@ -148,12 +159,30 @@ export async function analyse({
   const items = new Set([...waehleGegenstaende(db, { bisTag, houses, maxJeHaus }), ...waehleSpannen(db, { bisTag, houses })]);
   log(`${items.size} Gegenstände, ${houses.length} Häuser, ab ${new Date(von * 1000).toISOString().slice(0, 10)}`);
 
+  // Fürs Farmen ein eigener, kurzer Verlauf mit anderen Gegenständen: im eigenen Fraktionshaus (dem ersten der Liste) und
+  // im neutralen. So bleiben Auswahl und Kennzahlen der Muster, wie sie sind.
+  const { charakter = CHARAKTER, ...einstellungen } = farm || {};
+  const farmGescheitert = (grund) => ({ status: "fehler", kosten: 0, grund, charakter, bergbau: einstellungen.bergbau ?? FARM.bergbau, gegenstaende: 0, plaetze: 0 });
+  let fundorte = null, farmItems = null, farmLauf = null, farmMuster = [];
+  if (farm) {
+    try {
+      const f = farmDaten();
+      farmItems = farmGegenstaende(f);
+      fundorte = f;
+    } catch (err) {
+      const grund = `Fundorte nicht lesbar, ${err?.code || err?.name || "Fehler"}`;
+      log(`Farmen fällt aus: ${grund}`);
+      farmLauf = farmGescheitert(grund);
+    }
+  }
+  const eigenes = haeuser.find((h) => h !== "Neutral");
+  const farmHaus = (h) => fundorte && (h.kind === "Neutral" || h.kind === eigenes);
   // Die Scans je Haus der Reihe nach; jeder wird gelesen und gleich wieder vergessen (je etwa 300 KB).
-  const verlaeufe = [];
+  const verlaeufe = [], farmVerlaeufe = [];
   let scans = 0;
   const st = db.prepare("SELECT at, data FROM scans WHERE house = ? AND at >= ? ORDER BY at");
   for (const h of houses) {
-    const v = new Verlauf(h, items);
+    const v = new Verlauf(h, items), fv = farmHaus(h) ? new Verlauf(h, farmItems) : null;
     for (const row of st.iterate(h.id, von)) {
       let scan;
       try {
@@ -162,9 +191,12 @@ export async function analyse({
         continue;
       }
       if (v.add(scan)) scans++;
+      if (fv && row.at >= letzte - FARM_TAGE * TAG) fv.add(scan);
     }
     if (v.scans) verlaeufe.push(v);
+    if (fv?.scans) farmVerlaeufe.push(fv);
   }
+  farmVerlaeufe.sort((a, b) => (a.house.kind === "Neutral") - (b.house.kind === "Neutral"));
   const tageMitDaten = new Set(verlaeufe.flatMap((v) => v.tag)).size;
   const erster = verlaeufe.length ? Math.min(...verlaeufe.map((v) => v.at[0])) : letzte;
   const k = kandidaten(verlaeufe, wenigDaten ? WENIG_DATEN : {});
@@ -202,7 +234,7 @@ export async function analyse({
       claude = await bewerten({ client, kandidaten: k.kandidaten, kontext, namen, modell, maxKosten, monatMax, bisher, nurZaehlen: trocken, log });
     } catch (err) {
       // Vor dem Aufruf (SDK fehlt, kein Zugang beim Zählen): nichts geschickt, nichts berechnet.
-      claude = { status: "fehler", modell, kosten: 0, grund: `${err?.status ? `HTTP ${err.status}` : err?.name || "Fehler"}: ${String(err?.message || err).slice(0, 300)}` };
+      claude = { status: "fehler", modell, kosten: 0, grund: fehlerGrund(err) };
     }
   }
   log(`Claude: ${claude.status}${claude.grund ? ` (${claude.grund})` : ""}${claude.kosten ? `, ${claude.kosten.toFixed(4)} $` : ""}`);
@@ -216,20 +248,58 @@ export async function analyse({
       titel: null, erklaerung: b?.einschaetzung ?? null, handlung: null, risiko: b?.risiko ?? null, daten };
   }).sort((a, b) => (a.rang ?? 1e9) - (b.rang ?? 1e9) || a.platz - b.platz);
 
+  // Farmen: eigene Kandidaten, eigener Aufruf aus dem, was vom Budget dieses Laufs übrig ist. Geht dabei etwas schief, bleiben die
+  // Muster davon unberührt; ihr Aufruf ist schon bezahlt.
+  if (fundorte) try {
+    const farmNamen = new Map(db.prepare("SELECT id, name FROM items WHERE name IS NOT NULL").all().filter((r) => fundorte.items.has(r.id)).map((r) => [r.id, r.name]));
+    const f = farmKandidaten(farmVerlaeufe, fundorte, einstellungen, farmNamen);
+    log(`Farmen: ${f.gegenstaende} verkäufliche Gegenstände, ${f.plaetze} Plätze, ${f.kandidaten.length} ausgewählt`);
+    for (const c of f.kandidaten) if (frueher.urteile.has(c.id)) c.frueher = frueher.urteile.get(c.id);
+    let c2;
+    if (!f.kandidaten.length) c2 = { status: "keine", kosten: 0 };
+    else if (ohneClaude) c2 = { status: "ohne-claude", kosten: 0 };
+    else {
+      try {
+        client = client ?? (await echterClient());
+        c2 = await bewerten({ client, aufgabe: FARM_AUFGABE, kandidaten: f.kandidaten, namen: farmNamen, modell, monatMax, nurZaehlen: trocken, log,
+          kontext: { charakter, bergbau: einstellungen.bergbau ?? FARM.bergbau, haeuser: farmVerlaeufe.map((v) => v.house.kind), gebuehr: kontext.gebuehr, trend },
+          bisher: bisher + (claude.kosten ?? 0), maxKosten: maxKosten - (claude.kosten ?? 0) });
+      } catch (err) {
+        c2 = { status: "fehler", modell, kosten: 0, grund: fehlerGrund(err) };
+      }
+    }
+    log(`Claude zum Farmen: ${c2.status}${c2.grund ? ` (${c2.grund})` : ""}${c2.kosten ? `, ${c2.kosten.toFixed(4)} $` : ""}`);
+    const meinung = new Map((c2.ergebnis?.bewertungen ?? []).map((b) => [b.id, b]));
+    farmMuster = f.kandidaten.map((c) => {
+      const { id, art, house, item, platz, name, ...daten } = c, b = meinung.get(id);
+      return { id, art, house, item, name, platz, urteil: b?.urteil ?? null, rang: b?.rang ?? null, titel: null, erklaerung: b?.einschaetzung ?? null,
+        handlung: b?.tipp || null, risiko: b?.risiko ?? null, daten: { ...daten, name, ort: b?.ort ?? 0 } };
+    }).sort((a, b) => (a.rang ?? 1e9) - (b.rang ?? 1e9) || a.platz - b.platz);
+    farmLauf = { ...c2, ergebnis: undefined, zusammenfassung: c2.ergebnis?.zusammenfassung ?? null, charakter, stand: fundorte.stand,
+      stufe: einstellungen.stufe ?? FARM.stufe, bergbau: einstellungen.bergbau ?? FARM.bergbau, gegenstaende: f.gegenstaende, plaetze: f.plaetze };
+  } catch (err) {
+    log(`Farmen: Rechnung gescheitert (${fehlerGrund(err)})`);
+    farmMuster = [];
+    farmLauf = farmGescheitert(`Rechnung gescheitert, ${fehlerGrund(err)}`);
+  }
+  const gefragt = [claude, farmLauf].find((c) => c && c.status !== "keine" && c.status !== "ohne-claude" && c.modell);
+  const summe = (feld) => (claude.usage || farmLauf?.usage ? (claude.usage?.[feld] ?? 0) + (farmLauf?.usage?.[feld] ?? 0) : null);
+
   const info = {
     gegenstaende: items.size, gefunden: k.gefunden, nachFilter: k.nachFilter, weg: k.weg, gesendet: claude.gesendet ?? 0,
     schlimmsterFall: claude.schlimmsterFall ?? null, grund: claude.grund ?? null, bisher, monatMax, maxKosten,
-    kostenGeschaetzt: claude.kostenGeschaetzt || undefined, wenigDaten: wenigDaten || undefined, marktTage: kontext.marktTage, trend,
+    farm: farmLauf ?? undefined, kostenGeschaetzt: claude.kostenGeschaetzt || farmLauf?.kostenGeschaetzt || undefined, wenigDaten: wenigDaten || undefined, marktTage: kontext.marktTage, trend,
     versuche: claude.versuche, tage: tageMitDaten, haeuser: verlaeufe.map((v) => v.house.kind),
     wochentagAb: tageMitDaten < (wenigDaten ? WENIG_DATEN : STANDARD).wochentagTage ? (wenigDaten ? WENIG_DATEN : STANDARD).wochentagTage : undefined,
   };
   const lauf = {
-    at: jetzt, von: erster, bis: letzte, scans, status: claude.status, modell: claude.status === "keine" || claude.status === "ohne-claude" ? null : claude.modell ?? modell,
-    kosten: claude.kosten ?? 0, tokens_ein: claude.usage?.ein ?? null, tokens_aus: claude.usage?.aus ?? null,
+    at: jetzt, von: erster, bis: letzte, scans, status: claude.status, modell: gefragt ? gefragt.modell ?? modell : null,
+    kosten: (claude.kosten ?? 0) + (farmLauf?.kosten ?? 0), tokens_ein: summe("ein"), tokens_aus: summe("aus"),
     zusammenfassung: claude.ergebnis?.zusammenfassung ?? null, pruefen: [], info,
   };
-  if (!trocken) lauf.id = speichern(db, lauf, muster);
-  return { lauf, muster, claude };
+  const alle = [...muster, ...farmMuster];
+  if (!trocken) lauf.id = speichern(db, lauf, alle);
+  return { lauf, muster: alle, claude };
 }
 
 // Schreibt einen Lauf in einer Transaktion und räumt alte Läufe weg. Gibt die id des Laufs zurück.
@@ -289,8 +359,35 @@ export function regelText(m) {
 const WEG = { duennerMarkt: "zu dünner Markt", zuWenigEffekt: "unter 10 % Vorteil", zuWenigHandel: "zu selten", verlustImBacktest: "Verlust im Backtest",
   zuletztVerlust: "zuletzt Verlust", zuWenigGold: "zu wenig Gold" };
 
-export function bericht({ lauf, muster }) {
-  const i = lauf.info, z = [];
+const zahlText = (n) => new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 }).format(n);
+// Ein Farmplatz als Satz, für den Bericht (die Seite zeigt dasselbe, farmPlatz in public/app.js).
+export function platzText(p) {
+  const stufen = (k) => (k.min === k.max ? `Stufe ${k.min}` : `Stufe ${k.min}–${k.max}`);
+  const was = p.art === "bergbau" ? `Bergbaurunde von etwa ${p.minuten} Minuten (${p.vorkommen.map((v) => `${v.name} ${v.jeStunde}/Std.`).join(", ")})`
+    : `${p.kreaturen.map((k) => `${k.name} (${stufen(k)})`).join(", ")}, etwa ${p.anzahl} dort`;
+  return `${p.zone}${p.grenzt ? ` oder ${p.grenzt}` : ""}, ${p.lage}${p.x != null ? ` (${p.x}, ${p.y})` : ""}: ${was}; ${zahlText(p.jeStunde)} Stück je Stunde für ${geld(p.gold)}, alles zusammen etwa ${geld(p.gesamt)} je Stunde; Absatz nach ${zahlText(p.stunden)} Std. erreicht`;
+}
+function farmBericht(i, farmen) {
+  const f = i.farm, z = ["## Farmen", ""];
+  z.push(`Für: ${f.charakter}, ${f.bergbau ? `Bergbau ${f.bergbau}` : "ohne Bergbau"}. ${f.gegenstaende} verkäufliche Gegenstände an ${f.plaetze} Plätzen geprüft. Claude: ${f.status}${f.grund ? ` (${f.grund})` : ""}${f.schlimmsterFall ? `, schlimmstenfalls ${f.schlimmsterFall.toFixed(3)} $` : ""}.`, "");
+  if (f.zusammenfassung) z.push(f.zusammenfassung, "");
+  if (!farmen.length) z.push("Nichts, das sich lohnt.", "");
+  farmen.forEach((m, n) => {
+    const d = m.daten, l = d.liquiditaet;
+    z.push(`### ${n + 1}. ${m.name}${m.urteil ? ` (${m.urteil})` : ""}`, "");
+    z.push(`- Verkauf ${HAUS[d.haus]} um ${geld(d.preis)}, ${l.angebote} Angebote${l.wegProTag != null ? `, etwa ${l.wegProTag} Stück je Tag weg` : ""}; Händler ${geld(d.haendler)}`);
+    d.plaetze.forEach((p, k) => z.push(`- ${k === d.ort ? "**Platz:** " : "Auch: "}${platzText(p)}${p.dazu.length ? `. Dazu ${p.dazu.map((x) => `${x.name} ${zahlText(x.jeStunde)}/Std.`).join(", ")}` : ""}`));
+    if (m.erklaerung) z.push(`- ${m.erklaerung}`);
+    if (d.hinweis) z.push(`- Hinweis: ${d.hinweis}`);
+    if (m.handlung) z.push(`- Tipp: ${m.handlung}`);
+    if (m.risiko) z.push(`- Risiko: ${m.risiko}`);
+    z.push("");
+  });
+  return z;
+}
+
+export function bericht({ lauf, muster: alle }) {
+  const i = lauf.info, z = [], muster = alle.filter((m) => m.art !== "farm");
   z.push(`# Musterauswertung ${datum(lauf.at)}`, "");
   z.push(`Daten: ${datum(lauf.von)} bis ${datum(lauf.bis)} (${i.tage} Tage mit Daten, ${lauf.scans} Scans), ${i.gegenstaende} Gegenstände angesehen.`);
   z.push(`Kandidaten: ${i.gefunden} gefunden, ${i.nachFilter} nach Filtern (weg: ${Object.entries(i.weg).map(([k, n]) => `${n} ${WEG[k] ?? k}`).join(", ")}), ${muster.length} ausgewählt.`);
@@ -316,6 +413,7 @@ export function bericht({ lauf, muster }) {
     if (m.risiko) z.push(`- Risiko: ${m.risiko}`);
     z.push("");
   });
+  if (i.farm) z.push(...farmBericht(i, alle.filter((m) => m.art === "farm")));
   if (i.marktTage?.length) z.push("## Marktweite Tage", "", ...i.marktTage.map((m) => `- ${m.datum} (${m.wochentag}), ${HAUS[m.haus]}: ${prozent(m.abweichung)} (${m.gegenstaende} Gegenstände)`), "");
   return z.join("\n");
 }
@@ -330,6 +428,8 @@ export function parseArgs(argv, env = process.env) {
     haeuser: hausListe(env.MUSTER_HAEUSER).length ? hausListe(env.MUSTER_HAEUSER) : HAEUSER,
     wenigDaten: false, ohneClaude: false, trocken: false, bericht: null, json: null,
     modell: env.MUSTER_MODELL || MODELL, maxKosten: zahl(env.MUSTER_MAX_KOSTEN, 0.6), monatMax: zahl(env.MUSTER_MONAT_MAX, 10),
+    farm: /^(aus|0|nein)$/i.test(env.MUSTER_FARM ?? "") ? false
+      : { stufe: zahl(env.MUSTER_FARM_STUFE, FARM.stufe), bergbau: zahl(env.MUSTER_FARM_BERGBAU, FARM.bergbau), charakter: env.MUSTER_FARM_CHARAKTER || CHARAKTER },
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i], wert = () => {
@@ -342,6 +442,7 @@ export function parseArgs(argv, env = process.env) {
     else if (a === "--haeuser") o.haeuser = hausListe(wert());
     else if (a === "--wenig-daten") o.wenigDaten = true;
     else if (a === "--ohne-claude") o.ohneClaude = true;
+    else if (a === "--ohne-farmen") o.farm = false;
     else if (a === "--trocken") o.trocken = true;
     else if (a === "--bericht") o.bericht = wert();
     else if (a === "--json") o.json = wert();
@@ -378,7 +479,7 @@ async function main() {
   if (o.bericht) writeFileSync(o.bericht, bericht(ergebnis));
   if (o.json) writeFileSync(o.json, JSON.stringify({ lauf: ergebnis.lauf, muster: ergebnis.muster }, null, 1));
   if (ergebnis.lauf.id) log(`Lauf ${ergebnis.lauf.id} gespeichert: ${ergebnis.muster.length} Muster`);
-  if (ergebnis.claude.status === "fehler") process.exitCode = 1;
+  if (ergebnis.claude.status === "fehler" || ergebnis.lauf.info.farm?.status === "fehler") process.exitCode = 1;
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

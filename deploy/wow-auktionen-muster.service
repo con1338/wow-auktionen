@@ -12,7 +12,7 @@ Type=oneshot
 User=auktionen
 Group=auktionen
 WorkingDirectory=/opt/wow-auktionen/app
-# ANTHROPIC_API_KEY, freiwillig MUSTER_MODELL, MUSTER_MAX_KOSTEN, MUSTER_MONAT_MAX, MUSTER_TAGE
+# ANTHROPIC_API_KEY, freiwillig MUSTER_MODELL, MUSTER_MAX_KOSTEN, MUSTER_MONAT_MAX, MUSTER_TAGE, MUSTER_HAEUSER, MUSTER_FARM…
 EnvironmentFile=/etc/wow-auktionen.env
 ExecStart=/usr/bin/node scripts/muster-analyse.mjs --db /var/lib/wow-auktionen/auktionen.db
 TimeoutStartSec=30min
