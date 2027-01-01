@@ -37,7 +37,8 @@ export const HAEUSER = ["Horde", "Neutral"]; // die Häuser, in denen gehandelt 
 const WENIG_DATEN = { wochentagTage: 14, uhrzeitTage: 5, haeuserTage: 3, grenzeTage: 8 };
 const TAG = 86400;
 const FARM_TAGE = 15; // fürs Farmen zählen nur die Preise und Verkäufe von jetzt
-export const farmDatei = () => ladeDaten(JSON.parse(readFileSync(new URL("../farmdaten/farmdaten.json", import.meta.url), "utf8")));
+const farmJson = (name) => JSON.parse(readFileSync(new URL(`../farmdaten/${name}`, import.meta.url), "utf8"));
+export const farmDatei = () => ladeDaten(farmJson("farmdaten.json"), farmJson("korrekturen.json"));
 
 const tageszeilen = (db, houses, nach, bis) => db.prepare(`SELECT item, house, day, low, last, offers FROM daily
   WHERE day > ? AND day <= ? AND house IN (${houses.map(() => "?").join(",")})`).all(nach, bis, ...houses.map((h) => h.id));
@@ -170,7 +171,8 @@ export async function analyse({
       farmItems = farmGegenstaende(f);
       fundorte = f;
     } catch (err) {
-      const grund = `Fundorte nicht lesbar, ${err?.code || err?.name || "Fehler"}`;
+      // Eine Zeile in korrekturen.json, die nicht passt, nennt sich in der Meldung selbst: Die soll man auch lesen können.
+      const grund = `Fundorte nicht lesbar, ${err?.code || String(err?.message || err?.name || "Fehler").slice(0, 200)}`;
       log(`Farmen fällt aus: ${grund}`);
       farmLauf = farmGescheitert(grund);
     }
@@ -361,11 +363,12 @@ const WEG = { duennerMarkt: "zu dünner Markt", zuWenigEffekt: "unter 10 % Vorte
 
 const zahlText = (n) => new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 }).format(n);
 // Ein Farmplatz als Satz, für den Bericht (die Seite zeigt dasselbe, farmPlatz in public/app.js).
+const DROPRATE = { gezaehlt: "selbst gezählt", quelle: "geprüft", strittig: "strittig, kleinerer Wert gerechnet" };
 export function platzText(p) {
   const stufen = (k) => (k.min === k.max ? `Stufe ${k.min}` : `Stufe ${k.min}–${k.max}`);
   const was = p.art === "bergbau" ? `Bergbaurunde von etwa ${p.minuten} Minuten (${p.vorkommen.map((v) => `${v.name} ${v.jeStunde}/Std.`).join(", ")})`
     : `${p.kreaturen.map((k) => `${k.name} (${stufen(k)})`).join(", ")}, etwa ${p.anzahl} dort`;
-  return `${p.zone}${p.grenzt ? ` oder ${p.grenzt}` : ""}, ${p.lage}${p.x != null ? ` (${p.x}, ${p.y})` : ""}: ${was}; ${zahlText(p.jeStunde)} Stück je Stunde für ${geld(p.gold)}, alles zusammen etwa ${geld(p.gesamt)} je Stunde; Absatz nach ${zahlText(p.stunden)} Std. erreicht`;
+  return `${p.zone}${p.grenzt ? ` oder ${p.grenzt}` : ""}, ${p.lage}${p.x != null ? ` (${p.x}, ${p.y})` : ""}: ${was}; ${zahlText(p.jeStunde)} Stück je Stunde für ${geld(p.gold)}, alles zusammen etwa ${geld(p.gesamt)} je Stunde; Absatz nach ${zahlText(p.stunden)} Std. erreicht${p.art !== "bergbau" && p.geprueft !== undefined ? `; Droprate ${DROPRATE[p.geprueft] ?? "ungeprüft (Classic-Wert)"}` : ""}`;
 }
 function farmBericht(i, farmen) {
   const f = i.farm, z = ["## Farmen", ""];

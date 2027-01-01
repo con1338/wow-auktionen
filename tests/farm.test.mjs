@@ -1,4 +1,4 @@
-// Tests für den Teil Farmen: die Rechnung (src/farm.js), die Fundorte im Repo (farmdaten/) und der Auftrag an Claude
+// Tests für den Teil Farmen: die Rechnung (src/farm.js), die Fundorte und nachgeprüften Dropraten im Repo (farmdaten/) und der Auftrag an Claude
 // (scripts/farm-claude.mjs). Ohne Netz, ohne Datenbank.
 //   node --test tests/farm.test.mjs
 import { test } from "node:test";
@@ -8,7 +8,7 @@ import { Verlauf } from "../src/muster.js";
 import { FARM, ladeDaten, farmGegenstaende, maerkte, kreaturenPlaetze, bergbauPlaetze, abbauten, farmKandidaten } from "../src/farm.js";
 import { FARM_AUFGABE, farmFuerClaude } from "../scripts/farm-claude.mjs";
 import { bewerten, URTEILE } from "../scripts/muster-claude.mjs";
-import { farmDatei, parseArgs } from "../scripts/muster-analyse.mjs";
+import { farmDatei, parseArgs, platzText } from "../scripts/muster-analyse.mjs";
 
 // npc, Name, Stufe von, bis, Zone, grenzt, Lage, Kartenkoordinaten x und y, Karte, Nord, West, Anzahl, zurück nach s, Weg in Yards, neutral, Kupfer, Beute
 const kreatur = (npc, name, x = {}) => {
@@ -16,7 +16,7 @@ const kreatur = (npc, name, x = {}) => {
   return [npc, name, k.min, k.max, k.zone, k.grenzt, k.lage, k.kx, k.ky, k.karte, k.nord, k.west, k.anzahl, k.zurueck, k.weg, k.neutral, k.kupfer, k.beute];
 };
 const ITEMS = { 1: ["Luft", 400, 1], 2: ["Leder", 100, 1], 3: ["Formel", 0, 3], 4: ["Erz", 250, 1], 5: ["Blut", 9400, 1], 12431: [null, 0, 1] };
-const daten = (kreaturen, x = {}) => ladeDaten({ stand: {}, zonen: { 1: "Winterquell", 2: "Azshara", 3: "Tanaris" }, items: ITEMS, kreaturen, erzarten: [], erze: {}, adern: [], ...x });
+const daten = (kreaturen, x = {}, korrekturen = null) => ladeDaten({ stand: {}, zonen: { 1: "Winterquell", 2: "Azshara", 3: "Tanaris" }, items: ITEMS, kreaturen, erzarten: [], erze: {}, adern: [], ...x }, korrekturen);
 
 const HORDE = { id: 1, key: "h", kind: "Horde" }, NEUTRAL = { id: 2, key: "n", kind: "Neutral" };
 // Stündliche Scans über einige Tage. zeilen: { Gegenstand: [Preis oder (tag) => Preis, Stück, Angebote, weg je Stunde] }.
@@ -161,6 +161,78 @@ test("Claude zum Farmen: Daten in Gold, geprüfte Antwort, Ort nur aus der Liste
   assert.match(calls[0].messages[0].content, /Mau'ari/, "der Hinweis geht mit");
   assert.deepEqual(r.ergebnis.bewertungen.map((x) => [x.id, x.ort]), [["farm-1-1", 1], ["farm-1-12431", 0]], "unbekannte ids fallen weg, ein erfundener Ort wird der beste");
   assert.ok(r.ergebnis.bewertungen[0].tipp.length <= 301);
+});
+
+test("korrekturen: nachgeprüfte Dropraten gehen vor, und jeder Platz sagt, wie sicher seine ist", () => {
+  const k = (beute) => ({ stand: "2027-01-01", quellen: { gezaehlt: "selbst", zaehlung: "zwei Zählungen", strittig: "uneins" }, beute });
+  const roh = () => [kreatur(10, "Sturm", { beute: [1, 0.8] }), kreatur(20, "Bö", { zone: 2, beute: [1, 0.2, 2, 0.5] }), kreatur(30, "Hauch", { zone: 3, beute: [1, 0.2] }),
+    kreatur(40, "Wind", { zone: 2, lage: "Süden", nord: 5000, beute: [1, 0.15] })];
+  const d = daten(roh(), {}, k([[10, 1, 0.05, "gezaehlt"], [20, 1, null, "zaehlung"], [30, 1, 0.1, "strittig"]]));
+  assert.deepEqual(d.kreaturen.map((c) => c.beute[0][1]), [0.05, 0.2, 0.1, 0.15], "null lässt den Wert der Fundorte stehen");
+  assert.deepEqual(d.stand.geprueft, { am: "2027-01-01", paare: 3, geaendert: 2, gezaehlt: 1, strittig: 1 });
+  assert.equal(daten(roh()).stand.geprueft, undefined);
+  const v = verlauf(HORDE, { 1: [10000, 500, 20, 50] });
+  const luft = farmKandidaten([v], d, { maxPlaetze: 4 }).kandidaten.find((c) => c.item === 1);
+  assert.deepEqual(luft.plaetze.map((p) => [p.kreaturen[0].name, p.geprueft]), [["Bö", "quelle"], ["Hauch", "strittig"], ["Sturm", "gezaehlt"], ["Wind", null]]);
+  // Ein Lager aus zwei Arten: Es zählt, woher vier Fünftel der Stücke kommen; reicht es für die bessere Stufe nicht, gilt die nächste.
+  const lager = (a, b, liste, rate = [0.3, 0.3]) => {
+    const [p] = farmKandidaten([v], daten([kreatur(10, "Sturm", { anzahl: a, zurueck: 600, beute: [1, rate[0]] }), kreatur(11, "Wind", { anzahl: b, zurueck: 600, nord: 100, beute: [1, rate[1]] })], {}, k(liste))).kandidaten[0].plaetze;
+    assert.equal(p.kreaturen.length, 2);
+    return p.geprueft;
+  };
+  const gedeckt = [[10, 1, null, "zaehlung"]];
+  assert.deepEqual([lager(10, 10, gedeckt), lager(15, 5, gedeckt), lager(17, 3, gedeckt)], [null, null, "quelle"], "die Hälfte, drei Viertel, 85 % der Stücke");
+  assert.equal(lager(10, 10, [[10, 1, null, "gezaehlt"], [11, 1, null, "zaehlung"]]), "quelle");
+  assert.equal(lager(10, 10, [[10, 1, null, "gezaehlt"], [11, 1, null, "strittig"]]), "strittig");
+  assert.deepEqual([lager(15, 5, [[10, 1, null, "gezaehlt"], [11, 1, null, "strittig"]]), lager(17, 3, [[10, 1, null, "gezaehlt"], [11, 1, null, "strittig"]])], ["strittig", "gezaehlt"]);
+  // Es zählen die Stücke, nicht die Kreaturen: Von zwei gleich großen Lagern gibt das mit 80 % fast alles, das mit 5 % fast nichts.
+  assert.equal(lager(10, 10, [[10, 1, null, "gezaehlt"]], [0.8, 0.05]), "gezaehlt");
+  assert.equal(lager(10, 10, [[10, 1, 0.05, "gezaehlt"]], [0.8, 0.8]), null, "nachgezählt fällt dort kaum etwas; der Platz lebt vom ungeprüften Nachbarn");
+  assert.equal(lager(10, 10, [[10, 1, null, "zaehlung"], [11, 1, 0.05, "strittig"]], [0.8, 0.8]), "quelle");
+  // Was nicht zu den Fundorten passt, ist ein Fehler und kein stilles Übergehen.
+  for (const [zeile, fehler] of [[[10, 2, 0.1, "gezaehlt"], /Kreatur 10 lässt Gegenstand 2 in den Fundorten nicht fallen/], [[99, 1, 0.1, "gezaehlt"], /Kreatur 99/],
+    [[10, 1, 0.1, "wowhead"], /Rate oder Quelle ungültig/], [[10, 1, 0, "gezaehlt"], /ungültig/], [[10, 1, 51, "gezaehlt"], /ungültig/],
+    [[10, 1, "0.1", "gezaehlt"], /ungültig/], [[10, 1, true, "gezaehlt"], /ungültig/], [[10, 1, 0.1, "toString"], /ungültig/]]) {
+    assert.throws(() => daten(roh(), {}, k([zeile])), fehler);
+  }
+  assert.throws(() => daten(roh(), {}, k([[10, 1, 0.1, "gezaehlt"], [10, 1, null, "strittig"]])), /steht doppelt/);
+  // Claude und der Bericht bekommen es in Worten; ein Lauf von früher kennt das Feld nicht, dann steht nichts da.
+  assert.deepEqual(farmFuerClaude(luft).plaetze.map((p) => p.droprate), ["geprüft", "strittig", "selbst gezählt", "ungeprüft"]);
+  assert.match(FARM_AUFGABE.system, /droprate \(nur bei Gegnern\)/);
+  assert.match(platzText(luft.plaetze[1]), /; Droprate strittig, kleinerer Wert gerechnet$/);
+  assert.match(platzText(luft.plaetze[3]), /; Droprate ungeprüft \(Classic-Wert\)$/);
+  const { geprueft: _, ...alt } = luft.plaetze[0];
+  assert.equal("droprate" in farmFuerClaude({ ...luft, plaetze: [alt] }).plaetze[0], false);
+  assert.doesNotMatch(platzText(alt), /Droprate/);
+});
+
+test("farmdaten/korrekturen.json: passt zu den Fundorten, die eigene Zählung steht drin", () => {
+  const lies = (name) => readFileSync(new URL(`../farmdaten/${name}`, import.meta.url), "utf8");
+  const k = JSON.parse(lies("korrekturen.json")), ohne = ladeDaten(JSON.parse(lies("farmdaten.json"))), d = farmDatei(); // farmDatei wirft, wenn ein Paar nicht passt
+  assert.deepEqual(k.felder, ["npc", "item", "rate", "quelle"]);
+  assert.match(k.stand, /^\d{4}-\d\d-\d\d$/);
+  assert.deepEqual(Object.keys(k).sort(), ["beute", "felder", "quellen", "stand", "zaehlungen"]);
+  assert.deepEqual(Object.keys(k.quellen).sort(), ["gezaehlt", "strittig", "zaehlung"]);
+  // Jede eigene Zählung steht mit ihren Zahlen da (wie viele Gegner, wie viele Funde), und die Rate ist daraus gerechnet.
+  const gezaehlt = k.beute.filter((z) => z[3] === "gezaehlt");
+  assert.equal(gezaehlt.length, k.zaehlungen.reduce((s, z) => s + z.npcs.length, 0));
+  for (const z of k.zaehlungen) {
+    assert.ok(/^\d{4}-\d\d-\d\d$/.test(z.am) && z.ort && z.gegner >= 10 && z.funde >= 0 && z.minuten > 0, `Zählung ${z.ort}`);
+    for (const npc of z.npcs) assert.equal(gezaehlt.find((x) => x[0] === npc && x[1] === z.item)?.[2], Number((Math.max(z.funde, 0.5) / z.gegner).toPrecision(2)), `${npc}`);
+  }
+  assert.ok(k.beute.every(([, , rate]) => rate === null || (rate > 0 && rate < 1)), "keine Rate über einem Stück je Kreatur");
+  assert.ok(k.beute.length > 50);
+  assert.deepEqual([d.stand.geprueft.am, d.stand.geprueft.paare], [k.stand, k.beute.length]);
+  // Elementarluft bei den Wirbelwinden in Desolace: rund 80 % in den Fundorten, im Spiel gezählt 1 auf etwa 20.
+  for (const npc of [11576, 11577, 11578]) {
+    const rate = (daten) => daten.kreaturen.find((c) => c.npc === npc).beute.find(([id]) => id === 7069)[1];
+    assert.ok(rate(ohne) > 0.75, `${npc} in den Fundorten`);
+    assert.deepEqual([rate(d), d.kreaturen.find((c) => c.npc === npc).geprueft.get(7069)], [0.05, "gezaehlt"]);
+  }
+  // Nach Gegenstand und Kreatur sortiert, damit ein Diff lesbar bleibt.
+  const ordnung = k.beute.map(([npc, item]) => item * 1e6 + npc);
+  assert.deepEqual(ordnung, [...ordnung].sort((a, b) => a - b));
+  assert.match(lies("README.md"), /korrekturen\.json/);
 });
 
 test("farmdaten/farmdaten.json: vollständig, stimmig, mit Quelle und Lizenz", () => {

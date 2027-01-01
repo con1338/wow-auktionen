@@ -128,6 +128,9 @@ test("Farmen: eigene Ansicht mit Ort, Beute und Gold je Stunde; die Muster bleib
   assert.match(t, /Hinweis: Nur mit Behälter\./);
   assert.match(t, /bis 40 Stück am Tag, den Rest zum Händlerpreis von 4s .*bis 40 Stück am Tag; ein Händler nimmt es nicht/);
   assert.doesNotMatch(t, /Leder stark|Jetzt möglich|Kaufgrenze/, "nichts von den Mustern");
+  assert.doesNotMatch(t, /Droprate (von|ungeprüft|strittig)|Nachgeprüft sind/, "ein Lauf von früher weiß nichts über geprüfte Dropraten");
+  assert.match(t, /Dropraten sind die unsicherste Zahl der Rechnung/);
+  assert.doesNotMatch(t, /Bei jedem Platz mit Gegnern steht/);
   assert.match(html, /wowhead\.com\/classic\/de\/npc=10"/);
   assert.doesNotMatch(html, /<60>|Sturm <b>/);
   // Die Ansicht Handeln: nur Muster, und ein Lauf nur mit Farmvorschlägen sagt das.
@@ -135,6 +138,25 @@ test("Farmen: eigene Ansicht mit Ort, Beute und Gold je Stunde; die Muster bleib
   assert.match(t, /Leder stark/);
   assert.doesNotMatch(t, /Winterquell|Zuerst die Luft|alten Regeln/);
   assert.match(text(await seite(mitFarm([FARM()], {}, { status: "keine" }))), /fand sich kein Muster/);
+});
+
+test("Farmen: jeder Platz sagt, wie sicher seine Droprate ist", async () => {
+  const stand = { conui: "con-8", geprueft: { am: "2027-01-01", paare: 103, geaendert: 71, gezaehlt: 3, strittig: 51 } };
+  const mit = async (geprueft) => text(await seite(mitFarm([FARM({}, { plaetze: [{ ...PLATZ, geprueft }, RUNDE] })], { stand }), "#/muster/farmen")).replace(/ (?=[gsc] )/g, "");
+  let t = await mit(null);
+  assert.match(t, /davon 30 Stück für 29g Droprate ungeprüft 200 gehen am Tag weg/);
+  assert.match(t, /Droprate von Luft hier: ungeprüft, nur der Wert aus WoW Classic\. Auf WoW: Forever kann es deutlich weniger sein/);
+  assert.match(t, /Nachgeprüft sind 103 Paare aus Gegner und Gegenstand \(Stand 01\.01\.2027\): 3 im Spiel selbst gezählt, 49 von zwei Zählungen bei Wowhead gedeckt .*, 51 strittig, .* Bei jedem Platz mit Gegnern steht/);
+  assert.equal(t.match(/Droprate von/g).length, 1, "beim Bergbau steht nichts");
+  t = await mit("strittig");
+  assert.match(t, /für 29g Droprate strittig 200 gehen/);
+  assert.match(t, /Droprate von Luft hier: strittig\. Zwei Zählungen von Spielern widersprechen sich; gerechnet ist die kleinere/);
+  t = await mit("quelle");
+  assert.match(t, /Droprate von Luft hier: geprüft\. Zwei Zählungen von Spielern stimmen überein\./);
+  assert.match(t, /für 29g 200 gehen/, "in der Zeile steht nur, was unsicher ist");
+  t = await mit("gezaehlt");
+  assert.match(t, /Droprate von Luft hier: im Spiel selbst gezählt\./);
+  assert.match(t, /für 29g 200 gehen/);
 });
 
 test("Farmen: ohne Urteil, ohne Vorschläge, alter Lauf ohne Farmen", async () => {
