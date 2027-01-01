@@ -8,7 +8,9 @@
 // zugleich bekämpft, schafft mehr, solange genug nachkommen.
 //
 // Was die Rechnung nicht kennt: andere Spieler am selben Platz, Fähigkeiten der Kreaturen, und ob WoW: Forever dort etwas
-// geändert hat (die Fundorte sind Werte aus Classic). Kräuter und Leder fehlen, sie brauchen den passenden Beruf.
+// geändert hat (die Fundorte sind Werte aus Classic). Was jemand nachgeprüft hat, steht in farmdaten/korrekturen.json und
+// geht vor; jeder Platz sagt dazu, wie sicher seine Droprate ist (siehe pruefe). Kräuter und Leder fehlen, sie brauchen
+// den passenden Beruf.
 
 import { GEBUEHR, median, tagesMedian, liquiditaet, zuletztMedian, frisch, erloes } from "./muster.js";
 
@@ -38,17 +40,42 @@ const HINWEIS = new Map([12430, 12431, 12432, 12433, 12434, 12435, 12436].map((i
 
 const rund = (v, n = 0) => Math.round(v * 10 ** n) / 10 ** n;
 
-// Die Datei in Objekte umsetzen.
-export function ladeDaten(roh) {
+// Die Datei in Objekte umsetzen. korrekturen: farmdaten/korrekturen.json, die nachgeprüften Dropraten (siehe pruefe).
+export function ladeDaten(roh, korrekturen = null) {
   const items = new Map(Object.entries(roh.items).map(([id, [name, haendler, qualitaet]]) => [Number(id), { name, haendler, qualitaet }]));
   const paare = (a) => { const out = []; for (let i = 0; i < a.length; i += 2) out.push([a[i], a[i + 1]]); return out; };
-  return {
+  const daten = {
     stand: roh.stand, zonen: roh.zonen, items,
     kreaturen: roh.kreaturen.map(([npc, name, min, max, zone, grenzt, lage, x, y, karte, nord, west, anzahl, zurueck, weg, neutral, kupfer, beute]) => (
-      { npc, name, min, max, zone, grenzt, lage, x, y, karte, nord, west, anzahl, zurueck, weg, neutral: !!neutral, kupfer, beute: paare(beute) })),
+      { npc, name, min, max, zone, grenzt, lage, x, y, karte, nord, west, anzahl, zurueck, weg, neutral: !!neutral, kupfer, beute: paare(beute), geprueft: new Map() })),
     erze: Object.fromEntries(Object.entries(roh.erze).map(([k, e]) => [k, { ...e, beute: paare(e.beute) }])),
     adern: roh.adern.map(([zone, lage, x, y, karte, nord, west, stellen, je]) => ({ zone, lage, x, y, karte, nord, west, stellen, je: paare(je).map(([i, n]) => [roh.erzarten[i], n / 100]) })),
   };
+  return korrekturen ? pruefe(daten, korrekturen) : daten;
+}
+// Die Fundorte sind Werte aus Classic, und gerade die Dropraten stimmen auf WoW: Forever nicht immer (Elementarluft in Desolace:
+// 80 % in der Datenbank, im Spiel gezählt 1 auf etwa 20 Elementare). korrekturen.beute nennt die Paare aus Kreatur und
+// Gegenstand, die jemand nachgeprüft hat: [npc, item, rate, quelle]. rate ist die Stückzahl je Kreatur, die stattdessen
+// gilt, oder null, wenn der Wert der Datenbank bleibt; quelle ein Schlüssel aus korrekturen.quellen. Zwei Schlüssel haben
+// eine feste Bedeutung, jeder andere heißt "von den Zählungen gedeckt". Ein Paar, das es in den Fundorten nicht gibt, ist
+// ein Fehler: So fällt auf, wenn ein neuer Datenstand die Liste überholt. Wie die Raten zustande kommen, steht in
+// farmdaten/README.md; korrekturen.zaehlungen hält fest, worauf eine eigene Zählung steht, und wird hier nicht gelesen.
+export const GEZAEHLT = "gezaehlt"; // im Spiel selbst gezählt; gilt vor jeder anderen Quelle
+export const STRITTIG = "strittig"; // die Zählungen widersprechen sich; rate ist die kleinere
+export function pruefe(daten, korrekturen) {
+  const npcs = new Map(daten.kreaturen.map((k) => [k.npc, k]));
+  let geaendert = 0;
+  for (const [npc, item, rate, quelle] of korrekturen.beute) {
+    const k = npcs.get(npc), paar = k?.beute.find(([id]) => id === item);
+    if (!paar) throw new Error(`korrekturen: Kreatur ${npc} lässt Gegenstand ${item} in den Fundorten nicht fallen`);
+    if (!(rate === null || (typeof rate === "number" && rate > 0 && rate <= 50)) || !Object.hasOwn(korrekturen.quellen, quelle)) throw new Error(`korrekturen: Kreatur ${npc}, Gegenstand ${item}: Rate oder Quelle ungültig`);
+    if (k.geprueft.has(item)) throw new Error(`korrekturen: Kreatur ${npc}, Gegenstand ${item} steht doppelt`);
+    if (rate !== null) { paar[1] = rate; geaendert++; }
+    k.geprueft.set(item, quelle);
+  }
+  const anzahl = (q) => korrekturen.beute.filter((z) => z[3] === q).length;
+  daten.stand = { ...daten.stand, geprueft: { am: korrekturen.stand, paare: korrekturen.beute.length, geaendert, gezaehlt: anzahl(GEZAEHLT), strittig: anzahl(STRITTIG) } };
+  return daten;
 }
 // Alle Gegenstände, die ein Platz hergibt (für die Auswahl beim Lesen der Scans).
 export const farmGegenstaende = (daten) => new Set(daten.items.keys());
@@ -114,14 +141,28 @@ function lager(gruppe, markt, daten, o) {
   const nachschub = gruppe.map((k) => k.anzahl / k.zurueck), alle = nachschub.reduce((s, x) => s + x, 0);
   const zeit = gruppe.reduce((s, k, i) => s + (jeKreatur(k, o) * nachschub[i]) / alle, 0);
   const kills = Math.min(3600 / zeit, alle * 3600);
-  const stueck = new Map();
+  const stueck = new Map(), herkunft = new Map(); // herkunft: Gegenstand → Stück je Stunde von Kreaturen, deren Droprate [selbst gezählt, gedeckt, strittig] ist
   let kupfer = 0;
   gruppe.forEach((k, i) => {
     const n = (kills * nachschub[i]) / alle;
     kupfer += n * k.kupfer;
-    for (const [id, x] of k.beute) stueck.set(id, (stueck.get(id) || 0) + n * x);
+    for (const [id, x] of k.beute) {
+      stueck.set(id, (stueck.get(id) || 0) + n * x);
+      const quelle = k.geprueft.get(id);
+      if (!quelle) continue;
+      const h = herkunft.get(id) ?? [0, 0, 0];
+      h[quelle === GEZAEHLT ? 0 : quelle === STRITTIG ? 2 : 1] += n * x;
+      herkunft.set(id, h);
+    }
   });
-  return { art: "kreaturen", gruppe, kills, knapp: alle * 3600 < 3600 / zeit, ...ertrag(stueck, kupfer, markt, daten, o) };
+  return { art: "kreaturen", gruppe, kills, knapp: alle * 3600 < 3600 / zeit, herkunft, ...ertrag(stueck, kupfer, markt, daten, o) };
+}
+// Wie sicher ist die Droprate eines Gegenstands an einem Platz? "gezaehlt": im Spiel selbst gezählt; "quelle": von den Zählungen
+// gedeckt; "strittig": die Zählungen widersprechen sich, gerechnet ist der kleinere Wert; null: nur der Wert der Datenbank.
+// Es zählt, woher vier Fünftel der Stücke kommen; reicht es für die bessere Stufe nicht, gilt die nächste.
+function geprueft(p, ich) {
+  const [gezaehlt, gedeckt, strittig] = p.herkunft.get(ich.item) ?? [0, 0, 0], genug = ich.stueck * 0.8;
+  return gezaehlt >= genug ? GEZAEHLT : gezaehlt + gedeckt >= genug ? "quelle" : gezaehlt + gedeckt + strittig >= genug ? STRITTIG : null;
 }
 export function kreaturenPlaetze(daten, markt, o = FARM) {
   const plaetze = [], gesehen = new Set();
@@ -212,13 +253,14 @@ export function bergbauPlaetze(daten, markt, o = FARM) {
 // Die Kandidaten
 // ---------------------------------------------------------------------------
 // So steht ein Platz beim Kandidaten (und in der Datenbank). ich: der Posten des Gegenstands; gesamt: was der Platz mit ihm
-// bringt. stunden: So lange dauert es, bis so viele beisammen sind, wie die Rechnung am Tag für verkäuflich hält.
+// bringt. stunden: So lange dauert es, bis so viele beisammen sind, wie die Rechnung am Tag für verkäuflich hält. geprueft
+// (nur bei Kreaturen): wie sicher die Droprate des Gegenstands dort ist (siehe geprueft); ältere Läufe haben das Feld nicht.
 function platzZeile({ p, ich, gesamt }, daten, markt, name) {
   const item = ich.item, posten = (x) => ({ item: x.item, name: name(x.item), jeStunde: rund(x.stueck, 1), gold: Math.round(x.gold), haus: markt.get(x.item).haus });
   return {
     art: p.art, zone: daten.zonen[p.zone], grenzt: p.grenzt ? daten.zonen[p.grenzt] : null, lage: p.lage,
     ...(p.art === "bergbau" ? { punkte: p.punkte, minuten: Math.round(p.minuten), vorkommen: p.vorkommen.map((x) => ({ name: x.name, jeStunde: Math.round(x.jeStunde) })) }
-      : { x: p.x, y: p.y, kills: Math.round(p.kills), knapp: p.knapp, anzahl: Math.round(p.gruppe.reduce((s, k) => s + k.anzahl, 0)),
+      : { x: p.x, y: p.y, kills: Math.round(p.kills), knapp: p.knapp, anzahl: Math.round(p.gruppe.reduce((s, k) => s + k.anzahl, 0)), geprueft: geprueft(p, ich),
         kreaturen: [...p.gruppe].sort((a, b) => b.anzahl - a.anzahl).slice(0, 5).map((k) => ({ npc: k.npc, name: k.name, min: k.min, max: k.max, neutral: k.neutral })) }),
     jeStunde: rund(ich.stueck, 1), gold: Math.round(ich.gold), gesamt: Math.round(gesamt), stunden: rund(markt.get(item).absatz / ich.stueck, 1),
     dazu: p.posten.filter((x) => x.item !== item).slice(0, 4).map(posten),

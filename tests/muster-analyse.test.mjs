@@ -222,6 +222,8 @@ test("Farmen: eigener Aufruf im selben Lauf, Muster bleiben gleich, auch wenn er
   assert.equal(leer.muster.length, muster.length);
   assert.deepEqual([leer.lauf.info.farm.status, leer.lauf.info.farm.grund], ["fehler", "Fundorte nicht lesbar, ENOENT"], "die Seite sagt es auch");
   assert.match(log.join("\n"), /Farmen fällt aus: Fundorte nicht lesbar, ENOENT/);
+  const zeile = await analyse({ db: d, jetzt: JETZT, ohneClaude: true, trocken: true, farmDaten: () => { throw new Error("korrekturen: Kreatur 1 lässt Gegenstand 2 in den Fundorten nicht fallen"); } });
+  assert.equal(zeile.lauf.info.farm.grund, "Fundorte nicht lesbar, korrekturen: Kreatur 1 lässt Gegenstand 2 in den Fundorten nicht fallen", "welche Zeile nicht passt, steht da");
   const falsch = await analyse({ db: d, jetzt: JETZT, ohneClaude: true, trocken: true, farmDaten: () => ({}) });
   assert.deepEqual([falsch.muster.length, falsch.lauf.info.farm.status], [muster.length, "fehler"], "auch eine Datei in falscher Form");
 

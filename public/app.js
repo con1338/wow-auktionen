@@ -952,6 +952,14 @@ const selten = (x) => {
   const stunden = Math.round(1 / x.jeStunde);
   return `(${stunden > 1 ? `etwa einmal in ${NUM.format(stunden)} Stunden` : "etwa jede Stunde einer"}${x.wegProTag != null && x.wegProTag < 10 ? ", wird selten gekauft" : ""})`;
 };
+// Wie sicher die Droprate an einem Platz ist (platz.geprueft aus src/farm.js). Ältere Läufe und Bergbau haben das Feld nicht.
+const DROPRATE = {
+  gezaehlt: ["gezählt", "im Spiel selbst gezählt."],
+  quelle: ["geprüft", "geprüft. Zwei Zählungen von Spielern stimmen überein."],
+  strittig: ["strittig", "strittig. Zwei Zählungen von Spielern widersprechen sich; gerechnet ist die kleinere, es kann also mehr sein."],
+  null: ["ungeprüft", "ungeprüft, nur der Wert aus WoW Classic. Auf WoW: Forever kann es deutlich weniger sein: vor dem Farmen an ein paar Gegnern nachzählen."],
+};
+const droprate = (p) => (p.geprueft === undefined ? null : DROPRATE[p.geprueft] ?? DROPRATE.null);
 // Ein Platz: wer oder was dort steht, was in der Stunde zusammenkommt und was nebenbei abfällt.
 function farmPlatz(p, name) {
   const was = p.art === "bergbau"
@@ -960,6 +968,7 @@ function farmPlatz(p, name) {
       Dort stehen etwa ${NUM.format(p.anzahl)}, gerechnet ist mit ${NUM.format(p.kills)} in der Stunde${p.knapp ? " (mehr kommen nicht nach)" : ""}.`;
   return `<b>${farmZone(p)}, ${p.art === "bergbau" ? "vor allem " : ""}${imTeil(p.lage)}${p.x != null ? ` (Karte ${karte(p.x, p.y)})` : ""}:</b> ${was}
     <div class="small dim">${jeStd(p.jeStunde)} ${esc(name)} je Stunde bringen etwa ${grob(p.gold)}${p.dazu.length ? ` und dazu ${p.dazu.map((x) => `${jeStd(x.jeStunde)} ${itemLink(x.item, x.name)}`).join(", ")}` : ""}. Mit Münzen und Händlerware zusammen etwa ${grob(p.gesamt)} je Stunde.${p.stunden < 8 ? ` Nach etwa ${dauer(p.stunden)} ist beisammen, was davon am Tag wohl Käufer findet.` : ""}</div>
+    ${droprate(p) ? `<div class="small dim">Droprate von ${esc(name)} hier: ${droprate(p)[1]}</div>` : ""}
     ${p.bedingt?.length ? `<div class="small dim">Nicht mitgerechnet: ${p.bedingt.map((x) => `${jeStd(x.jeStunde)} ${itemLink(x.item, x.name)} je Stunde für etwa ${grob(x.gold)}`).join(", ")}. ${[...new Set(p.bedingt.map((x) => esc(x.hinweis)))].join(" ")}</div>` : ""}
     ${p.glueck?.length ? `<div class="small dim">Mit Glück, nicht mitgerechnet: ${p.glueck.map((x) => `${itemLink(x.item, x.name)} ${selten(x)} für ${money(x.preis)}`).join(" · ")}</div>` : ""}`;
 }
@@ -975,7 +984,7 @@ function farmZeile(m, jetzt, titel = null) {
       <span class="m-name"><b class="q${m.quality ?? 1}">${esc(titel ?? name)}</b> ${badge}</span>
       <span class="m-kauf"><small>Farmen</small>${esc(best.zone)}<small>${wer}</small></span>
       <span class="m-verkauf"><small>Verkaufen <span class="ort ${esc(d.haus)}">${esc(HOUSE_NAME[d.haus] || d.haus)}</span></small>um ${money(d.preis)}${!haus ? "" : `<small>${heute == null ? "gerade keins da" : `jetzt ${money(heute)}`}</small>`}</span>
-      <span class="m-gewinn"><small>Je Stunde, alles zusammen</small><b>etwa ${grob(best.gesamt)}</b><small>davon ${jeStd(best.jeStunde)} Stück für ${grob(best.gold)}</small>${l.wegProTag != null ? `<small>${NUM.format(l.wegProTag)} gehen am Tag weg</small>` : ""}</span>
+      <span class="m-gewinn"><small>Je Stunde, alles zusammen</small><b>etwa ${grob(best.gesamt)}</b><small>davon ${jeStd(best.jeStunde)} Stück für ${grob(best.gold)}</small>${droprate(best) && !["gezaehlt", "quelle"].includes(best.geprueft) ? `<small>Droprate ${droprate(best)[0]}</small>` : ""}${l.wegProTag != null ? `<small>${NUM.format(l.wegProTag)} gehen am Tag weg</small>` : ""}</span>
     </summary>
     <div class="m-mehr">
       <div class="m-platz">${farmPlatz(best, name)}</div>
@@ -997,7 +1006,7 @@ function farmZeile(m, jetzt, titel = null) {
 
 // Die Ansicht „Farmen“ eines Laufs.
 function farmAnsicht(info, farmen, jetzt) {
-  const f = info.farm;
+  const f = info.farm, g = f?.stand?.geprueft;
   if (!f) return '<p class="section">Dieser Lauf hat noch nichts zum Farmen gerechnet. Das kommt mit der nächsten Auswertung.</p>';
   const offen = farmen.filter((m) => !m.urteil).length;
   const gut = farmen.filter((m) => m.urteil !== "rauschen"), rauschen = farmen.filter((m) => m.urteil === "rauschen");
@@ -1011,6 +1020,7 @@ function farmAnsicht(info, farmen, jetzt) {
     ${rauschen.length ? `<details class="section"><summary class="dim">${rauschen.length} ${rauschen.length === 1 ? "lohnt" : "lohnen"} sich nicht</summary>${zeilen(rauschen)}</details>` : ""}
     <details class="section card"><summary>Wie das gerechnet ist</summary>
       <p class="small"><b>Orte und Beute</b> sind Werte aus WoW Classic. WoW: Forever kann davon abweichen, und die neuen Gebiete fehlen. Geprüft sind nur Orte außerhalb von Instanzen, ohne Elitegegner und mit mindestens vier Gegnern; Kräuter und Leder sind nicht dabei.</p>
+      <p class="small"><b>Dropraten</b> sind die unsicherste Zahl der Rechnung: Ein Wert aus Classic war auf WoW: Forever nachgezählt sechzehnmal zu hoch. ${g ? `Nachgeprüft sind ${NUM.format(g.paare)} Paare aus Gegner und Gegenstand (Stand ${esc(String(g.am).split("-").reverse().join("."))}): ${NUM.format(g.gezaehlt ?? 0)} im Spiel selbst gezählt, ${NUM.format(g.paare - (g.gezaehlt ?? 0) - (g.strittig ?? 0))} von zwei Zählungen bei Wowhead gedeckt (WoW: Forever und Classic seit 2023), ${NUM.format(g.strittig ?? 0)} strittig, weil die beiden sich widersprechen. Gerechnet ist immer die kleinere der beiden, auf je besiegtem Gegner umgerechnet. Bei jedem Platz mit Gegnern steht, wie sicher die Droprate seines Gegenstands ist; für die Beute nebenher gilt das nicht. ` : ""}Eine eigene Zählung geht vor allem anderen (<code>farmdaten/korrekturen.json</code>).</p>
       <p class="small"><b>Bergbau</b> ${f.bergbau ? `ist mit Fertigkeit ${NUM.format(f.bergbau)} gerechnet und damit, dass die Vorkommen nach fünf Minuten wieder da sind. Das ist unsicher und eher zu günstig: Andere bauen mit ab.` : "ist ausgeschaltet."} In den Daten fehlen Vorkommen: ganz im Ödland, in den Östlichen Pestländern und in Silithus, fast ganz in Un'Goro, der Brennenden Steppe, den Westlichen Pestländern, den Verwüsteten Landen und den Sümpfen des Elends. Fertigkeit, Stufe und Beschreibung lassen sich auf dem Server ändern (<code>MUSTER_FARM_BERGBAU</code>, 0 = kein Bergbau).</p>
       <p class="small"><b>Gold je Stunde</b> ist eine Schätzung für jemanden, der einen Gegner nach dem anderen besiegt. Mit Flächenschaden geht es schneller, solange genug nachkommen; mit anderen Spielern am selben Ort langsamer. Zum Auktionspreis zählt nur, was im Schnitt auch gekauft wird, alles andere zum Händlerpreis. Die Gebühr ist abgezogen.</p>
       <p class="small dim">${NUM.format(f.gegenstaende ?? 0)} verkäufliche Gegenstände an ${NUM.format(f.plaetze ?? 0)} Orten verglichen. Fundorte: CMaNGOS classic-db (GPL-3.0) über conUI${f.stand?.conui ? `, Stand ${esc(f.stand.conui)}` : ""}.</p>
