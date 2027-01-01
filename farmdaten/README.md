@@ -27,7 +27,7 @@ Jede Zeile in `beute` ist `[npc, item, rate, quelle]`. `rate` ist die Stückzahl
 
 Alles, was nicht in der Datei steht, zeigt die Seite als „ungeprüft“. Die Angabe gilt für den Gegenstand, um den es in der Zeile geht, nicht für die Beute nebenher. Setzt sich die Beute eines Platzes aus mehreren Kreaturen zusammen, zählt, woher vier Fünftel der Stücke kommen.
 
-**Eigene Zählungen** stehen mit ihren Zahlen in `zaehlungen` (Tag, Ort, Kreaturen, Funde, besiegte Gegner, Minuten), damit sichtbar bleibt, worauf eine Rate steht. 1 Fund auf 20 Gegner lässt alles zwischen 1 % und 24 % zu; erst mit mehr Gegnern wird die Zahl genau. Die Minuten halten fest, wie viele Gegner man dort wirklich schafft (das Zeitmodell in `src/farm.js` ist damit noch nicht abgeglichen).
+**Eigene Zählungen** stehen mit ihren Zahlen in `zaehlungen` (Tag, Ort, Kreaturen, Funde, besiegte Gegner, Minuten), damit sichtbar bleibt, worauf eine Rate steht. 1 Fund auf 20 Gegner lässt alles zwischen 1 % und 24 % zu; erst mit mehr Gegnern wird die Zahl genau. Die Minuten halten fest, wie viele Gegner man dort wirklich schafft, und die Notiz, woran es lag. In Desolace waren es etwa 40 Elementare in der Stunde, weil nicht genug da waren, nicht weil der Kampf länger dauert; die Rechnung nimmt für die Elementare allein je nach Lager 58 bis 121 an.
 
 **Die Regel für die zwei Zählungen** (Stand 1.1.2027, 103 Paare: 3 gezählt, 49 gedeckt, 51 strittig):
 
@@ -55,7 +55,7 @@ Das Skript prüft sich selbst und bricht ab, wenn zu viele Orte in der falschen 
 ## Grenzen
 
 - Es sind Werte aus WoW Classic. WoW: Forever kann davon abweichen, am stärksten bei den Dropraten (siehe oben); neue Gebiete und neue Vorkommen fehlen.
-- Wie viele Gegner man in der Stunde besiegt, ist geschätzt (`jeKreatur` in `src/farm.js`) und gilt für einen Platz ohne andere Spieler.
+- Wie viele Gegner man in der Stunde besiegt, ist geschätzt (`jeKreatur` in `src/farm.js`) und gilt für einen Platz ohne andere Spieler. Ob so viele Gegner dastehen und so schnell wiederkommen, wie die Fundorte sagen, ist auf WoW: Forever nicht geprüft: In Desolace kamen zu wenige nach (siehe `zaehlungen`), der Nachschub ist dort zu günstig gerechnet.
 - **Erzvorkommen fehlen** ganz im Ödland, in den Östlichen Pestländern und in Silithus, fast ganz in Un'Goro, der Brennenden Steppe, den Westlichen Pestländern, den Verwüsteten Landen und den Sümpfen des Elends. In den Ausgangsdaten stehen dort keine.
 - Die Zone der Lager stimmt mit Questie überein (1300 von 1301 vergleichbaren Lagern, Stand `con-8`). Bei Erzfeldern an einer Grenze kann die Nachbarzone dastehen (etwa jedes 25. Feld). Wo die Zuordnung eines Lagers knapp ist, nennt die Seite beide Zonen.
 - Bedingungen an Beute (eine Quest, ein Gegenstand im Gepäck) stehen nicht in den Daten. Bekannte stehen in `src/farm.js` (`HINWEIS`).

@@ -6,7 +6,7 @@
 "strittig":"Dieselben zwei Zählungen widersprechen sich. Es gilt die kleinere Rate."
 },
 "zaehlungen":[
-{"am":"2027-01-01","ort":"Desolace","item":7069,"npcs":[11576,11577,11578],"funde":1,"gegner":20,"minuten":30,"notiz":"Gegner und Minuten geschätzt (etwa 20 in einer halben Stunde); sonst fiel dort nichts."}
+{"am":"2027-01-01","ort":"Desolace","item":7069,"npcs":[11576,11577,11578],"funde":1,"gegner":20,"minuten":30,"notiz":"Gegner und Minuten geschätzt (etwa 20 in einer halben Stunde). Nicht durchgehend gekämpft: Es standen nicht genug Gegner da. Sonst fiel dort nichts."}
 ],
 "felder":["npc","item","rate","quelle"],
 "beute":[
